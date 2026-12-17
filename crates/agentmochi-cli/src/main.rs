@@ -1,4 +1,6 @@
-use agentmochi_core::{config::ConfigStore, credentials::AuthorizedCredential};
+use agentmochi_adapters::HttpTransport;
+use agentmochi_cli::balance::run_balance;
+use agentmochi_core::{config::ConfigStore, credentials::AuthorizedCredential, model::Account};
 use std::{
     env,
     error::Error,
@@ -13,6 +15,10 @@ const USAGE: &str = "AgentMochi • Windows
   agentmochi config interval <seconds>
   agentmochi credential set <account-id>
   agentmochi credential check <account-id>
+  agentmochi balance <account-id> [--account]
+balance 仅在该账号启用并经确认后解密本机凭据，向固定官方地址发起一次 HTTPS 请求。
+OpenRouter 默认只查 Key 限额，加 --account 才查账户额度，两者互不替代；
+其他服务只有账户余额，不接受 --account。
 密钥仅在确认后通过终端输入。check 仅验证本机解密，不联网。";
 
 fn main() -> ExitCode {
@@ -101,7 +107,37 @@ fn run() -> Result<(), Box<dyn Error>> {
                 println!("本地解密成功，未验证远端授权");
             }
         }
+        ["balance", rest @ ..] => {
+            let (id, account_scope) = match rest {
+                [id] => (*id, false),
+                [id, "--account"] => (*id, true),
+                _ => return Err("用法：agentmochi balance <账号 ID> [--account]".into()),
+            };
+            let id = id.parse::<u64>().map_err(|_| "账号 ID 无效")?;
+            let transport = HttpTransport::new().map_err(|_| "无法初始化 HTTPS 客户端")?;
+            let output = run_balance(
+                &root,
+                &store,
+                id,
+                account_scope,
+                &transport,
+                &confirm_balance,
+            )?;
+            println!("{}", output.to_json()?);
+        }
         _ => return Err(USAGE.into()),
     }
     Ok(())
+}
+
+fn confirm_balance(account: &Account) -> bool {
+    eprint!(
+        "允许使用账号 #{} ({}) 的本机 DPAPI 凭据发起上述查询？[y/N] ",
+        account.id, account.alias
+    );
+    let mut answer = String::new();
+    io::stderr().flush().is_ok()
+        && io::stdin().is_terminal()
+        && io::stdin().read_line(&mut answer).is_ok()
+        && answer.trim().eq_ignore_ascii_case("y")
 }

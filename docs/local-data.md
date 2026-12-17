@@ -1,6 +1,6 @@
 # v0.0.2 本地配置与凭据
 
-在 PowerShell 中运行 [构建步骤](build.md) 后可试用以下命令。该版本没有任何网络请求。只有显式执行 init 才创建配置。重复初始化不会覆盖已有文件。
+在 PowerShell 中运行 [构建步骤](build.md) 后可试用以下命令。此处的配置和凭据命令均不联网。自 0.0.3 起，[余额查询](balance.md)需要单独授权联网。只有显式执行 init 才创建配置。重复初始化不会覆盖已有文件。
 
 ```powershell
 $mochi = ".\target\release\agentmochi.exe"
