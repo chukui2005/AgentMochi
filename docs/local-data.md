@@ -1,0 +1,45 @@
+# v0.0.2 本地配置与凭据
+
+在 PowerShell 中运行 [构建步骤](build.md) 后可试用以下命令。该版本没有任何网络请求。只有显式执行 init 才创建配置。重复初始化不会覆盖已有文件。
+
+```powershell
+$mochi = ".\target\release\agentmochi.exe"
+& $mochi config init
+& $mochi config check
+& $mochi config interval 60
+& $mochi config restore
+& $mochi config check
+```
+
+初始间隔 180 秒。interval 接受正整数秒数，暂不启动调度器。restore 以最后一次成功更新前的有效备份覆盖当前配置。手动编辑前请自行备份，手动修改不会产生备份。
+
+| %APPDATA%\AgentMochi 下的文件 | 用途 |
+|---|---|
+| config.json | 版本、刷新间隔、账号 ID、服务、标签及启用状态。不得填入密钥 |
+| config.json.bak | 上一次配置，恢复前校验结构、版本与字段值 |
+| config.lock | 通过文件锁串行化写入。进程退出时锁自动释放 |
+| credentials\7.dpapi | 示例账号 7 的当前 Windows 用户 DPAPI 密文，与服务和账号 ID 绑定 |
+
+## 离线试用
+
+当前通过编辑 config.json 添加账号。下面是一个完整的虚构示例。已有配置只需在 accounts 中追加账号。ID 必须是唯一正整数，不能将旧 ID 分配给新账号。省略 enabled 时默认禁用。
+
+```json
+{
+  "schema_version": 1,
+  "refresh_seconds": 180,
+  "accounts": [
+    {"id": 7, "provider": "kimi", "alias": "本地测试", "enabled": true}
+  ]
+}
+```
+
+```powershell
+& $mochi config check
+& $mochi credential set 7
+& $mochi credential check 7
+```
+
+在交互终端输入 y 确认，其他输入取消。set 会覆盖该账号已有密文，请只用虚构测试值。输入内容隐藏，禁止通过命令行参数传入密钥。check 只验证本地解密。取消、非交互输入和禁用账号均不访问密钥文件。解密失败时保留原文件，确认 Windows 用户及账号后可重新录入。
+
+当前没有图形化账号管理。测试结束如需清理，在退出程序后删除对应测试账号的 dpapi 文件，并从当前配置和备份中移除测试条目。恢复配置不会恢复已删除或被覆盖的密钥。

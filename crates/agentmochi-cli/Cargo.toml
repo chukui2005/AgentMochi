@@ -9,3 +9,10 @@ description = "命令行入口"
 [[bin]]
 name = "agentmochi"
 path = "src/main.rs"
+
+[dependencies]
+agentmochi-core = { path = "../agentmochi-core" }
+rpassword = "7"
+
+[dev-dependencies]
+tempfile = "3"

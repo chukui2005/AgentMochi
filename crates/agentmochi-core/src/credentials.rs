@@ -1,0 +1,138 @@
+//! Local DPAPI storage. A caller must explicitly authorize each operation.
+use crate::{config::atomic_write, model::Account};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    ptr,
+};
+use windows_sys::Win32::{
+    Foundation::LocalFree,
+    Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+    },
+};
+use zeroize::{Zeroize, Zeroizing};
+
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum CredentialError {
+    #[error("账号未启用")]
+    Disabled,
+    #[error("已取消，未访问凭据")]
+    Cancelled,
+    #[error("无法读取输入或密钥为空")]
+    Input,
+    #[error("无法访问本地凭据文件")]
+    Storage,
+    #[error("Windows 无法保护或解密此凭据，请在当前账号下重新输入")]
+    Protection,
+}
+
+type Result<T> = std::result::Result<T, CredentialError>;
+
+/// No filesystem access occurs until consent has been obtained.
+pub struct AuthorizedCredential {
+    file: PathBuf,
+    binding: Vec<u8>,
+}
+
+impl AuthorizedCredential {
+    pub fn request(
+        root: &Path,
+        account: &Account,
+        confirm: impl FnOnce(&Account) -> bool,
+    ) -> Result<Self> {
+        if !account.enabled || account.id == 0 {
+            return Err(CredentialError::Disabled);
+        }
+        if !confirm(account) {
+            return Err(CredentialError::Cancelled);
+        }
+        let binding = serde_json::to_vec(&("AgentMochi/v1", account.provider, account.id))
+            .map_err(|_| CredentialError::Protection)?;
+        Ok(Self {
+            file: root
+                .join("credentials")
+                .join(format!("{}.dpapi", account.id)),
+            binding,
+        })
+    }
+
+    pub fn save(&self, read: impl FnOnce() -> std::io::Result<String>) -> Result<()> {
+        let secret = Zeroizing::new(read().map_err(|_| CredentialError::Input)?);
+        if secret.trim().is_empty() {
+            return Err(CredentialError::Input);
+        }
+        let sealed = dpapi(secret.as_bytes(), &self.binding, Operation::Protect)?;
+        atomic_write(&self.file, &sealed).map_err(|_| CredentialError::Storage)
+    }
+
+    // Limit the lifetime of the plaintext to this callback.
+    pub fn with_secret<T>(&self, use_secret: impl FnOnce(&[u8]) -> T) -> Result<T> {
+        let sealed = fs::read(&self.file).map_err(|_| CredentialError::Storage)?;
+        let secret = dpapi(&sealed, &self.binding, Operation::Unprotect)?;
+        Ok(use_secret(&secret))
+    }
+}
+
+enum Operation {
+    Protect,
+    Unprotect,
+}
+
+fn blob(data: &[u8]) -> Result<CRYPT_INTEGER_BLOB> {
+    Ok(CRYPT_INTEGER_BLOB {
+        cbData: data
+            .len()
+            .try_into()
+            .map_err(|_| CredentialError::Protection)?,
+        pbData: data.as_ptr().cast_mut(),
+    })
+}
+
+fn dpapi(data: &[u8], binding: &[u8], op: Operation) -> Result<Zeroizing<Vec<u8>>> {
+    if data.is_empty() {
+        return Err(CredentialError::Protection);
+    }
+    let input = blob(data)?;
+    let entropy = blob(binding)?;
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: both borrowed blobs live for the call and are input-only.
+    // Null optional arguments omit description, reserved data and UI.
+    let ok = unsafe {
+        match op {
+            Operation::Protect => CryptProtectData(
+                &input,
+                ptr::null(),
+                &entropy,
+                ptr::null(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            ),
+            Operation::Unprotect => CryptUnprotectData(
+                &input,
+                ptr::null_mut(),
+                &entropy,
+                ptr::null(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            ),
+        }
+    };
+    if ok == 0 || out.pbData.is_null() {
+        return Err(CredentialError::Protection);
+    }
+    // SAFETY: successful DPAPI calls return a unique LocalAlloc buffer of cbData bytes.
+    let result = unsafe {
+        let bytes = std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize);
+        let copy = Zeroizing::new(bytes.to_vec());
+        bytes.zeroize();
+        LocalFree(out.pbData.cast());
+        copy
+    };
+    if result.is_empty() {
+        return Err(CredentialError::Protection);
+    }
+    Ok(result)
+}
