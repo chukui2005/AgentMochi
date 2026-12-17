@@ -1,0 +1,7 @@
+[package]
+name = "agentmochi-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "按需打开的仪表盘和设置"

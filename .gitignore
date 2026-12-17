@@ -1,0 +1,7 @@
+/target/
+.env
+.env.*
+*.pdb
+*.dpapi
+/config.json
+/config.json.bak

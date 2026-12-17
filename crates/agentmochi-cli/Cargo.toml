@@ -1,0 +1,11 @@
+[package]
+name = "agentmochi-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "命令行入口"
+
+[[bin]]
+name = "agentmochi"
+path = "src/main.rs"
