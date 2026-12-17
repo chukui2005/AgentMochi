@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agentmochi-adapters"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "agentmochi-core",
  "reqwest",
@@ -17,7 +17,7 @@ dependencies = [
 
 [[package]]
 name = "agentmochi-cli"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "agentmochi-adapters",
  "agentmochi-core",
@@ -29,7 +29,7 @@ dependencies = [
 
 [[package]]
 name = "agentmochi-core"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "rust_decimal",
  "serde",
@@ -42,11 +42,11 @@ dependencies = [
 
 [[package]]
 name = "agentmochi-ui"
-version = "0.0.3"
+version = "0.0.4"
 
 [[package]]
 name = "agentmochi-windows"
-version = "0.0.3"
+version = "0.0.4"
 
 [[package]]
 name = "arrayvec"

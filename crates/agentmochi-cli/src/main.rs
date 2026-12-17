@@ -1,11 +1,20 @@
 use agentmochi_adapters::HttpTransport;
 use agentmochi_cli::balance::run_balance;
-use agentmochi_core::{config::ConfigStore, credentials::AuthorizedCredential, model::Account};
+use agentmochi_cli::{
+    claude::{bridge_sample, read_claude_quota},
+    codex::{StdCodexFactory, codex_notice, run_codex_quota},
+    quota::{QuotaError, now_unix},
+};
+use agentmochi_core::{
+    config::ConfigStore,
+    credentials::AuthorizedCredential,
+    model::{Account, Provider},
+};
 use std::{
     env,
     error::Error,
     io::{self, IsTerminal, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
@@ -16,10 +25,16 @@ const USAGE: &str = "AgentMochi • Windows
   agentmochi credential set <account-id>
   agentmochi credential check <account-id>
   agentmochi balance <account-id> [--account]
+  agentmochi claude-bridge <account-id>
+  agentmochi quota <account-id> [--codex-exe <绝对 codex.exe 路径>]
 balance 仅在该账号启用并经确认后解密本机凭据，向固定官方地址发起一次 HTTPS 请求。
 OpenRouter 默认只查 Key 限额，加 --account 才查账户额度，两者互不替代；
 其他服务只有账户余额，不接受 --account。
-密钥仅在确认后通过终端输入。check 仅验证本机解密，不联网。";
+密钥仅在确认后通过终端输入。check 仅验证本机解密，不联网。
+claude-bridge 由用户手动加入 Claude Code statusLine，从 stdin 读取有界 JSON，
+只保存白名单额度字段且不输出内容；quota 对 Claude 只重读最近样本，对 Codex
+仅在交互终端确认当前登录对应别名和绝对 codex.exe 路径后启动一次 app-server，
+不保存路径、不读取凭据或日志、不猜测账号身份。其他服务暂不支持额度查询。";
 
 fn main() -> ExitCode {
     match run() {
@@ -125,6 +140,51 @@ fn run() -> Result<(), Box<dyn Error>> {
             )?;
             println!("{}", output.to_json()?);
         }
+        ["claude-bridge", id] => {
+            if let Ok(id) = id.parse::<u64>() {
+                let mut stdin = io::stdin().lock();
+                let _ = bridge_sample(&root, &store, id, &mut stdin, now_unix());
+            }
+        }
+        ["quota", rest @ ..] => {
+            let (id, codex_exe) = match rest {
+                [id] => (*id, None),
+                [id, "--codex-exe", path] => (*id, Some(*path)),
+                _ => {
+                    return Err(
+                        "用法：agentmochi quota <账号 ID> [--codex-exe <绝对 codex.exe 路径>]"
+                            .into(),
+                    );
+                }
+            };
+            let id = id.parse::<u64>().map_err(|_| "账号 ID 无效")?;
+            let config = store.load()?;
+            let account = config
+                .accounts
+                .iter()
+                .find(|account| account.id == id)
+                .ok_or("找不到该账号")?;
+            if !account.enabled {
+                return Err(QuotaError::Disabled.into());
+            }
+            let output = match account.provider {
+                Provider::ClaudeCode => {
+                    if codex_exe.is_some() {
+                        return Err(QuotaError::CodexExeNotAllowed.into());
+                    }
+                    read_claude_quota(&root, &store, id, now_unix())?
+                }
+                Provider::Codex => {
+                    let Some(path) = codex_exe else {
+                        return Err(QuotaError::CodexExeRequired.into());
+                    };
+                    let factory = StdCodexFactory;
+                    run_codex_quota(&store, id, path, &factory, &confirm_codex, &now_unix)?
+                }
+                _ => return Err(QuotaError::UnsupportedProvider.into()),
+            };
+            println!("{}", output.to_json()?);
+        }
         _ => return Err(USAGE.into()),
     }
     Ok(())
@@ -135,6 +195,16 @@ fn confirm_balance(account: &Account) -> bool {
         "允许使用账号 #{} ({}) 的本机 DPAPI 凭据发起上述查询？[y/N] ",
         account.id, account.alias
     );
+    let mut answer = String::new();
+    io::stderr().flush().is_ok()
+        && io::stdin().is_terminal()
+        && io::stdin().read_line(&mut answer).is_ok()
+        && answer.trim().eq_ignore_ascii_case("y")
+}
+
+fn confirm_codex(account: &Account, exe: &Path) -> bool {
+    eprintln!("{}", codex_notice(account, exe));
+    eprint!("确认以上别名与路径对应当前 Codex 登录？[y/N] ");
     let mut answer = String::new();
     io::stderr().flush().is_ok()
         && io::stdin().is_terminal()

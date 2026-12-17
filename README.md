@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · [Build](docs/build.md) · [OpenSpec tasks](openspec/changes/add-agentmochi-windows-mvp/tasks.md)
 
-A Windows x64 quota monitor under development. Version 0.0.3 adds interactive balance queries for DeepSeek, Kimi (China) and OpenRouter. Run `agentmochi --help` for commands. Offline tests use simulated responses. Live account validation and desktop views are pending.
+A Windows x64 quota monitor under development. Version 0.0.4 adds [Claude Code and Codex quota windows](docs/quota.md) alongside balance queries for DeepSeek, Kimi (China) and OpenRouter. Run `agentmochi --help` for commands. Offline tests use simulated responses. Live account validation and desktop views are pending.
 
 [Local data guide](docs/local-data.md) · [Balance queries](docs/balance.md)
 

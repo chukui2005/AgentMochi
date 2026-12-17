@@ -16,6 +16,4 @@ agentmochi-core = { path = "../agentmochi-core" }
 rpassword = "7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-
-[dev-dependencies]
 tempfile = "3"

@@ -1,4 +1,4 @@
-# v0.0.2 本地配置与凭据
+# 本地配置、凭据与额度样本
 
 在 PowerShell 中运行 [构建步骤](build.md) 后可试用以下命令。此处的配置和凭据命令均不联网。自 0.0.3 起，[余额查询](balance.md)需要单独授权联网。只有显式执行 init 才创建配置。重复初始化不会覆盖已有文件。
 
@@ -19,6 +19,10 @@ $mochi = ".\target\release\agentmochi.exe"
 | config.json.bak | 上一次配置，恢复前校验结构、版本与字段值 |
 | config.lock | 通过文件锁串行化写入。进程退出时锁自动释放 |
 | credentials\7.dpapi | 示例账号 7 的当前 Windows 用户 DPAPI 密文，与服务和账号 ID 绑定 |
+| quota\claude\8.json | 示例账号 8 的最近一次有效状态栏额度样本，含账号 ID、采样时间与窗口数据 |
+| quota\claude\8.lock | 并发写入同一账号样本时使用的锁文件 |
+
+从 0.0.4 起，只有手动配置 [Claude Code 桥接](quota.md) 后才会产生该服务的样本。停用桥接并等命令退出后，可删除对应 ID 的 JSON 和锁文件。删除后下次查询显示等待数据。Codex 的单次查询不在此目录保存限额或客户端路径。
 
 ## 离线试用
 
