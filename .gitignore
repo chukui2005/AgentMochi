@@ -1,4 +1,5 @@
 /target/
+/.dsh-target/
 .env
 .env.*
 *.pdb

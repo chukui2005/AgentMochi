@@ -14,6 +14,22 @@ DSH 先核对分支和范围，按契约编写实现、离线测试和用法。�
 
 ## 交接与验收
 
+DSH 在 Windows 的 workspace-write 会话里直接运行下列脚本。日常可省略 -Release。给首次构建预留至少 300 秒的命令超时，不重定向原生命令输出，避免低完整性环境中的 PowerShell 管道访问错误。
+
+```powershell
+& .\scripts\Test-DshWorkspace.ps1 -Release
+```
+
+脚本使用仓库根目录下独立的 .dsh-target，执行格式检查、Clippy、工作区测试及可选的发布构建。保留脚本运行前的环境变量。DSH 若过滤所有编号 Git 配置键，脚本在运行期间移除失去对应键的计数。测试使用离线锁定依赖，新依赖由 Codex 检查后预取并同步锁文件。修改源码用 DSH 文件工具，现有文件可能无法从沙箱 PowerShell 直接覆写。
+
+Codex 用标准 target 独立重建，不直接采用 DSH 生成的可执行文件。按[效率记录](efficiency.md)统计有据可查的用量和耗时。
+
+### Windows 环境排查
+
+遇到 grantWrite 的 Win32 5，先检查当前用户对工作目录根的 WRITE_DAC 和 WRITE_OWNER。DSH 0.3.0-rc.3 在工作区根缓存能力 SID、删除限制及低完整性标签。不要把授权扩大到整盘或家庭目录。若出现构建锁拒绝访问，核对是否使用独立的 .dsh-target，首次创建应由 DSH 沙箱完成。
+
+### 独立验收
+
 DSH 返回任务号、文件、测试命令与结果、失败项及未验证范围。Codex 独立查看新增文件和 diff，复核隐私、异常分支和兼容性，执行[构建检查](../build.md)。返工记录应包含输入、实际、预期和复测结果。
 
 通过后由 Codex 逐项更新 OpenSpec，复读进度，运行严格校验，并在 docs/reviews 中留下版本记录。真实账号验证另记[核验表](../providers.md)。没有对账证据时保留待验证状态。
