@@ -1,8 +1,9 @@
 //! 查询流程：校验凭据，向固定地址发起一次请求，再解析响应。
 
 use crate::{
-    endpoint::{BalanceTarget, endpoint},
+    endpoint::{BalanceTarget, GLM_QUOTA_URL, endpoint},
     error::BalanceError,
+    glm::{GlmQuotaReport, parse_glm},
     parse::{BalanceReport, parse},
     transport::{Transport, TransportRequest},
 };
@@ -21,6 +22,21 @@ pub fn fetch_balance(
     let response = transport.get(&request)?;
     check_status(response.status, response.retry_after_seconds)?;
     parse(target.provider, target.scope, &response.body)
+}
+
+/// GLM Coding Plan 单次查询。只访问固定地址；传输层对该地址使用原始 Key 作为
+/// Authorization，不使用 Bearer。
+pub fn fetch_glm_quota(
+    transport: &dyn Transport,
+    secret: &[u8],
+) -> Result<GlmQuotaReport, BalanceError> {
+    if !valid_secret(secret) {
+        return Err(BalanceError::InvalidSecret);
+    }
+    let request = TransportRequest::new(GLM_QUOTA_URL, secret)?;
+    let response = transport.get(&request)?;
+    check_status(response.status, response.retry_after_seconds)?;
+    parse_glm(&response.body)
 }
 
 /// 凭据必须是可放入请求头的可见 ASCII 字符，避免换行或空值。

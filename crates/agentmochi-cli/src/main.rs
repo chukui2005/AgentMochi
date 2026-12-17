@@ -1,9 +1,12 @@
 use agentmochi_adapters::HttpTransport;
+use agentmochi_cli::addkey::{KEY_SERVICE_LIST, is_key_service, providers_text};
 use agentmochi_cli::balance::run_balance;
 use agentmochi_cli::{
     claude::{bridge_sample, read_claude_quota},
     codex::{StdCodexFactory, codex_notice, run_codex_quota},
     quota::{QuotaError, now_unix},
+    refresh::run_refresh,
+    status::run_status,
 };
 use agentmochi_core::{
     config::ConfigStore,
@@ -20,13 +23,25 @@ use std::{
 
 const USAGE: &str = "AgentMochi • Windows
   agentmochi --version
+  agentmochi providers
   agentmochi config init | check | restore
   agentmochi config interval <seconds>
   agentmochi credential set <account-id>
   agentmochi credential check <account-id>
+  agentmochi add-key <account-id>
   agentmochi balance <account-id> [--account]
   agentmochi claude-bridge <account-id>
   agentmochi quota <account-id> [--codex-exe <绝对 codex.exe 路径>]
+  agentmochi refresh [<account-id>] [--codex-exe <绝对 codex.exe 路径>]
+  agentmochi status --json
+providers 列出九家服务及支持范围，不需要本地配置。
+add-key 仅支持 DeepSeek、Kimi、OpenRouter、智谱 GLM 的已启用账号，复用 credential set 的
+DPAPI 保存流程；密钥只在交互终端隐藏输入，不接受命令行或管道传入。
+refresh 默认刷新全部启用账号；Claude 只重读本地样本；Codex 需要显式绝对路径并在交互终端
+确认且不落盘；余额与 GLM 逐一授权后各请求一次固定地址。非交互时不联网、不解密。
+status --json 绝对只读：不联网、不读取凭据、不启动进程，只读配置与本地样本/快照。
+refresh 与 status 的标准输出为单一 JSON，诊断只写标准错误；退出码 0 成功，
+1 全部失败或参数错误，2 部分失败。
 balance 仅在该账号启用并经确认后解密本机凭据，向固定官方地址发起一次 HTTPS 请求。
 OpenRouter 默认只查 Key 限额，加 --account 才查账户额度，两者互不替代；
 其他服务只有账户余额，不接受 --account。
@@ -38,7 +53,7 @@ claude-bridge 由用户手动加入 Claude Code statusLine，从 stdin 读取有
 
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("{err}");
             ExitCode::FAILURE
@@ -46,17 +61,21 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), Box<dyn Error>> {
+fn run() -> Result<ExitCode, Box<dyn Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let args: Vec<_> = args.iter().map(|a| a.to_str().unwrap_or("")).collect();
     match args.as_slice() {
         [] | ["--help"] | ["-h"] => {
             println!("{USAGE}");
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
         ["--version"] => {
             println!("AgentMochi {}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
+        }
+        ["providers"] => {
+            print!("{}", providers_text());
+            return Ok(ExitCode::SUCCESS);
         }
         _ => {}
     }
@@ -98,22 +117,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .find(|a| a.id == id)
                 .ok_or("找不到该账号")?;
             let write = *action == "set";
-            let verb = if write {
-                "保存或覆盖"
-            } else {
-                "读取并验证"
-            };
-            let cred = AuthorizedCredential::request(&root, account, |a| {
-                eprint!(
-                    "允许{} {:?} 账号 #{} ({}) 的本机 DPAPI 凭据？[y/N] ",
-                    verb, a.provider, a.id, a.alias
-                );
-                let mut answer = String::new();
-                io::stderr().flush().is_ok()
-                    && io::stdin().is_terminal()
-                    && io::stdin().read_line(&mut answer).is_ok()
-                    && answer.trim().eq_ignore_ascii_case("y")
-            })?;
+            let cred =
+                AuthorizedCredential::request(&root, account, |a| confirm_credential(a, write))?;
             if write {
                 cred.save(|| rpassword::prompt_password("输入 API Key（隐藏输入）："))?;
                 println!("已加密保存");
@@ -121,6 +126,28 @@ fn run() -> Result<(), Box<dyn Error>> {
                 cred.with_secret(|_| ())?;
                 println!("本地解密成功，未验证远端授权");
             }
+        }
+        ["add-key", id] => {
+            let id = id.parse::<u64>().map_err(|_| "账号 ID 无效")?;
+            let config = store.load()?;
+            let account = config
+                .accounts
+                .iter()
+                .find(|a| a.id == id)
+                .ok_or("找不到该账号")?;
+            if !account.enabled {
+                return Err("账号未启用，未读取或保存凭据".into());
+            }
+            if !is_key_service(account.provider) {
+                return Err(format!(
+                    "该服务不使用 API Key（仅支持 {KEY_SERVICE_LIST}），未读取或保存凭据"
+                )
+                .into());
+            }
+            let cred =
+                AuthorizedCredential::request(&root, account, |a| confirm_credential(a, true))?;
+            cred.save(|| rpassword::prompt_password("输入 API Key（隐藏输入）："))?;
+            println!("已加密保存");
         }
         ["balance", rest @ ..] => {
             let (id, account_scope) = match rest {
@@ -185,9 +212,85 @@ fn run() -> Result<(), Box<dyn Error>> {
             };
             println!("{}", output.to_json()?);
         }
+        ["refresh", rest @ ..] => {
+            let args = parse_refresh_args(rest)?;
+            let transport = HttpTransport::new().map_err(|_| "无法初始化 HTTPS 客户端")?;
+            let outcome = run_refresh(
+                &root,
+                &store,
+                args.target,
+                args.codex_exe,
+                &transport,
+                &confirm_balance,
+                &confirm_codex,
+                &StdCodexFactory,
+                &now_unix,
+            )?;
+            println!("{}", outcome.report.to_json()?);
+            return Ok(ExitCode::from(outcome.exit.code()));
+        }
+        ["status", "--json"] => {
+            let report = run_status(&root, &store, &now_unix)?;
+            println!("{}", report.to_json()?);
+        }
+        ["status", ..] => {
+            return Err("用法：agentmochi status --json".into());
+        }
         _ => return Err(USAGE.into()),
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
+}
+
+struct RefreshArgs<'a> {
+    target: Option<u64>,
+    codex_exe: Option<&'a str>,
+}
+
+fn parse_refresh_args<'a>(args: &[&'a str]) -> Result<RefreshArgs<'a>, Box<dyn Error>> {
+    const USAGE: &str = "用法：agentmochi refresh [<账号 ID>] [--codex-exe <绝对 codex.exe 路径>]";
+    let mut target = None;
+    let mut codex_exe = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index] {
+            "--codex-exe" => {
+                if codex_exe.is_some() {
+                    return Err(USAGE.into());
+                }
+                let Some(path) = args.get(index + 1) else {
+                    return Err(USAGE.into());
+                };
+                codex_exe = Some(*path);
+                index += 2;
+            }
+            value if value.starts_with('-') => return Err(USAGE.into()),
+            value => {
+                if target.is_some() {
+                    return Err(USAGE.into());
+                }
+                target = Some(value.parse::<u64>().map_err(|_| "账号 ID 无效")?);
+                index += 1;
+            }
+        }
+    }
+    Ok(RefreshArgs { target, codex_exe })
+}
+
+fn confirm_credential(account: &Account, write: bool) -> bool {
+    let verb = if write {
+        "保存或覆盖"
+    } else {
+        "读取并验证"
+    };
+    eprint!(
+        "允许{} {:?} 账号 #{} ({}) 的本机 DPAPI 凭据？[y/N] ",
+        verb, account.provider, account.id, account.alias
+    );
+    let mut answer = String::new();
+    io::stderr().flush().is_ok()
+        && io::stdin().is_terminal()
+        && io::stdin().read_line(&mut answer).is_ok()
+        && answer.trim().eq_ignore_ascii_case("y")
 }
 
 fn confirm_balance(account: &Account) -> bool {

@@ -9,12 +9,15 @@ pub const DEEPSEEK_BALANCE_URL: &str = "https://api.deepseek.com/user/balance";
 pub const KIMI_BALANCE_URL: &str = "https://api.moonshot.cn/v1/users/me/balance";
 pub const OPENROUTER_KEY_URL: &str = "https://openrouter.ai/api/v1/key";
 pub const OPENROUTER_CREDITS_URL: &str = "https://openrouter.ai/api/v1/credits";
+/// 智谱 GLM Coding Plan 官方插件使用的唯一额度地址。
+pub const GLM_QUOTA_URL: &str = "https://open.bigmodel.cn/api/monitor/usage/quota/limit";
 
-pub const KNOWN_URLS: [&str; 4] = [
+pub const KNOWN_URLS: [&str; 5] = [
     DEEPSEEK_BALANCE_URL,
     KIMI_BALANCE_URL,
     OPENROUTER_KEY_URL,
     OPENROUTER_CREDITS_URL,
+    GLM_QUOTA_URL,
 ];
 
 /// 查询范围。Key 限额与账户余额相互独立，一方失败不触发另一方。
@@ -70,6 +73,7 @@ pub fn provider_label(provider: Provider) -> Option<&'static str> {
         Provider::Deepseek => Some("DeepSeek"),
         Provider::Kimi => Some("Kimi 开放平台"),
         Provider::Openrouter => Some("OpenRouter"),
+        Provider::Glm => Some("智谱 GLM"),
         _ => None,
     }
 }
@@ -86,12 +90,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_four_official_https_paths_are_known() {
-        assert_eq!(KNOWN_URLS.len(), 4);
+    fn only_five_official_https_paths_are_known() {
+        assert_eq!(KNOWN_URLS.len(), 5);
         assert!(KNOWN_URLS.iter().all(|url| url.starts_with("https://")));
+        assert!(is_known_url(GLM_QUOTA_URL));
+        assert_eq!(
+            GLM_QUOTA_URL,
+            "https://open.bigmodel.cn/api/monitor/usage/quota/limit"
+        );
         assert!(!is_known_url("http://api.deepseek.com/user/balance"));
         assert!(!is_known_url("https://api.deepseek.com/user/balance?x=1"));
         assert!(!is_known_url("https://evil.example/user/balance"));
+        assert!(!is_known_url(
+            "https://open.bigmodel.cn/api/monitor/usage/quota/limit?x=1"
+        ));
     }
 
     #[test]

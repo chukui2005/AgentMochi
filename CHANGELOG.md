@@ -1,5 +1,11 @@
 # 版本记录
 
+## 0.0.5 · 2026-12-17
+
+- 新增 [providers、add-key、refresh 和 status --json](docs/cli.md)。统一查看已启用账号，保留既有 balance 和 quota 命令。
+- 智谱中国站个人版 Coding Plan 支持查询套餐用量与工具调用信息。百分比方向仍需[真实账号核验](docs/providers.md)。
+- 沿用 v1 配置和 DPAPI 凭据。回退时换回 0.0.4 可执行文件，旧版忽略新增的刷新缓存。
+
 ## 0.0.4 · 2026-12-17
 
 - 新增 [订阅额度查询](docs/quota.md)。Claude Code 通过用户配置的状态栏命令提供最近样本。Codex 通过用户指定的官方客户端查询当前登录账号。

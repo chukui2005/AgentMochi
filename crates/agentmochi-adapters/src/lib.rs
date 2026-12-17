@@ -5,15 +5,18 @@
 pub mod endpoint;
 pub mod error;
 pub mod fetch;
+pub mod glm;
 pub mod parse;
 pub mod quota;
 pub mod transport;
 
 pub use endpoint::{BalanceTarget, Scope};
 pub use error::{BalanceError, TransportError};
-pub use fetch::fetch_balance;
+pub use fetch::{fetch_balance, fetch_glm_quota};
+pub use glm::{GlmKind, GlmLimit, GlmQuotaReport, parse_glm};
 pub use parse::{
-    BalanceAmount, BalanceMetric, BalanceReport, CreditsInfo, Currency, KeyLimitInfo, KeyLimitState,
+    BalanceAmount, BalanceMetric, BalanceReport, CreditsInfo, Currency, KeyLimitInfo,
+    KeyLimitState, safe_reset,
 };
 pub use quota::{
     CLAUDE_FIVE_HOUR_LIMIT_ID, CLAUDE_FIVE_HOUR_MINUTES, CLAUDE_SEVEN_DAY_LIMIT_ID,

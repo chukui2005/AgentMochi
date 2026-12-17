@@ -21,6 +21,10 @@ $mochi = ".\target\release\agentmochi.exe"
 | credentials\7.dpapi | 示例账号 7 的当前 Windows 用户 DPAPI 密文，与服务和账号 ID 绑定 |
 | quota\claude\8.json | 示例账号 8 的最近一次有效状态栏额度样本，含账号 ID、采样时间与窗口数据 |
 | quota\claude\8.lock | 并发写入同一账号样本时使用的锁文件 |
+| snapshots\glm\9.json | v0.0.5 起，示例账号 9 最近的刷新状态、时间及上次成功指标 |
+| snapshots\glm\9.lock | 同一服务和账号的刷新锁 |
+
+[统一命令](cli.md)中的 `refresh` 为 deepseek、kimi、openrouter 和 glm 各建独立子目录。快照是本地明文 JSON，包含额度信息，请勿公开。若需清除，等该账号刷新退出后删除对应的 JSON 和锁文件。原有 `balance` 命令不更新快照。为同一 ID 更换 Key 后请重新刷新，切换实际账号请用新 ID，避免沿用旧指标。
 
 从 0.0.4 起，只有手动配置 [Claude Code 桥接](quota.md) 后才会产生该服务的样本。停用桥接并等命令退出后，可删除对应 ID 的 JSON 和锁文件。删除后下次查询显示等待数据。Codex 的单次查询不在此目录保存限额或客户端路径。
 

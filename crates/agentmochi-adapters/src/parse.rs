@@ -3,13 +3,13 @@
 use crate::{endpoint::Scope, error::BalanceError};
 use agentmochi_core::model::Provider;
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 type Result<T> = std::result::Result<T, BalanceError>;
 
 /// 只接受已知币种，上游给出的其他字符串不进入输出。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Currency {
     #[serde(rename = "CNY")]
     Cny,
@@ -38,7 +38,7 @@ impl Currency {
 }
 
 /// 余额类指标。缺值保持 None，不补零。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BalanceAmount {
     pub currency: Currency,
     /// 服务给出的可用总额。
@@ -61,7 +61,7 @@ pub struct BalanceAmount {
 }
 
 /// Key 上限状态。只有服务明确返回 null 才算未设上限，字段缺失视为未知。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyLimitState {
     Unlimited,
@@ -70,7 +70,7 @@ pub enum KeyLimitState {
 }
 
 /// OpenRouter Key 限额。未设上限不等于余额无限，缺值也不等于未设上限。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyLimitInfo {
     pub currency: Currency,
     pub limit_state: KeyLimitState,
@@ -83,7 +83,7 @@ pub struct KeyLimitInfo {
 }
 
 /// OpenRouter 账户额度。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreditsInfo {
     pub currency: Currency,
     pub total: Option<Decimal>,
@@ -92,7 +92,7 @@ pub struct CreditsInfo {
     pub remaining: Option<Decimal>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BalanceMetric {
     Balance(BalanceAmount),
@@ -315,7 +315,7 @@ fn amount(value: Option<&Value>) -> Option<Decimal> {
 }
 
 /// 只接受已知周期关键字或严格的 UTC 时间戳，其余文本丢弃。
-fn safe_reset(raw: &str) -> Option<String> {
+pub fn safe_reset(raw: &str) -> Option<String> {
     let value = raw.trim();
     let known = ["daily", "weekly", "monthly"];
     if known

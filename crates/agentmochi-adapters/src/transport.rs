@@ -1,6 +1,9 @@
 //! 传输隔离层：真实实现使用 reqwest blocking + rustls，测试使用内存实现。
 
-use crate::{endpoint::is_known_url, error::TransportError};
+use crate::{
+    endpoint::{GLM_QUOTA_URL, is_known_url},
+    error::TransportError,
+};
 use std::{fmt, io::Read, time::Duration};
 use zeroize::Zeroizing;
 
@@ -19,6 +22,7 @@ const BEARER_PREFIX: &[u8] = b"Bearer ";
 pub struct TransportRequest<'a> {
     url: &'a str,
     bearer: &'a [u8],
+    raw_authorization: bool,
 }
 
 impl<'a> TransportRequest<'a> {
@@ -26,7 +30,11 @@ impl<'a> TransportRequest<'a> {
         if !is_known_url(url) {
             return Err(TransportError::NotAllowed);
         }
-        Ok(Self { url, bearer })
+        Ok(Self {
+            url,
+            bearer,
+            raw_authorization: url == GLM_QUOTA_URL,
+        })
     }
 
     pub fn url(&self) -> &'a str {
@@ -35,6 +43,11 @@ impl<'a> TransportRequest<'a> {
 
     pub fn bearer(&self) -> &'a [u8] {
         self.bearer
+    }
+
+    /// 仅 GLM 固定地址使用原始 Key 作为 Authorization，其余地址保持 Bearer。
+    pub fn raw_authorization(&self) -> bool {
+        self.raw_authorization
     }
 }
 
@@ -88,7 +101,7 @@ impl Transport for HttpTransport {
         if !is_known_url(request.url()) {
             return Err(TransportError::NotAllowed);
         }
-        let value = bearer_header(request.bearer())?;
+        let value = authorization_header(request.bearer(), request.raw_authorization())?;
         // 单次发送：reqwest 不自动重试，这里也不包重试循环。
         let response = self
             .client
@@ -125,9 +138,17 @@ impl Transport for HttpTransport {
 }
 
 /// 组装授权头并标记为敏感，避免进入日志、诊断或调试输出。
-fn bearer_header(secret: &[u8]) -> Result<reqwest::header::HeaderValue, TransportError> {
-    let mut buffer = Zeroizing::new(Vec::with_capacity(BEARER_PREFIX.len() + secret.len()));
-    buffer.extend_from_slice(BEARER_PREFIX);
+/// 只接受可见 ASCII，拒绝空值、空白与控制字节，防止请求头注入。
+fn authorization_header(
+    secret: &[u8],
+    raw: bool,
+) -> Result<reqwest::header::HeaderValue, TransportError> {
+    if secret.is_empty() || !secret.iter().all(|byte| (0x21..=0x7e).contains(byte)) {
+        return Err(TransportError::MalformedRequest);
+    }
+    let prefix: &[u8] = if raw { b"" } else { BEARER_PREFIX };
+    let mut buffer = Zeroizing::new(Vec::with_capacity(prefix.len() + secret.len()));
+    buffer.extend_from_slice(prefix);
     buffer.extend_from_slice(secret);
     let mut value = reqwest::header::HeaderValue::from_bytes(&buffer)
         .map_err(|_| TransportError::MalformedRequest)?;
@@ -191,19 +212,45 @@ mod tests {
 
     #[test]
     fn authorization_header_is_bearer_and_marked_sensitive() {
-        let header = bearer_header(b"fictional-test-key").unwrap();
+        let header = authorization_header(b"fictional-test-key", false).unwrap();
         assert_eq!(header.to_str().unwrap(), "Bearer fictional-test-key");
         assert!(header.is_sensitive());
     }
 
     #[test]
+    fn only_glm_uses_raw_authorization_without_bearer() {
+        let header = authorization_header(b"fictional-test-key", true).unwrap();
+        assert_eq!(header.to_str().unwrap(), "fictional-test-key");
+        assert!(header.is_sensitive());
+        assert!(
+            TransportRequest::new(GLM_QUOTA_URL, b"key")
+                .unwrap()
+                .raw_authorization()
+        );
+        assert!(
+            !TransportRequest::new("https://api.deepseek.com/user/balance", b"key")
+                .unwrap()
+                .raw_authorization()
+        );
+    }
+
+    #[test]
     fn authorization_header_rejects_control_bytes() {
-        let secrets: [&[u8]; 3] = [b"bad\r\nvalue", b"bad\nvalue", b"bad\0value"];
+        let secrets: [&[u8]; 6] = [
+            b"bad\r\nvalue",
+            b"bad\nvalue",
+            b"bad\0value",
+            b"",
+            b"with space",
+            b"\x7f",
+        ];
         for secret in secrets {
-            assert!(matches!(
-                bearer_header(secret),
-                Err(TransportError::MalformedRequest)
-            ));
+            for raw in [false, true] {
+                assert!(matches!(
+                    authorization_header(secret, raw),
+                    Err(TransportError::MalformedRequest)
+                ));
+            }
         }
     }
 

@@ -4,7 +4,7 @@
 
 use agentmochi_core::model::QuotaWindow;
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub const CLAUDE_FIVE_HOUR_LIMIT_ID: &str = "five_hour";
@@ -68,7 +68,7 @@ pub struct CodexQuotaReport {
     pub credits: Vec<QuotaCredits>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CreditsState {
     Missing,
