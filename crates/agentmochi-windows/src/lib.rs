@@ -6,7 +6,11 @@
 #[cfg(windows)]
 mod autostart;
 #[cfg(windows)]
+mod details;
+#[cfg(windows)]
 mod icon;
+#[cfg(windows)]
+mod interact;
 #[cfg(windows)]
 mod lifecycle;
 #[cfg(windows)]
@@ -54,10 +58,53 @@ impl fmt::Display for TrayError {
 
 impl std::error::Error for TrayError {}
 
+use agentmochi_core::{
+    model::{Account, Provider},
+    summary::{Preferences, Summary},
+};
+
+/// An immutable local snapshot shared by hit testing, hover and details.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Panel {
+    pub summary: Summary,
+    pub preferences: Preferences,
+    pub rows: Vec<Detail>,
+    pub notice: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Detail {
+    pub account: Account,
+    pub urgent: bool,
+    /// Fixed labels and sanitized values only. No credentials or raw upstream text.
+    pub lines: Vec<String>,
+    /// None when refresh is unavailable. Otherwise a one-shot consent prompt.
+    pub confirmation: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    Refresh(Account),
+    Pin(Provider, bool),
+    Slots(u8),
+    Urgent(bool),
+    Visible(bool),
+}
+
 /// 托盘单实例成功后可启动的后台任务；由 CLI 注入，退出清理时调用 stop。
 pub trait TrayBackground {
     fn start(&mut self);
     fn stop(&mut self);
+    fn panel(&self) -> Panel {
+        Panel {
+            summary: self.summary(),
+            ..Panel::default()
+        }
+    }
+    /// Nonblocking. False if the worker cannot accept this action.
+    fn dispatch(&self, _action: Action) -> bool {
+        false
+    }
     /// 当前任务栏摘要；默认空摘要（不显示摘要窗）。
     fn summary(&self) -> agentmochi_core::summary::Summary {
         Default::default()

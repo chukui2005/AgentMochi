@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · [Build](docs/build.md) · [OpenSpec tasks](openspec/changes/add-agentmochi-windows-mvp/tasks.md)
 
-AgentMochi is a Windows x64 quota monitor. Version 0.0.8 adds a [native quota strip](docs/summary.md) beside the primary taskbar. Run `agentmochi tray` to start the [tray](docs/tray.md). Use `agentmochi summary pins kimi deepseek` to set the preferred order. A low quota can temporarily take a slot. Your pins return when the alert clears.
+AgentMochi is a Windows x64 quota monitor. Start the [tray](docs/tray.md) with `agentmochi tray`. In 0.0.9, hover over a [quota tile](docs/summary.md) for a quick reading, click for [account details](docs/panel.md), or right-click to refresh a specific account. Confirming a single refresh does not enable background monitoring.
 
 The strip reads local data. To opt in to [background refresh and history](docs/monitor.md) for an existing account such as 7, confirm `agentmochi monitor enable 7` in a terminal. Run `agentmochi monitor disable 7` to revoke access. See the [roadmap](ROADMAP.md) for upcoming features.
 

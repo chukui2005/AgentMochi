@@ -3,20 +3,25 @@
 //! 只有显式执行 `monitor enable` 并交互确认的已启用账号才会被后台读取或联网。
 //! 授权文件与调度状态位于 %APPDATA% 私有目录，按服务与内部账号隔离。
 
-use agentmochi_adapters::Transport;
+use agentmochi_adapters::{
+    HttpTransport, Transport, TransportError, TransportRequest, TransportResponse,
+};
 use agentmochi_core::{
     config::{Config, ConfigError, ConfigStore},
     model::{Account, Provider},
     scheduler::{AccountSchedule, AttemptOutcome},
-    summary::Summary,
+    summary::{MAX_PINS, MAX_SLOTS, MIN_SLOTS, Summary},
 };
+use agentmochi_windows::{Action, Panel};
 use std::{
+    collections::HashSet,
     error::Error,
     fmt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{RecvTimeoutError, Sender, SyncSender, TrySendError},
     },
     thread::JoinHandle,
     time::Duration,
@@ -667,17 +672,41 @@ pub fn run_account_once<T: Transport + Sync>(
     }
 }
 
-/// 托盘后台服务：单实例成功后启动，在独立线程运行 tokio 调度，退出时停止并回收。
+/// 面板动作队列上限；满时拒绝新动作，避免积压。
+const ACTION_QUEUE_CAPACITY: usize = 16;
+
+/// 把注入的线程安全传输适配为调度与动作共用的 `Transport`。
+struct SharedTransport(Arc<dyn Transport + Send + Sync>);
+
+impl Transport for SharedTransport {
+    fn get(&self, request: &TransportRequest<'_>) -> Result<TransportResponse, TransportError> {
+        self.0.get(request)
+    }
+}
+
+/// 托盘后台服务：单实例成功后启动，在独立线程运行 tokio 调度、摘要与动作队列，
+/// 退出时停止并回收。
 pub struct MonitorService {
     root: PathBuf,
+    transport: Option<Arc<SharedTransport>>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     done: Option<std::sync::mpsc::Receiver<()>>,
-    summary: Arc<RwLock<Summary>>,
+    panel: Arc<RwLock<Panel>>,
+    notice: Arc<Mutex<String>>,
     summary_stop: Arc<AtomicBool>,
-    summary_wake: Option<std::sync::mpsc::Sender<()>>,
+    summary_wake: Option<Sender<()>>,
     summary_done: Option<std::sync::mpsc::Receiver<()>>,
     summary_handle: Option<JoinHandle<()>>,
+    action_tx: Option<SyncSender<Action>>,
+    action_stop: Arc<AtomicBool>,
+    action_done: Option<std::sync::mpsc::Receiver<()>>,
+    action_handle: Option<JoinHandle<()>>,
+    settings_tx: Option<SyncSender<Action>>,
+    settings_stop: Arc<AtomicBool>,
+    settings_done: Option<std::sync::mpsc::Receiver<()>>,
+    settings_handle: Option<JoinHandle<()>>,
+    refresh_pending: Arc<Mutex<HashSet<u64>>>,
 }
 
 /// 摘要后台只读本地文件，按固定间隔刷新，退出时由通道立即唤醒。
@@ -685,16 +714,36 @@ const SUMMARY_REFRESH: Duration = Duration::from_millis(1_000);
 
 impl MonitorService {
     pub fn new(root: PathBuf) -> Self {
+        Self::build(root, None)
+    }
+
+    /// 注入传输用于离线测试；生产路径使用固定地址的 HTTPS 传输。
+    pub fn with_transport(root: PathBuf, transport: Arc<dyn Transport + Send + Sync>) -> Self {
+        Self::build(root, Some(Arc::new(SharedTransport(transport))))
+    }
+
+    fn build(root: PathBuf, transport: Option<Arc<SharedTransport>>) -> Self {
         Self {
             root,
+            transport,
             stop: Arc::new(AtomicBool::new(false)),
             handle: None,
             done: None,
-            summary: Arc::new(RwLock::new(Summary::default())),
+            panel: Arc::new(RwLock::new(Panel::default())),
+            notice: Arc::new(Mutex::new(String::new())),
             summary_stop: Arc::new(AtomicBool::new(false)),
             summary_wake: None,
             summary_done: None,
             summary_handle: None,
+            action_tx: None,
+            action_stop: Arc::new(AtomicBool::new(false)),
+            action_done: None,
+            action_handle: None,
+            settings_tx: None,
+            settings_stop: Arc::new(AtomicBool::new(false)),
+            settings_done: None,
+            settings_handle: None,
+            refresh_pending: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -705,21 +754,26 @@ impl MonitorService {
         }
         let root = self.root.clone();
         let stop = Arc::clone(&self.summary_stop);
-        let summary = Arc::clone(&self.summary);
+        let panel = Arc::clone(&self.panel);
+        let notice = Arc::clone(&self.notice);
         let (wake_tx, wake_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         self.summary_wake = Some(wake_tx);
         self.summary_done = Some(done_rx);
         self.summary_handle = Some(std::thread::spawn(move || {
             loop {
-                let next = crate::summary::build_summary(&root, crate::quota::now_unix());
-                match summary.write() {
+                let text = match notice.lock() {
+                    Ok(guard) => guard.clone(),
+                    Err(poisoned) => poisoned.into_inner().clone(),
+                };
+                let next = crate::panel::build_panel(&root, crate::quota::now_unix(), &text);
+                match panel.write() {
                     Ok(mut slot) => *slot = next,
                     Err(poisoned) => *poisoned.into_inner() = next,
                 }
                 match wake_rx.recv_timeout(SUMMARY_REFRESH) {
-                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
                 if stop.load(Ordering::SeqCst) {
                     break;
@@ -735,16 +789,20 @@ impl MonitorService {
         }
         let root = self.root.clone();
         let stop = Arc::clone(&self.stop);
+        let injected = self.transport.clone();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         self.done = Some(done_rx);
         self.handle = Some(std::thread::spawn(move || {
             // reqwest blocking 客户端必须在 OS 线程、异步上下文之外创建和释放。
-            let transport = match agentmochi_adapters::HttpTransport::new() {
-                Ok(transport) => Arc::new(transport),
-                Err(_) => {
-                    let _ = done_tx.send(());
-                    return;
-                }
+            let transport = match injected {
+                Some(transport) => transport,
+                None => match HttpTransport::new() {
+                    Ok(transport) => Arc::new(SharedTransport(Arc::new(transport))),
+                    Err(_) => {
+                        let _ = done_tx.send(());
+                        return;
+                    }
+                },
             };
             let runtime = match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
@@ -759,7 +817,7 @@ impl MonitorService {
             };
             runtime.block_on(async {
                 let mut tasks: tokio::task::JoinSet<u64> = tokio::task::JoinSet::new();
-                let mut inflight: std::collections::HashSet<u64> = std::collections::HashSet::new();
+                let mut inflight: HashSet<u64> = HashSet::new();
                 let mut cursor: u64 = 0;
                 while !stop.load(Ordering::SeqCst) {
                     while let Some(finished) = tasks.try_join_next() {
@@ -808,26 +866,317 @@ impl MonitorService {
             drop(transport);
         }));
     }
+
+    /// 刷新动作队列：在独立线程串行执行，慢网络不阻塞摘要与设置。
+    fn spawn_actions(&mut self) {
+        if self.action_handle.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Action>(ACTION_QUEUE_CAPACITY);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let root = self.root.clone();
+        let stop = Arc::clone(&self.action_stop);
+        let pending = Arc::clone(&self.refresh_pending);
+        let notice = Arc::clone(&self.notice);
+        let wake = self.summary_wake.clone();
+        let injected = self.transport.clone();
+        self.action_tx = Some(tx);
+        self.action_done = Some(done_rx);
+        self.action_handle = Some(std::thread::spawn(move || {
+            let transport = match injected {
+                Some(transport) => Some(transport),
+                None => HttpTransport::new()
+                    .ok()
+                    .map(|http| Arc::new(SharedTransport(Arc::new(http)))),
+            };
+            while !stop.load(Ordering::SeqCst) {
+                let action = match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(action) => action,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
+                let message = match action {
+                    Action::Refresh(account) => {
+                        let message = if stop.load(Ordering::SeqCst) {
+                            format!("账号 #{} 未刷新：服务正在退出", account.id)
+                        } else {
+                            let now = || crate::quota::now_unix();
+                            execute_refresh(&root, transport.as_deref(), &account, &now)
+                        };
+                        match pending.lock() {
+                            Ok(mut guard) => {
+                                guard.remove(&account.id);
+                            }
+                            Err(poisoned) => {
+                                poisoned.into_inner().remove(&account.id);
+                            }
+                        }
+                        message
+                    }
+                    other => apply_setting(&root, other),
+                };
+                publish_notice(&notice, wake.as_ref(), message);
+            }
+            let _ = done_tx.send(());
+        }));
+    }
+
+    /// 设置队列：独立有界线程，即时写回本地偏好并唤醒摘要，不被刷新请求阻塞。
+    fn spawn_settings(&mut self) {
+        if self.settings_handle.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Action>(ACTION_QUEUE_CAPACITY);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let root = self.root.clone();
+        let stop = Arc::clone(&self.settings_stop);
+        let notice = Arc::clone(&self.notice);
+        let wake = self.summary_wake.clone();
+        self.settings_tx = Some(tx);
+        self.settings_done = Some(done_rx);
+        self.settings_handle = Some(std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let action = match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(action) => action,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
+                let message = apply_setting(&root, action);
+                publish_notice(&notice, wake.as_ref(), message);
+            }
+            let _ = done_tx.send(());
+        }));
+    }
+
+    fn set_notice(&self, message: String) {
+        match self.notice.lock() {
+            Ok(mut slot) => *slot = message,
+            Err(poisoned) => *poisoned.into_inner() = message,
+        }
+        if let Some(wake) = &self.summary_wake {
+            let _ = wake.send(());
+        }
+    }
+
+    fn clear_pending(&self, account_id: u64) {
+        match self.refresh_pending.lock() {
+            Ok(mut pending) => {
+                pending.remove(&account_id);
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().remove(&account_id);
+            }
+        }
+    }
+}
+
+fn publish_notice(notice: &Mutex<String>, wake: Option<&Sender<()>>, message: String) {
+    match notice.lock() {
+        Ok(mut slot) => *slot = message,
+        Err(poisoned) => *poisoned.into_inner() = message,
+    }
+    if let Some(wake) = wake {
+        let _ = wake.send(());
+    }
+}
+
+/// 执行单账号刷新：执行前复核账号与配置完整相同且启用，确认闭包再校验一次，
+/// 直接使用已校验的同一配置调用刷新路径，不再重新选择账号；限流、合并与历史
+/// 写入沿用既有实现，不写入任何后台监控授权。
+fn execute_refresh(
+    root: &Path,
+    transport: Option<&SharedTransport>,
+    dispatched: &Account,
+    now: &dyn Fn() -> i64,
+) -> String {
+    let store = ConfigStore::new(root);
+    let config = match store.load() {
+        Ok(config) => config,
+        Err(_) => return format!("无法读取本地配置，未刷新账号 #{}", dispatched.id),
+    };
+    let current = config
+        .accounts
+        .iter()
+        .find(|account| account.id == dispatched.id);
+    if current != Some(dispatched) || !dispatched.enabled {
+        return format!("账号 #{} 已变更或未启用，未刷新", dispatched.id);
+    }
+    if crate::panel::refresh_confirmation(dispatched).is_none() {
+        return format!("账号 #{} 的服务暂不支持在面板刷新", dispatched.id);
+    }
+    let needs_transport = matches!(
+        dispatched.provider,
+        Provider::Deepseek | Provider::Kimi | Provider::Openrouter | Provider::Glm
+    );
+    if needs_transport && transport.is_none() {
+        return format!("无法初始化网络传输，未刷新账号 #{}", dispatched.id);
+    }
+    let transport: Option<&dyn Transport> = transport.map(|shared| shared as &dyn Transport);
+    let confirm = |candidate: &Account| candidate == dispatched && candidate.enabled;
+    let (report, _) = crate::refresh::refresh_validated_account(
+        root,
+        &store,
+        &config,
+        dispatched,
+        transport,
+        &confirm,
+        now,
+        coordination::now_ns(),
+    );
+    refresh_notice(dispatched.id, report.status)
+}
+
+fn refresh_notice(account_id: u64, status: &str) -> String {
+    match status {
+        "ok" => format!("账号 #{account_id} 刷新完成"),
+        "waiting" => format!("账号 #{account_id} 暂无新的本地样本"),
+        "expired" => format!("账号 #{account_id} 样本已过期"),
+        "needs_auth" => format!("账号 #{account_id} 需要重新授权"),
+        "cancelled" => format!("账号 #{account_id} 未通过复核，已取消"),
+        "disabled" => format!("账号 #{account_id} 未启用，未刷新"),
+        "unsupported" => format!("账号 #{account_id} 的服务暂不支持刷新"),
+        _ => format!("账号 #{account_id} 刷新失败"),
+    }
+}
+
+/// 沿用 `summary.json` 本地偏好：置顶最多两家且不替换现有置顶，设置立即写回。
+fn apply_setting(root: &Path, action: Action) -> String {
+    let mut preferences = crate::summary::load_preferences(root);
+    let mut changed = false;
+    let message = match action {
+        Action::Pin(provider, pinned) => {
+            let segment = provider_segment(provider);
+            if pinned {
+                if preferences.pins.contains(&provider) {
+                    format!("{segment} 已在置顶")
+                } else if preferences.pins.len() >= MAX_PINS {
+                    "最多置顶两家服务，未更换现有置顶".to_owned()
+                } else {
+                    preferences.pins.push(provider);
+                    changed = true;
+                    format!("已置顶 {segment}")
+                }
+            } else if let Some(index) = preferences
+                .pins
+                .iter()
+                .position(|pinned_provider| *pinned_provider == provider)
+            {
+                preferences.pins.remove(index);
+                changed = true;
+                format!("已取消置顶 {segment}")
+            } else {
+                format!("{segment} 未置顶")
+            }
+        }
+        Action::Slots(slots) => {
+            if (MIN_SLOTS..=MAX_SLOTS).contains(&slots) {
+                changed = preferences.slots != slots;
+                preferences.slots = slots;
+                format!("任务栏摘要格数已设为 {slots}")
+            } else {
+                "格数只能是 2 或 3".to_owned()
+            }
+        }
+        Action::Urgent(on) => {
+            changed = preferences.urgent_first != on;
+            preferences.urgent_first = on;
+            if on {
+                "告急优先已开启".to_owned()
+            } else {
+                "告急优先已关闭".to_owned()
+            }
+        }
+        Action::Visible(visible) => {
+            changed = preferences.visible != visible;
+            preferences.visible = visible;
+            if visible {
+                "任务栏摘要已显示".to_owned()
+            } else {
+                "任务栏摘要已隐藏".to_owned()
+            }
+        }
+        Action::Refresh(_) => return String::new(),
+    };
+    if changed && crate::summary::save_preferences(root, &preferences).is_err() {
+        return "无法写入本地偏好".to_owned();
+    }
+    message
 }
 
 impl agentmochi_windows::TrayBackground for MonitorService {
     fn start(&mut self) {
         self.spawn_summary();
         self.spawn();
+        self.spawn_actions();
+        self.spawn_settings();
     }
 
     /// UI 只从内存取摘要，不等待文件或网络。
     fn summary(&self) -> Summary {
-        match self.summary.read() {
+        match self.panel.read() {
+            Ok(guard) => guard.summary.clone(),
+            Err(poisoned) => poisoned.into_inner().summary.clone(),
+        }
+    }
+
+    /// 面板是同一批本地读取的不可变快照，只从内存复制。
+    fn panel(&self) -> Panel {
+        match self.panel.read() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
     }
 
+    /// 非阻塞入队；重复刷新与队列满时返回 false 并给出简明提示。
+    fn dispatch(&self, action: Action) -> bool {
+        if let Action::Refresh(account) = &action {
+            let Some(tx) = self.action_tx.as_ref() else {
+                return false;
+            };
+            let id = account.id;
+            let inserted = match self.refresh_pending.lock() {
+                Ok(mut pending) => pending.insert(id),
+                Err(poisoned) => poisoned.into_inner().insert(id),
+            };
+            if !inserted {
+                self.set_notice(format!("账号 #{id} 正在刷新，已忽略重复请求"));
+                return false;
+            }
+            match tx.try_send(action) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    self.clear_pending(id);
+                    self.set_notice("操作队列已满，请稍后再试".to_owned());
+                    false
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.clear_pending(id);
+                    false
+                }
+            }
+        } else {
+            let Some(tx) = self.settings_tx.as_ref() else {
+                return false;
+            };
+            match tx.try_send(action) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    self.set_notice("设置队列已满，请稍后再试".to_owned());
+                    false
+                }
+                Err(TrySendError::Disconnected(_)) => false,
+            }
+        }
+    }
+
     fn stop(&mut self) {
-        // 先停止调度与摘要，再等待两个后台线程有界退出。
+        // 先停止调度、摘要、刷新与设置线程，再等待后台线程有界退出。
         self.stop.store(true, Ordering::SeqCst);
+        self.action_stop.store(true, Ordering::SeqCst);
+        self.settings_stop.store(true, Ordering::SeqCst);
         self.summary_stop.store(true, Ordering::SeqCst);
+        self.action_tx.take();
+        self.settings_tx.take();
         if let Some(wake) = self.summary_wake.take() {
             let _ = wake.send(());
         }
@@ -835,6 +1184,22 @@ impl agentmochi_windows::TrayBackground for MonitorService {
             let _ = done.recv_timeout(Duration::from_secs(2));
         }
         if let Some(handle) = self.summary_handle.take()
+            && handle.is_finished()
+        {
+            let _ = handle.join();
+        }
+        if let Some(done) = self.settings_done.take() {
+            let _ = done.recv_timeout(Duration::from_secs(2));
+        }
+        if let Some(handle) = self.settings_handle.take()
+            && handle.is_finished()
+        {
+            let _ = handle.join();
+        }
+        if let Some(done) = self.action_done.take() {
+            let _ = done.recv_timeout(Duration::from_secs(2));
+        }
+        if let Some(handle) = self.action_handle.take()
             && handle.is_finished()
         {
             let _ = handle.join();

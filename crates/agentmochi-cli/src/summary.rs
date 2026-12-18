@@ -23,7 +23,7 @@ use std::{
 
 use crate::{
     cache::{self, SnapshotStatus, provider_segment},
-    claude::load_claude_sample,
+    claude::{ClaudeSample, load_claude_sample},
     report::{CliMetric, SafeMetric},
 };
 
@@ -252,16 +252,81 @@ pub fn current_summary(root: &Path) -> Summary {
 }
 
 fn summary_input(root: &Path, config: &Config, now_unix: i64) -> SummaryInput {
-    let accounts = config
+    SummaryInput {
+        accounts: local_accounts(root, config, now_unix)
+            .into_iter()
+            .map(|local| local.observation)
+            .collect(),
+        // 活跃检测属于 4.5，此处预留空列表。
+        active: Vec::new(),
+    }
+}
+
+/// 单账号本地读取结果：摘要与面板明细共用同一批读取，避免两次读数不一致。
+pub(crate) enum LocalData {
+    Snapshot(cache::Snapshot),
+    Claude(ClaudeSample),
+    None,
+}
+
+pub(crate) struct LocalAccount {
+    pub(crate) account: Account,
+    pub(crate) data: LocalData,
+    pub(crate) observation: AccountObservation,
+}
+
+fn read_local(root: &Path, account: &Account) -> LocalData {
+    match account.provider {
+        Provider::ClaudeCode => match load_claude_sample(root, account.id) {
+            Some(sample) => LocalData::Claude(sample),
+            None => LocalData::None,
+        },
+        Provider::Deepseek | Provider::Kimi | Provider::Openrouter | Provider::Glm => {
+            match cache::read_snapshot(root, account.provider, account.id) {
+                Some(snapshot) => LocalData::Snapshot(snapshot),
+                None => LocalData::None,
+            }
+        }
+        Provider::Codex | Provider::Cursor | Provider::GithubCopilot | Provider::Siliconflow => {
+            LocalData::None
+        }
+    }
+}
+
+/// 一次读取全部已启用账号的本地配置与快照/样本；不联网、不读取凭据、不写文件。
+pub(crate) fn local_accounts(root: &Path, config: &Config, now_unix: i64) -> Vec<LocalAccount> {
+    let mut accounts: Vec<&Account> = config
         .accounts
         .iter()
         .filter(|account| account.enabled)
-        .map(|account| observe_account(root, config, account, now_unix))
         .collect();
-    SummaryInput {
-        accounts,
-        // 活跃检测属于 4.5，此处预留空列表。
-        active: Vec::new(),
+    accounts.sort_by_key(|account| account.id);
+    accounts
+        .into_iter()
+        .map(|account| {
+            let data = read_local(root, account);
+            let observation = observe_local(account, config.refresh_seconds, now_unix, &data);
+            LocalAccount {
+                account: account.clone(),
+                data,
+                observation,
+            }
+        })
+        .collect()
+}
+
+fn observe_local(
+    account: &Account,
+    refresh_seconds: u32,
+    now_unix: i64,
+    data: &LocalData,
+) -> AccountObservation {
+    match data {
+        LocalData::Claude(sample) => observe_claude(account, refresh_seconds, now_unix, sample),
+        LocalData::Snapshot(snapshot) => {
+            observe_snapshot(account, refresh_seconds, now_unix, snapshot)
+        }
+        LocalData::None => unknown(account),
     }
 }
 
@@ -275,33 +340,13 @@ fn unknown(account: &Account) -> AccountObservation {
     }
 }
 
-fn observe_account(
-    root: &Path,
-    config: &Config,
-    account: &Account,
-    now_unix: i64,
-) -> AccountObservation {
-    match account.provider {
-        Provider::ClaudeCode => observe_claude(root, account, config.refresh_seconds, now_unix),
-        Provider::Deepseek | Provider::Kimi | Provider::Openrouter | Provider::Glm => {
-            observe_snapshot(root, account, config.refresh_seconds, now_unix)
-        }
-        Provider::Codex | Provider::Cursor | Provider::GithubCopilot | Provider::Siliconflow => {
-            unknown(account)
-        }
-    }
-}
-
 /// Claude 只读本地样本；过期窗口不参与，样本超过两个周期未更新视为过期。
 fn observe_claude(
-    root: &Path,
     account: &Account,
     refresh_seconds: u32,
     now_unix: i64,
+    sample: &ClaudeSample,
 ) -> AccountObservation {
-    let Some(sample) = load_claude_sample(root, account.id) else {
-        return unknown(account);
-    };
     let stale = now_unix
         > sample
             .observed_at_unix
@@ -330,14 +375,11 @@ fn observe_claude(
 
 /// 余额与 GLM 读取本地缓存快照；错误与首次缺凭据属未知，曾成功后授权失效属紧急。
 fn observe_snapshot(
-    root: &Path,
     account: &Account,
     refresh_seconds: u32,
     now_unix: i64,
+    snapshot: &cache::Snapshot,
 ) -> AccountObservation {
-    let Some(snapshot) = cache::read_snapshot(root, account.provider, account.id) else {
-        return unknown(account);
-    };
     let values: Vec<Value> = snapshot
         .metrics
         .iter()

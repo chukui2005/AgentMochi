@@ -4,9 +4,10 @@
 //! `DestroyWindow`、`TrackPopupMenuEx`、`MessageBoxW` 等可能重入的调用不会造成重叠借用。
 
 use crate::{
-    TrayBackground, TrayError,
+    Action, Panel, TrayBackground, TrayError,
     autostart::{self, AutostartError, AutostartState, HkcuRun},
-    icon,
+    details, icon,
+    interact::{Request, View},
     lifecycle::{EnsureOutcome, TrayLifecycle},
     menu, overlay, wide,
 };
@@ -68,6 +69,25 @@ const SUMMARY_POLL_MS: u32 = 500;
 const ID_ABOUT: u32 = 1;
 const ID_AUTOSTART: u32 = 2;
 const ID_EXIT: u32 = 3;
+const ID_SHOW: u32 = 4;
+const ID_OVERVIEW: u32 = 5;
+const ID_REFRESH_PICK: u32 = 6;
+/// 覆盖窗和明细窗投递请求的自定义消息。
+pub(crate) const REQUEST_MESSAGE: u32 = WM_APP + 2;
+
+/// 把界面请求排队并唤醒托盘消息循环；不在这里借用后台服务。
+pub(crate) fn post_request(
+    tray_hwnd: HWND,
+    requests: &Rc<RefCell<Vec<Request>>>,
+    request: Request,
+) {
+    if let Ok(mut queue) = requests.try_borrow_mut() {
+        queue.push(request);
+    }
+    unsafe {
+        PostMessageW(tray_hwnd, REQUEST_MESSAGE, 0, 0);
+    }
+}
 
 pub fn run(background: Option<Box<dyn TrayBackground>>) -> Result<(), TrayError> {
     // 每屏 DPI 感知让摘要窗按主屏缩放定位和绘制；清单已设置时忽略失败。
@@ -140,7 +160,8 @@ pub fn run(background: Option<Box<dyn TrayBackground>>) -> Result<(), TrayError>
         return Err(TrayError::Message(code));
     }
     // 摘要窗创建失败不影响托盘：此时任务栏摘要退回托盘提示。
-    let summary_window = overlay::Overlay::create();
+    let requests = Rc::new(RefCell::new(Vec::<Request>::new()));
+    let summary_window = overlay::Overlay::create(hwnd, Rc::clone(&requests));
     let runtime = Box::new(TrayRuntime {
         hwnd,
         icon: Cell::new(hicon),
@@ -155,6 +176,8 @@ pub fn run(background: Option<Box<dyn TrayBackground>>) -> Result<(), TrayError>
         released: Cell::new(false),
         hint: Cell::new(false),
         overlay: RefCell::new(summary_window),
+        details: RefCell::new(None),
+        requests,
         background: RefCell::new(background),
         background_started: Cell::new(false),
         exe,
@@ -258,6 +281,8 @@ struct TrayRuntime {
     released: Cell<bool>,
     hint: Cell<bool>,
     overlay: RefCell<Option<Rc<overlay::Overlay>>>,
+    details: RefCell<Option<Rc<details::Details>>>,
+    requests: Rc<RefCell<Vec<Request>>>,
     background: RefCell<Option<Box<dyn TrayBackground>>>,
     background_started: Cell<bool>,
     exe: PathBuf,
@@ -436,25 +461,101 @@ fn start_overlay(runtime: &TrayRuntime) {
     }
 }
 
-/// 从内存读取最新摘要；只在摘要或位置变化时重绘，避免无谓刷新。
+/// 从内存读取最新摘要与面板；只在摘要或位置变化时重绘，避免无谓刷新。
 fn refresh_summary(runtime: &TrayRuntime) {
     // 后台任务可能正被 start/stop 借用，此时跳过本次刷新，避免借用冲突。
-    let summary = match runtime.background.try_borrow() {
-        Ok(background) => background.as_ref().map(|service| service.summary()),
+    // 只读一次 panel，摘要与账号读数来自同一份快照。
+    let panel = match runtime.background.try_borrow() {
+        Ok(background) => match background.as_ref() {
+            Some(service) => service.panel(),
+            // 没有注入后台任务时不显示摘要，也不提示。
+            None => return,
+        },
         Err(_) => return,
     };
+    let summary = panel.summary.clone();
     // 克隆窗口引用后释放借用，避免 Win32 调用期间仍持有 RefCell 借用。
     let window = runtime.overlay.borrow().clone();
-    let hint = match summary {
-        Some(summary) => match window.as_ref() {
-            Some(window) => window.refresh(summary),
-            // 摘要窗创建失败：有内容可显示时退回托盘提示。
-            None => overlay::summary_visible(&summary),
-        },
-        // 没有注入后台任务时不显示摘要，也不提示。
-        None => false,
+    let hint = match window.as_ref() {
+        Some(window) => window.refresh(&summary, &panel),
+        // 摘要窗创建失败：有内容可显示时退回托盘提示。
+        None => overlay::summary_visible(&summary),
     };
+    let details = runtime.details.borrow().clone();
+    if let Some(details) = details {
+        details.update(&panel, &summary);
+    }
     set_tray_hint(runtime, hint);
+}
+
+/// 取出并处理界面请求；Win32 调用期间不持有队列借用。
+fn apply_requests(runtime: &TrayRuntime) {
+    let batch: Vec<Request> = match runtime.requests.try_borrow_mut() {
+        Ok(mut queue) => std::mem::take(&mut *queue),
+        Err(_) => return,
+    };
+    for request in batch {
+        if runtime.destroyed.get() || runtime.released.get() {
+            return;
+        }
+        apply_request(runtime, request);
+    }
+}
+
+fn apply_request(runtime: &TrayRuntime, request: Request) {
+    match request {
+        Request::Action(action) => {
+            // dispatch 非阻塞；借用失败说明后台正被 start/stop 使用。
+            let accepted = match runtime.background.try_borrow() {
+                Ok(background) => background
+                    .as_ref()
+                    .map(|service| service.dispatch(action))
+                    .unwrap_or(false),
+                Err(_) => false,
+            };
+            let details = runtime.details.borrow().clone();
+            if let Some(details) = details {
+                details.set_notice(
+                    (!accepted).then(|| "后台服务暂时无法接受该操作，请稍后重试。".to_owned()),
+                );
+            }
+            // 立即读一次面板，让刷新结果的 notice 尽快出现在明细窗。
+            refresh_summary(runtime);
+        }
+        Request::Open(view) => open_details(runtime, view, None),
+        Request::OpenForRefresh => {
+            open_details(runtime, View::All, Some("选择账号后点击“刷新所选账号”。"))
+        }
+        Request::Relayout => refresh_summary(runtime),
+        Request::Exit => {
+            runtime.exit_code.set(0);
+            request_destroy(runtime);
+        }
+    }
+}
+
+/// 按需创建明细窗并显示指定视图；失败时静默退回托盘。
+fn open_details(runtime: &TrayRuntime, view: View, hint: Option<&str>) {
+    let existing = runtime.details.borrow().clone();
+    let details = match existing {
+        Some(details) => details,
+        None => match details::Details::create(runtime.hwnd, Rc::clone(&runtime.requests)) {
+            Some(created) => {
+                runtime.details.borrow_mut().replace(Rc::clone(&created));
+                created
+            }
+            None => return,
+        },
+    };
+    let panel = match runtime.background.try_borrow() {
+        Ok(background) => match background.as_ref() {
+            Some(service) => service.panel(),
+            None => Panel::default(),
+        },
+        Err(_) => return,
+    };
+    let summary = panel.summary.clone();
+    details.show(view, hint, &panel, &summary);
 }
 
 fn set_tray_hint(runtime: &TrayRuntime, hint: bool) {
@@ -517,6 +618,10 @@ fn release_resources(runtime: &TrayRuntime) {
     let overlay = runtime.overlay.borrow_mut().take();
     if let Some(window) = overlay {
         window.destroy();
+    }
+    let details = runtime.details.borrow_mut().take();
+    if let Some(details) = details {
+        details.destroy();
     }
     let mut lifecycle = runtime.lifecycle.get();
     lifecycle.remove(|| unsafe { shell_delete(hwnd) });
@@ -588,7 +693,10 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_TIMER => {
             match wparam {
-                SUMMARY_TIMER_ID => refresh_summary(runtime),
+                SUMMARY_TIMER_ID => {
+                    apply_requests(runtime);
+                    refresh_summary(runtime);
+                }
                 _ => handle_timer(runtime),
             }
             0
@@ -618,6 +726,9 @@ unsafe extern "system" fn wnd_proc(
                 if (lparam as u32) & 0xFFFF == WM_RBUTTONUP {
                     show_menu(runtime);
                 }
+                0
+            } else if msg == REQUEST_MESSAGE {
+                apply_requests(runtime);
                 0
             } else if runtime.taskbar_created_msg != 0 && msg == runtime.taskbar_created_msg {
                 handle_taskbar_created(runtime);
@@ -686,12 +797,22 @@ fn show_menu(runtime: &TrayRuntime) {
     let hwnd = runtime.hwnd;
     let exe = runtime.exe.clone();
     let view = autostart::view(&HkcuRun, &exe);
-    let model = menu::model(&view);
+    // 面板只读内存；借用失败时按默认偏好显示，不阻塞菜单。
+    let panel = match runtime.background.try_borrow() {
+        Ok(background) => background.as_ref().map(|service| service.panel()),
+        Err(_) => None,
+    }
+    .unwrap_or_default();
+    let model = menu::model(&view, &panel);
     let hmenu = unsafe { CreatePopupMenu() };
     if hmenu.is_null() {
         return;
     }
     unsafe {
+        append_menu(hmenu, MF_STRING, ID_SHOW, model.visible_label);
+        append_menu(hmenu, MF_STRING, ID_REFRESH_PICK, model.refresh);
+        append_menu(hmenu, MF_STRING, ID_OVERVIEW, model.overview);
+        AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
         append_menu(hmenu, MF_STRING, ID_ABOUT, model.about);
         let flags = if model.autostart_checked {
             MF_STRING | MF_CHECKED
@@ -725,6 +846,13 @@ fn show_menu(runtime: &TrayRuntime) {
         return;
     }
     match command {
+        ID_SHOW => post_request(
+            hwnd,
+            &runtime.requests,
+            Request::Action(Action::Visible(!panel.preferences.visible)),
+        ),
+        ID_REFRESH_PICK => post_request(hwnd, &runtime.requests, Request::OpenForRefresh),
+        ID_OVERVIEW => post_request(hwnd, &runtime.requests, Request::Open(View::All)),
         ID_ABOUT => show_message(
             hwnd,
             "关于 AgentMochi",

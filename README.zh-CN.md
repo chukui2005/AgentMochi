@@ -2,7 +2,7 @@
 
 [English](README.md) · [产品需求](docs/README.md) · [构建与测试](docs/build.md) · [开发进度](openspec/changes/add-agentmochi-windows-mvp/tasks.md)
 
-AgentMochi 是 Windows x64 上的 AI 额度工具。v0.0.8 新增[任务栏额度摘要](docs/summary.md)。运行 `agentmochi tray` 启动[托盘](docs/tray.md)，用 `agentmochi summary pins kimi deepseek` 设置置顶顺序。告急服务可临时占用一格，解除后自动恢复原顺序。
+AgentMochi 是 Windows x64 上的 AI 额度工具。运行 `agentmochi tray` 启动[托盘](docs/tray.md)。v0.0.9 支持悬停查看[额度摘要](docs/summary.md)、左键打开[账号明细](docs/panel.md)、右键刷新指定账号。确认一次刷新不会启用后台采集。
 
 摘要读取本地数据。[后台采集与历史](docs/monitor.md)需另行授权。以已配置的账号 7 为例，在交互终端确认 `agentmochi monitor enable 7` 后启用，运行 `agentmochi monitor disable 7` 撤销。后续安排见[路线图](ROADMAP.md)。
 

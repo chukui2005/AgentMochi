@@ -1,6 +1,6 @@
 # AgentMochi · 麻薯｜Windows 版产品需求
 
-**评审稿 · 0.1.0**　[版本路线图](../ROADMAP.md) · [系统托盘](tray.md) · [任务栏摘要](summary.md) · [后台采集与历史](monitor.md) · [原始简报](agentmochi-requirements.md) · [提案](../openspec/changes/add-agentmochi-windows-mvp/proposal.md) · [设计](../openspec/changes/add-agentmochi-windows-mvp/design.md) · [开发任务](../openspec/changes/add-agentmochi-windows-mvp/tasks.md) · [接入核验](providers.md) · [发布验收](acceptance.md)
+**评审稿 · 0.1.0**　[版本路线图](../ROADMAP.md) · [系统托盘](tray.md) · [任务栏摘要](summary.md) · [账号明细](panel.md) · [后台采集与历史](monitor.md) · [原始简报](agentmochi-requirements.md) · [提案](../openspec/changes/add-agentmochi-windows-mvp/proposal.md) · [设计](../openspec/changes/add-agentmochi-windows-mvp/design.md) · [开发任务](../openspec/changes/add-agentmochi-windows-mvp/tasks.md) · [接入核验](providers.md) · [发布验收](acceptance.md)
 
 **接入调研更新（2026-12-16）**　[九家官网与开源实现对照](provider-research.md)记录了可用来源和验证顺序。硅基流动中国站旧接口已停服，Cursor 个人额度来源待确认。原稿的接入路径和排期需结合调研结果评估。
 

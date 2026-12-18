@@ -7,6 +7,7 @@ pub mod claude;
 pub mod codex;
 pub mod coordination;
 pub mod monitor;
+pub mod panel;
 pub mod query;
 pub mod quota;
 pub mod records;

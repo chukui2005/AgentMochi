@@ -147,6 +147,46 @@ fn empty_outcome() -> RefreshOutcome {
     }
 }
 
+/// 已校验调用方（如托盘面板）的入口：直接使用传入的同一配置与账号，不重新选择账号。
+///
+/// 调用方须先确认 `account` 与 `config` 中同 ID 账号完整相同且启用。Claude 只重读
+/// 本地样本，不需要传输；四家 Key 服务缺少传输时返回失败而不访问凭据或网络。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn refresh_validated_account(
+    root: &Path,
+    store: &ConfigStore,
+    config: &Config,
+    account: &Account,
+    transport: Option<&dyn Transport>,
+    confirm: &dyn Fn(&Account) -> bool,
+    now: &dyn Fn() -> i64,
+    arrived_ns: u64,
+) -> (AccountReport, bool) {
+    if !account.enabled
+        || config
+            .accounts
+            .iter()
+            .find(|candidate| candidate.id == account.id)
+            != Some(account)
+    {
+        return (entry(account, "disabled", false, None, Vec::new()), true);
+    }
+    match account.provider {
+        Provider::ClaudeCode => refresh_claude(root, store, config, account, now),
+        Provider::Deepseek | Provider::Kimi | Provider::Openrouter | Provider::Glm => {
+            let Some(transport) = transport else {
+                return (entry(account, "error", false, None, Vec::new()), true);
+            };
+            refresh_key_service(
+                root, store, config, account, transport, confirm, now, arrived_ns,
+            )
+        }
+        Provider::Codex | Provider::Cursor | Provider::GithubCopilot | Provider::Siliconflow => {
+            (entry(account, "unsupported", false, None, Vec::new()), true)
+        }
+    }
+}
+
 fn entry(
     account: &Account,
     status: &'static str,
