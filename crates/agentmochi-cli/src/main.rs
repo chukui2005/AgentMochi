@@ -9,6 +9,7 @@ use agentmochi_cli::{
     records,
     refresh::{EMPTY_HINT, load_config, run_refresh},
     status::run_status,
+    summary,
 };
 use agentmochi_core::{
     config::ConfigStore,
@@ -42,6 +43,10 @@ const USAGE: &str = "AgentMochi • Windows
   agentmochi history <account-id> --json
   agentmochi diagnostics --json
   agentmochi tray
+  agentmochi summary show | hide
+  agentmochi summary slots <2|3>
+  agentmochi summary pins [服务名...最多 2 个]
+  agentmochi summary urgent <on|off>
 providers 列出九家服务及支持范围，不需要本地配置。
 add-key 仅支持 DeepSeek、Kimi、OpenRouter、智谱 GLM 的已启用账号，复用 credential set 的
 DPAPI 保存流程；密钥只在交互终端隐藏输入，不接受命令行或管道传入。
@@ -63,6 +68,8 @@ monitor disable 撤销授权，monitor list 查看授权与调度；未授权账
 已授权账号按配置间隔采集，429 等待按账号持久化且不能由手动刷新绕过。
 tray 启动通知区域托盘入口并在单实例成功后运行已授权账号的后台调度；未授权账号不读取
 凭据、不联网，已授权账号按配置间隔采集。
+summary 独立保存任务栏偏好，默认可见、三格抢位、告急优先；只读写本地 summary.json，
+不读取凭据、不联网，也不展示别名或密钥；pins 不带服务名时清空置顶，服务名见 providers。
 history <账号 ID> --json 与 diagnostics --json 只读本地 SQLite，默认保留历史 30 天、
 诊断 7 天，单次最多 500 条；输出重新校验安全字段，不读取凭据或联网。";
 
@@ -280,6 +287,10 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             return Err(
                 "用法：agentmochi monitor enable <账号 ID> | disable <账号 ID> | list".into(),
             );
+        }
+        ["summary", rest @ ..] => {
+            let message = summary::run_command(&root, rest)?;
+            println!("{message}");
         }
         ["history", id, "--json"] => {
             let id = id.parse::<u64>().map_err(|_| "账号 ID 无效")?;

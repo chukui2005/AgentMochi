@@ -8,13 +8,14 @@ use agentmochi_core::{
     config::{Config, ConfigError, ConfigStore},
     model::{Account, Provider},
     scheduler::{AccountSchedule, AttemptOutcome},
+    summary::Summary,
 };
 use std::{
     error::Error,
     fmt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
@@ -672,7 +673,15 @@ pub struct MonitorService {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     done: Option<std::sync::mpsc::Receiver<()>>,
+    summary: Arc<RwLock<Summary>>,
+    summary_stop: Arc<AtomicBool>,
+    summary_wake: Option<std::sync::mpsc::Sender<()>>,
+    summary_done: Option<std::sync::mpsc::Receiver<()>>,
+    summary_handle: Option<JoinHandle<()>>,
 }
+
+/// 摘要后台只读本地文件，按固定间隔刷新，退出时由通道立即唤醒。
+const SUMMARY_REFRESH: Duration = Duration::from_millis(1_000);
 
 impl MonitorService {
     pub fn new(root: PathBuf) -> Self {
@@ -681,7 +690,43 @@ impl MonitorService {
             stop: Arc::new(AtomicBool::new(false)),
             handle: None,
             done: None,
+            summary: Arc::new(RwLock::new(Summary::default())),
+            summary_stop: Arc::new(AtomicBool::new(false)),
+            summary_wake: None,
+            summary_done: None,
+            summary_handle: None,
         }
+    }
+
+    /// 轻量摘要后台：只读本地配置、缓存快照与偏好，不联网、不读取凭据。
+    fn spawn_summary(&mut self) {
+        if self.summary_handle.is_some() {
+            return;
+        }
+        let root = self.root.clone();
+        let stop = Arc::clone(&self.summary_stop);
+        let summary = Arc::clone(&self.summary);
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        self.summary_wake = Some(wake_tx);
+        self.summary_done = Some(done_rx);
+        self.summary_handle = Some(std::thread::spawn(move || {
+            loop {
+                let next = crate::summary::build_summary(&root, crate::quota::now_unix());
+                match summary.write() {
+                    Ok(mut slot) => *slot = next,
+                    Err(poisoned) => *poisoned.into_inner() = next,
+                }
+                match wake_rx.recv_timeout(SUMMARY_REFRESH) {
+                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+            let _ = done_tx.send(());
+        }));
     }
 
     fn spawn(&mut self) {
@@ -767,11 +812,33 @@ impl MonitorService {
 
 impl agentmochi_windows::TrayBackground for MonitorService {
     fn start(&mut self) {
+        self.spawn_summary();
         self.spawn();
     }
 
+    /// UI 只从内存取摘要，不等待文件或网络。
+    fn summary(&self) -> Summary {
+        match self.summary.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
     fn stop(&mut self) {
+        // 先停止调度与摘要，再等待两个后台线程有界退出。
         self.stop.store(true, Ordering::SeqCst);
+        self.summary_stop.store(true, Ordering::SeqCst);
+        if let Some(wake) = self.summary_wake.take() {
+            let _ = wake.send(());
+        }
+        if let Some(done) = self.summary_done.take() {
+            let _ = done.recv_timeout(Duration::from_secs(2));
+        }
+        if let Some(handle) = self.summary_handle.take()
+            && handle.is_finished()
+        {
+            let _ = handle.join();
+        }
         // 有界等待后台线程退出；超时则分离，避免阻塞 Win32 退出回调。
         if let Some(done) = self.done.take() {
             let _ = done.recv_timeout(Duration::from_secs(2));

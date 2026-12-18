@@ -12,6 +12,8 @@ mod lifecycle;
 #[cfg(windows)]
 mod menu;
 #[cfg(windows)]
+mod overlay;
+#[cfg(windows)]
 mod tray;
 
 use std::fmt;
@@ -56,6 +58,10 @@ impl std::error::Error for TrayError {}
 pub trait TrayBackground {
     fn start(&mut self);
     fn stop(&mut self);
+    /// 当前任务栏摘要；默认空摘要（不显示摘要窗）。
+    fn summary(&self) -> agentmochi_core::summary::Summary {
+        Default::default()
+    }
 }
 
 /// 启动托盘入口。仅在显式 `agentmochi tray` 时调用。

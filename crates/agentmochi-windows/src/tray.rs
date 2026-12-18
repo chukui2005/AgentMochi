@@ -8,7 +8,7 @@ use crate::{
     autostart::{self, AutostartError, AutostartState, HkcuRun},
     icon,
     lifecycle::{EnsureOutcome, TrayLifecycle},
-    menu, wide,
+    menu, overlay, wide,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -16,6 +16,7 @@ use std::{
     mem::size_of,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    rc::Rc,
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -32,6 +33,7 @@ use windows_sys::Win32::{
         Threading::{CreateMutexW, ReleaseMutex},
     },
     UI::{
+        HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
         Shell::{
             NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
             Shell_NotifyIconW,
@@ -44,8 +46,8 @@ use windows_sys::Win32::{
             PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
             SetForegroundWindow, SetTimer, SetWindowLongPtrW, TPM_LEFTALIGN, TPM_RETURNCMD,
             TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE,
-            WM_DESTROY, WM_ENDSESSION, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
-            WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+            WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP,
+            WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
         },
     },
 };
@@ -60,11 +62,18 @@ const TIMER_ID: usize = 1;
 const RETRY_INTERVAL_MS: u32 = 500;
 const MAX_SHELL_ATTEMPTS: u32 = 20;
 const TOOLTIP: &str = "AgentMochi（麻薯）";
+const TOOLTIP_FALLBACK: &str = "AgentMochi（麻薯）· 任务栏摘要暂不可用";
+const SUMMARY_TIMER_ID: usize = 2;
+const SUMMARY_POLL_MS: u32 = 500;
 const ID_ABOUT: u32 = 1;
 const ID_AUTOSTART: u32 = 2;
 const ID_EXIT: u32 = 3;
 
 pub fn run(background: Option<Box<dyn TrayBackground>>) -> Result<(), TrayError> {
+    // 每屏 DPI 感知让摘要窗按主屏缩放定位和绘制；清单已设置时忽略失败。
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     let Some(_instance) = InstanceLock::acquire(INSTANCE_MUTEX)? else {
         // 重复启动不添加第二个入口，也不打扰已有实例。
         return Ok(());
@@ -130,6 +139,8 @@ pub fn run(background: Option<Box<dyn TrayBackground>>) -> Result<(), TrayError>
         }
         return Err(TrayError::Message(code));
     }
+    // 摘要窗创建失败不影响托盘：此时任务栏摘要退回托盘提示。
+    let summary_window = overlay::Overlay::create();
     let runtime = Box::new(TrayRuntime {
         hwnd,
         icon: Cell::new(hicon),
@@ -137,10 +148,13 @@ pub fn run(background: Option<Box<dyn TrayBackground>>) -> Result<(), TrayError>
         taskbar_created_msg,
         callback_msg: CALLBACK_MESSAGE,
         timer_armed: Cell::new(false),
+        summary_timer_armed: Cell::new(false),
         console_detached: Cell::new(false),
         exit_code: Cell::new(0),
         destroyed: Cell::new(false),
         released: Cell::new(false),
+        hint: Cell::new(false),
+        overlay: RefCell::new(summary_window),
         background: RefCell::new(background),
         background_started: Cell::new(false),
         exe,
@@ -152,6 +166,7 @@ pub fn run(background: Option<Box<dyn TrayBackground>>) -> Result<(), TrayError>
         EnsureOutcome::Visible => {
             detach_console(&runtime);
             start_background(&runtime);
+            start_overlay(&runtime);
         }
         EnsureOutcome::RetryPending => {
             if !arm_timer(&runtime) {
@@ -236,10 +251,13 @@ struct TrayRuntime {
     taskbar_created_msg: u32,
     callback_msg: u32,
     timer_armed: Cell<bool>,
+    summary_timer_armed: Cell<bool>,
     console_detached: Cell<bool>,
     exit_code: Cell<i32>,
     destroyed: Cell<bool>,
     released: Cell<bool>,
+    hint: Cell<bool>,
+    overlay: RefCell<Option<Rc<overlay::Overlay>>>,
     background: RefCell<Option<Box<dyn TrayBackground>>>,
     background_started: Cell<bool>,
     exe: PathBuf,
@@ -323,9 +341,9 @@ fn copy_wide_fixed(dest: &mut [u16], text: &str) {
     }
 }
 
-unsafe fn notify_data(hwnd: HWND, hicon: HICON) -> NOTIFYICONDATAW {
+unsafe fn notify_data(hwnd: HWND, hicon: HICON, tip: &str) -> NOTIFYICONDATAW {
     let mut sz_tip = [0u16; 128];
-    copy_wide_fixed(&mut sz_tip, TOOLTIP);
+    copy_wide_fixed(&mut sz_tip, tip);
     NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -338,13 +356,13 @@ unsafe fn notify_data(hwnd: HWND, hicon: HICON) -> NOTIFYICONDATAW {
     }
 }
 
-unsafe fn shell_add(hwnd: HWND, hicon: HICON) -> bool {
-    let data = unsafe { notify_data(hwnd, hicon) };
+unsafe fn shell_add(hwnd: HWND, hicon: HICON, tip: &str) -> bool {
+    let data = unsafe { notify_data(hwnd, hicon, tip) };
     unsafe { Shell_NotifyIconW(NIM_ADD, &data) != 0 }
 }
 
-unsafe fn shell_modify(hwnd: HWND, hicon: HICON) -> bool {
-    let data = unsafe { notify_data(hwnd, hicon) };
+unsafe fn shell_modify(hwnd: HWND, hicon: HICON, tip: &str) -> bool {
+    let data = unsafe { notify_data(hwnd, hicon, tip) };
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 }
 }
 
@@ -360,7 +378,7 @@ unsafe fn shell_delete(hwnd: HWND) -> bool {
 
 fn start_lifecycle(runtime: &TrayRuntime, hwnd: HWND, hicon: HICON) -> EnsureOutcome {
     let mut lifecycle = runtime.lifecycle.get();
-    let outcome = lifecycle.start(|| unsafe { shell_add(hwnd, hicon) });
+    let outcome = lifecycle.start(|| unsafe { shell_add(hwnd, hicon, tooltip(false)) });
     runtime.lifecycle.set(lifecycle);
     outcome
 }
@@ -369,7 +387,8 @@ fn retry_lifecycle(runtime: &TrayRuntime) -> EnsureOutcome {
     let hwnd = runtime.hwnd;
     let hicon = runtime.icon.get();
     let mut lifecycle = runtime.lifecycle.get();
-    let outcome = lifecycle.retry(|| unsafe { shell_add(hwnd, hicon) });
+    let outcome =
+        lifecycle.retry(|| unsafe { shell_add(hwnd, hicon, tooltip(runtime.hint.get())) });
     runtime.lifecycle.set(lifecycle);
     outcome
 }
@@ -377,13 +396,75 @@ fn retry_lifecycle(runtime: &TrayRuntime) -> EnsureOutcome {
 fn taskbar_lifecycle(runtime: &TrayRuntime) -> EnsureOutcome {
     let hwnd = runtime.hwnd;
     let hicon = runtime.icon.get();
+    let tip = tooltip(runtime.hint.get());
     let mut lifecycle = runtime.lifecycle.get();
     let outcome = lifecycle.on_taskbar_created(
-        || unsafe { shell_modify(hwnd, hicon) },
-        || unsafe { shell_add(hwnd, hicon) },
+        || unsafe { shell_modify(hwnd, hicon, tip) },
+        || unsafe { shell_add(hwnd, hicon, tip) },
     );
     runtime.lifecycle.set(lifecycle);
     outcome
+}
+
+fn tooltip(hint: bool) -> &'static str {
+    if hint { TOOLTIP_FALLBACK } else { TOOLTIP }
+}
+
+fn arm_summary_timer(runtime: &TrayRuntime) -> bool {
+    if runtime.summary_timer_armed.get() {
+        return true;
+    }
+    let timer = unsafe { SetTimer(runtime.hwnd, SUMMARY_TIMER_ID, SUMMARY_POLL_MS, None) };
+    if timer == 0 {
+        false
+    } else {
+        runtime.summary_timer_armed.set(true);
+        true
+    }
+}
+
+fn disarm_summary_timer(runtime: &TrayRuntime) {
+    if runtime.summary_timer_armed.replace(false) {
+        unsafe { KillTimer(runtime.hwnd, SUMMARY_TIMER_ID) };
+    }
+}
+
+/// 托盘可见后启动摘要轮询并立即绘制一次。
+fn start_overlay(runtime: &TrayRuntime) {
+    if arm_summary_timer(runtime) {
+        refresh_summary(runtime);
+    }
+}
+
+/// 从内存读取最新摘要；只在摘要或位置变化时重绘，避免无谓刷新。
+fn refresh_summary(runtime: &TrayRuntime) {
+    // 后台任务可能正被 start/stop 借用，此时跳过本次刷新，避免借用冲突。
+    let summary = match runtime.background.try_borrow() {
+        Ok(background) => background.as_ref().map(|service| service.summary()),
+        Err(_) => return,
+    };
+    // 克隆窗口引用后释放借用，避免 Win32 调用期间仍持有 RefCell 借用。
+    let window = runtime.overlay.borrow().clone();
+    let hint = match summary {
+        Some(summary) => match window.as_ref() {
+            Some(window) => window.refresh(summary),
+            // 摘要窗创建失败：有内容可显示时退回托盘提示。
+            None => overlay::summary_visible(&summary),
+        },
+        // 没有注入后台任务时不显示摘要，也不提示。
+        None => false,
+    };
+    set_tray_hint(runtime, hint);
+}
+
+fn set_tray_hint(runtime: &TrayRuntime, hint: bool) {
+    if runtime.hint.replace(hint) == hint {
+        return;
+    }
+    let hicon = runtime.icon.get();
+    if !hicon.is_null() {
+        let _ = unsafe { shell_modify(runtime.hwnd, hicon, tooltip(hint)) };
+    }
 }
 
 fn detach_console(runtime: &TrayRuntime) {
@@ -432,6 +513,11 @@ fn release_resources(runtime: &TrayRuntime) {
     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
     stop_background(runtime);
     disarm_timer(runtime);
+    disarm_summary_timer(runtime);
+    let overlay = runtime.overlay.borrow_mut().take();
+    if let Some(window) = overlay {
+        window.destroy();
+    }
     let mut lifecycle = runtime.lifecycle.get();
     lifecycle.remove(|| unsafe { shell_delete(hwnd) });
     runtime.lifecycle.set(lifecycle);
@@ -447,6 +533,7 @@ fn handle_timer(runtime: &TrayRuntime) {
             disarm_timer(runtime);
             detach_console(runtime);
             start_background(runtime);
+            start_overlay(runtime);
         }
         EnsureOutcome::RetryPending => {}
         EnsureOutcome::Failed => {
@@ -464,6 +551,7 @@ fn handle_taskbar_created(runtime: &TrayRuntime) {
             disarm_timer(runtime);
             detach_console(runtime);
             start_background(runtime);
+            start_overlay(runtime);
         }
         EnsureOutcome::RetryPending => {
             if !arm_timer(runtime) {
@@ -499,8 +587,16 @@ unsafe extern "system" fn wnd_proc(
     let runtime = unsafe { &*ptr };
     match msg {
         WM_TIMER => {
-            handle_timer(runtime);
+            match wparam {
+                SUMMARY_TIMER_ID => refresh_summary(runtime),
+                _ => handle_timer(runtime),
+            }
             0
+        }
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            // 任务栏移动、自动隐藏或缩放变化后立即重算位置。
+            refresh_summary(runtime);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CLOSE => {
             request_destroy(runtime);
@@ -680,6 +776,20 @@ mod tests {
         copy_wide_fixed(&mut full, TOOLTIP);
         let units: Vec<u16> = full.iter().copied().take_while(|unit| *unit != 0).collect();
         assert_eq!(String::from_utf16(&units).unwrap(), TOOLTIP);
+    }
+
+    #[test]
+    fn fallback_tooltip_fits_and_differs_from_normal_tooltip() {
+        assert_eq!(tooltip(false), TOOLTIP);
+        assert_ne!(tooltip(true), TOOLTIP);
+        assert!(tooltip(true).contains("任务栏摘要"));
+        let mut full = [0u16; 128];
+        copy_wide_fixed(&mut full, tooltip(true));
+        let units: Vec<u16> = full.iter().copied().take_while(|unit| *unit != 0).collect();
+        assert_eq!(
+            String::from_utf16(&units).unwrap(),
+            "AgentMochi（麻薯）· 任务栏摘要暂不可用"
+        );
     }
 
     #[test]
