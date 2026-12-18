@@ -41,7 +41,7 @@
 | `snapshots\<provider>\<账号 ID>.json` | `refresh` 写入的最新余额/GLM 快照（含安全失败状态） |
 | `snapshots\<provider>\<账号 ID>.lock` | 该账号刷新全流程锁 |
 
-当前没有历史数据库、图形界面、调度器或后台常驻；`refresh` 与 `status` 只读取或更新上述单个最新快照，不保存历史。
+v0.0.7 在最新快照之外增加本地 SQLite 历史。后台监控需要逐个账号单独授权。查询和保留规则见[后台采集与历史](monitor.md)。`status --json` 仍只读，不触发采集。
 
 ## 2. 命令总览
 

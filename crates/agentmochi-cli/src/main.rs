@@ -4,8 +4,10 @@ use agentmochi_cli::balance::run_balance;
 use agentmochi_cli::{
     claude::{bridge_sample, read_claude_quota},
     codex::{StdCodexFactory, codex_notice, run_codex_quota},
+    monitor,
     quota::{QuotaError, now_unix},
-    refresh::run_refresh,
+    records,
+    refresh::{EMPTY_HINT, load_config, run_refresh},
     status::run_status,
 };
 use agentmochi_core::{
@@ -34,6 +36,11 @@ const USAGE: &str = "AgentMochi • Windows
   agentmochi quota <account-id> [--codex-exe <绝对 codex.exe 路径>]
   agentmochi refresh [<account-id>] [--codex-exe <绝对 codex.exe 路径>]
   agentmochi status --json
+  agentmochi monitor enable <account-id>
+  agentmochi monitor disable <account-id>
+  agentmochi monitor list
+  agentmochi history <account-id> --json
+  agentmochi diagnostics --json
   agentmochi tray
 providers 列出九家服务及支持范围，不需要本地配置。
 add-key 仅支持 DeepSeek、Kimi、OpenRouter、智谱 GLM 的已启用账号，复用 credential set 的
@@ -51,7 +58,13 @@ claude-bridge 由用户手动加入 Claude Code statusLine，从 stdin 读取有
 只保存白名单额度字段且不输出内容；quota 对 Claude 只重读最近样本，对 Codex
 仅在交互终端确认当前登录对应别名和绝对 codex.exe 路径后启动一次 app-server，
 不保存路径、不读取凭据或日志、不猜测账号身份。其他服务暂不支持额度查询。
-tray 启动通知区域托盘入口，仅显式运行；不联网、不读取配置或凭据、不自动刷新。";
+monitor enable 仅在交互终端说明账号、固定目标与持久后台读取/联网范围并确认后启用；
+monitor disable 撤销授权，monitor list 查看授权与调度；未授权账号不读取凭据、不联网，
+已授权账号按配置间隔采集，429 等待按账号持久化且不能由手动刷新绕过。
+tray 启动通知区域托盘入口并在单实例成功后运行已授权账号的后台调度；未授权账号不读取
+凭据、不联网，已授权账号按配置间隔采集。
+history <账号 ID> --json 与 diagnostics --json 只读本地 SQLite，默认保留历史 30 天、
+诊断 7 天，单次最多 500 条；输出重新校验安全字段，不读取凭据或联网。";
 
 fn main() -> ExitCode {
     match run() {
@@ -80,7 +93,14 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             return Ok(ExitCode::SUCCESS);
         }
         ["tray"] => {
-            agentmochi_windows::run_tray()?;
+            let background = env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|base| {
+                    Box::new(monitor::MonitorService::new(base.join("AgentMochi")))
+                        as Box<dyn agentmochi_windows::TrayBackground>
+                });
+            agentmochi_windows::run_tray_with(background)?;
             return Ok(ExitCode::SUCCESS);
         }
         _ => {}
@@ -242,6 +262,70 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         ["status", ..] => {
             return Err("用法：agentmochi status --json".into());
         }
+        ["monitor", "enable", id] => {
+            let id = id.parse::<u64>().map_err(|_| "账号 ID 无效")?;
+            let message = monitor::enable(&root, &store, id, &confirm_monitor, &now_unix)?;
+            println!("{message}");
+        }
+        ["monitor", "disable", id] => {
+            let id = id.parse::<u64>().map_err(|_| "账号 ID 无效")?;
+            let message = monitor::disable(&root, &store, id)?;
+            println!("{message}");
+        }
+        ["monitor", "list"] => {
+            let text = monitor::list(&root, &store, &now_unix)?;
+            println!("{text}");
+        }
+        ["monitor", ..] => {
+            return Err(
+                "用法：agentmochi monitor enable <账号 ID> | disable <账号 ID> | list".into(),
+            );
+        }
+        ["history", id, "--json"] => {
+            let id = id.parse::<u64>().map_err(|_| "账号 ID 无效")?;
+            let config = load_config(&store)?.ok_or("找不到该账号")?;
+            let account = config
+                .accounts
+                .iter()
+                .find(|account| account.id == id)
+                .ok_or("找不到该账号")?;
+            let report = records::query_history(
+                &root,
+                account.provider,
+                id,
+                records::DEFAULT_HISTORY_LIMIT,
+                now_unix(),
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|_| "无法生成输出")?
+            );
+        }
+        ["history", ..] => return Err("用法：agentmochi history <账号 ID> --json".into()),
+        ["diagnostics", "--json"] => {
+            let accounts: Vec<(Provider, u64)> = match load_config(&store)? {
+                Some(config) => config
+                    .accounts
+                    .iter()
+                    .map(|account| (account.provider, account.id))
+                    .collect(),
+                None => {
+                    eprintln!("{EMPTY_HINT}");
+                    Vec::new()
+                }
+            };
+            let report = records::query_diagnostics(
+                &root,
+                &accounts,
+                records::DEFAULT_DIAGNOSTIC_LIMIT,
+                now_unix(),
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|_| "无法生成输出")?
+            );
+        }
+        ["diagnostics", ..] => return Err("用法：agentmochi diagnostics --json".into()),
         _ => return Err(USAGE.into()),
     }
     Ok(ExitCode::SUCCESS)
@@ -314,6 +398,16 @@ fn confirm_balance(account: &Account) -> bool {
 fn confirm_codex(account: &Account, exe: &Path) -> bool {
     eprintln!("{}", codex_notice(account, exe));
     eprint!("确认以上别名与路径对应当前 Codex 登录？[y/N] ");
+    let mut answer = String::new();
+    io::stderr().flush().is_ok()
+        && io::stdin().is_terminal()
+        && io::stdin().read_line(&mut answer).is_ok()
+        && answer.trim().eq_ignore_ascii_case("y")
+}
+
+fn confirm_monitor(account: &Account, notice: &str) -> bool {
+    eprintln!("{notice}");
+    eprint!("确认授权账号 #{} 的后台监控？[y/N] ", account.id);
     let mut answer = String::new();
     io::stderr().flush().is_ok()
         && io::stdin().is_terminal()

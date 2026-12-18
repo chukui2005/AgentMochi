@@ -2,12 +2,13 @@
 
 工作区五个包均为 Apache-2.0。0.0.1 无第三方 Cargo 依赖。Rust 工具链与系统 SDK 由构建环境提供。
 
-## 0.0.3 Windows x64
+## 0.0.7 Windows x64
 
 按 Cargo.lock 和 cargo metadata 的 Windows MSVC 解析结果列出直接与传递依赖，包含构建依赖。以下为各包声明的许可表达式。
 
 | 包 | 版本 | 许可证 |
 |---|---|---|
+| ahash | 0.8.12 | MIT OR Apache-2.0 |
 | arrayvec | 0.7.8 | MIT OR Apache-2.0 |
 | atomic-waker | 1.1.2 | Apache-2.0 OR MIT |
 | autocfg | 1.5.1 | Apache-2.0 OR MIT |
@@ -15,11 +16,13 @@
 | bitflags | 2.13.1 | MIT OR Apache-2.0 |
 | bytes | 1.12.1 | MIT |
 | cc | 1.4.0 | MIT OR Apache-2.0 |
-| cfg-if | 1.0.4 | MIT OR Apache-2.0 |
 | cfg_aliases | 0.2.2 | MIT |
+| cfg-if | 1.0.4 | MIT OR Apache-2.0 |
 | chacha20 | 0.10.2 | MIT OR Apache-2.0 |
 | cpufeatures | 0.3.0 | MIT OR Apache-2.0 |
 | displaydoc | 0.2.7 | MIT OR Apache-2.0 |
+| fallible-iterator | 0.3.0 | MIT/Apache-2.0 |
+| fallible-streaming-iterator | 0.1.9 | MIT/Apache-2.0 |
 | fastrand | 2.5.0 | Apache-2.0 OR MIT |
 | find-msvc-tools | 0.1.9 | MIT OR Apache-2.0 |
 | form_urlencoded | 1.2.2 | MIT OR Apache-2.0 |
@@ -31,6 +34,8 @@
 | futures-util | 0.3.33 | MIT OR Apache-2.0 |
 | getrandom | 0.2.17 | MIT OR Apache-2.0 |
 | getrandom | 0.4.3 | MIT OR Apache-2.0 |
+| hashbrown | 0.14.5 | MIT OR Apache-2.0 |
+| hashlink | 0.9.1 | MIT OR Apache-2.0 |
 | http | 1.5.0 | MIT OR Apache-2.0 |
 | http-body | 1.1.0 | MIT |
 | http-body-util | 0.1.4 | MIT |
@@ -50,6 +55,7 @@
 | ipnet | 2.12.0 | MIT OR Apache-2.0 |
 | itoa | 1.0.18 | MIT OR Apache-2.0 |
 | libc | 0.2.189 | MIT OR Apache-2.0 |
+| libsqlite3-sys | 0.30.1 | MIT |
 | litemap | 0.8.2 | Unicode-3.0 |
 | log | 0.4.33 | MIT OR Apache-2.0 |
 | lru-slab | 0.1.2 | MIT OR Apache-2.0 OR Zlib |
@@ -59,6 +65,7 @@
 | once_cell | 1.21.4 | MIT OR Apache-2.0 |
 | percent-encoding | 2.3.2 | MIT OR Apache-2.0 |
 | pin-project-lite | 0.2.19 | Apache-2.0 OR MIT |
+| pkg-config | 0.3.33 | MIT OR Apache-2.0 |
 | potential_utf | 0.1.5 | Unicode-3.0 |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 |
 | quinn | 0.11.11 | MIT OR Apache-2.0 |
@@ -72,6 +79,7 @@
 | ring | 0.17.14 | Apache-2.0 AND ISC |
 | rpassword | 7.5.5 | Apache-2.0 |
 | rtoolbox | 0.0.6 | Apache-2.0 |
+| rusqlite | 0.32.1 | MIT |
 | rust_decimal | 1.42.1 | MIT |
 | rustc-hash | 2.1.3 | Apache-2.0 OR MIT |
 | rustls | 0.23.43 | Apache-2.0 OR ISC OR MIT |
@@ -112,6 +120,8 @@
 | untrusted | 0.9.0 | ISC |
 | url | 2.5.8 | MIT OR Apache-2.0 |
 | utf8_iter | 1.0.4 | Apache-2.0 OR MIT |
+| vcpkg | 0.2.15 | MIT/Apache-2.0 |
+| version_check | 0.9.5 | MIT/Apache-2.0 |
 | want | 0.3.1 | MIT |
 | webpki-roots | 1.0.9 | CDLA-Permissive-2.0 |
 | windows-link | 0.2.1 | MIT OR Apache-2.0 |
@@ -119,6 +129,7 @@
 | writeable | 0.6.3 | Unicode-3.0 |
 | yoke | 0.8.3 | Unicode-3.0 |
 | yoke-derive | 0.8.2 | Unicode-3.0 |
+| zerocopy | 0.8.55 | BSD-2-Clause OR Apache-2.0 OR MIT |
 | zerofrom | 0.1.8 | Unicode-3.0 |
 | zerofrom-derive | 0.1.7 | Unicode-3.0 |
 | zeroize | 1.9.0 | Apache-2.0 OR MIT |

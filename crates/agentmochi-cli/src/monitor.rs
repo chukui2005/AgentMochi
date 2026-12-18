@@ -1,0 +1,785 @@
+//! 后台监控授权、查看与有界并发调度。
+//!
+//! 只有显式执行 `monitor enable` 并交互确认的已启用账号才会被后台读取或联网。
+//! 授权文件与调度状态位于 %APPDATA% 私有目录，按服务与内部账号隔离。
+
+use agentmochi_adapters::Transport;
+use agentmochi_core::{
+    config::{Config, ConfigError, ConfigStore},
+    model::{Account, Provider},
+    scheduler::{AccountSchedule, AttemptOutcome},
+};
+use std::{
+    error::Error,
+    fmt,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread::JoinHandle,
+    time::Duration,
+};
+
+use crate::{
+    cache::{self, Snapshot, SnapshotStatus, WriteOutcome, provider_segment},
+    claude::read_claude_quota,
+    coordination::{self, Authorization, QueryResult},
+    query::{
+        KeyQueryContext, QueryAuthorization, failure_result, jitter_for, key_plan,
+        query_key_account,
+    },
+    records,
+    refresh::load_config,
+    report::quota_metrics,
+};
+
+/// 后台同时查询的账号上限；慢账号只占用自己的并发槽。
+pub const MAX_CONCURRENT_ACCOUNTS: usize = 4;
+
+#[derive(Debug)]
+pub enum MonitorError {
+    Config(ConfigError),
+    AccountNotFound,
+    Disabled,
+    CodexUnsupported,
+    Unsupported,
+    Cancelled,
+    ConfigChanged,
+    CorruptAuth,
+    Io,
+}
+
+impl fmt::Display for MonitorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(error) => write!(f, "{error}"),
+            Self::AccountNotFound => write!(f, "找不到该账号"),
+            Self::Disabled => write!(f, "账号未启用，未写入监控授权"),
+            Self::CodexUnsupported => {
+                write!(f, "Codex 仅支持单次查询，不启用后台监控")
+            }
+            Self::Unsupported => {
+                write!(f, "该服务暂不支持后台监控，未写入监控授权")
+            }
+            Self::Cancelled => write!(f, "已取消，未写入监控授权"),
+            Self::ConfigChanged => write!(f, "配置在确认期间发生变化，未写入监控授权"),
+            Self::CorruptAuth => write!(f, "监控授权文件损坏，未覆盖，请检查后重试"),
+            Self::Io => write!(f, "无法读写本地监控授权文件"),
+        }
+    }
+}
+
+impl Error for MonitorError {}
+
+impl From<ConfigError> for MonitorError {
+    fn from(error: ConfigError) -> Self {
+        Self::Config(error)
+    }
+}
+
+impl From<std::io::Error> for MonitorError {
+    fn from(_: std::io::Error) -> Self {
+        Self::Io
+    }
+}
+
+fn supported_provider(provider: Provider) -> bool {
+    key_plan(provider).is_some() || provider == Provider::ClaudeCode
+}
+
+/// 交互确认前的说明：账号、固定目标、持久后台读取或联网范围。
+pub fn monitor_notice(account: &Account, config: &Config) -> Result<String, MonitorError> {
+    if account.provider == Provider::Codex {
+        return Err(MonitorError::CodexUnsupported);
+    }
+    if !supported_provider(account.provider) {
+        return Err(MonitorError::Unsupported);
+    }
+    let interval = config.refresh_seconds;
+    if let Some(plan) = key_plan(account.provider) {
+        Ok(format!(
+            "账号 #{}（{}，{}）\n{}\n启用后后台将持续按配置间隔（当前 {interval} 秒）读取本机 DPAPI 凭据并联网查询，直到 monitor disable {} 撤销。",
+            account.id,
+            account.alias,
+            provider_segment(account.provider),
+            plan.notice,
+            account.id
+        ))
+    } else {
+        Ok(format!(
+            "账号 #{}（{}，{}）\n后台将持续读取 Claude Code 主动桥接的本地额度样本（不联网、不读取凭据），当前间隔 {interval} 秒，直到 monitor disable {} 撤销。",
+            account.id,
+            account.alias,
+            provider_segment(account.provider),
+            account.id
+        ))
+    }
+}
+
+/// 交互确认后原子保存授权；重复授权刷新代次，但不绕过尚未到期的 429 等待。
+pub fn enable(
+    root: &Path,
+    store: &ConfigStore,
+    id: u64,
+    confirm: &dyn Fn(&Account, &str) -> bool,
+    now: &dyn Fn() -> i64,
+) -> Result<String, MonitorError> {
+    let config = store.load()?;
+    let account = config
+        .accounts
+        .iter()
+        .find(|account| account.id == id)
+        .ok_or(MonitorError::AccountNotFound)?;
+    if !account.enabled {
+        return Err(MonitorError::Disabled);
+    }
+    let notice = monitor_notice(account, &config)?;
+    if !confirm(account, &notice) {
+        return Err(MonitorError::Cancelled);
+    }
+    // 确认后复查配置与授权前一致；变化则不写入任何监控数据。
+    if store.load()? != config {
+        return Err(MonitorError::ConfigChanged);
+    }
+    let _lock = coordination::lock_monitor(root)?;
+    let mut entries =
+        coordination::load_authorizations_strict(root).ok_or(MonitorError::CorruptAuth)?;
+    let now_unix = now();
+    let existing_schedule = coordination::load_schedule(root, account.provider, id);
+    let previous_generation = entries
+        .iter()
+        .find(|entry| entry.provider == account.provider && entry.account_id == id)
+        .map(|entry| entry.generation)
+        .unwrap_or(0)
+        .max(
+            existing_schedule
+                .as_ref()
+                .map(|schedule| schedule.generation)
+                .unwrap_or(0),
+        );
+    // 即使授权被删除后重新开启，代次也必须单调唯一，避免旧请求被误接受。
+    let generation = coordination::now_ns()
+        .max(previous_generation.saturating_add(1))
+        .max(1);
+    let mut schedule = existing_schedule
+        .unwrap_or_else(|| AccountSchedule::new(generation, config.refresh_seconds, now_unix));
+    schedule.refresh_seconds = config.refresh_seconds;
+    schedule.authorize(generation, now_unix);
+    coordination::save_schedule(root, account.provider, id, &schedule)?;
+    if let Some(index) = entries
+        .iter()
+        .position(|entry| entry.provider == account.provider && entry.account_id == id)
+    {
+        entries[index].generation = generation;
+    } else {
+        entries.push(Authorization {
+            provider: account.provider,
+            account_id: id,
+            generation,
+        });
+    }
+    entries.sort_by_key(|entry| (provider_segment(entry.provider), entry.account_id));
+    if store.load()? != config {
+        return Err(MonitorError::ConfigChanged);
+    }
+    coordination::save_authorizations(root, &entries)?;
+    let wait = schedule.manual_rate_limit_wait(now_unix);
+    let wait_note = match wait {
+        Some(seconds) => format!("；仍处于限流等待，还需 {seconds} 秒"),
+        None => String::new(),
+    };
+    Ok(format!(
+        "已授权后台监控账号 #{id}（代次 {generation}），可用 monitor list 查看，monitor disable {id} 撤销{wait_note}"
+    ))
+}
+
+/// 撤销授权。保留按账号持久化的 429 等待，避免重新授权绕过限流。
+pub fn disable(root: &Path, _store: &ConfigStore, id: u64) -> Result<String, MonitorError> {
+    if !coordination::auth_path(root).exists() {
+        return Ok(format!("账号 #{id} 未启用后台监控，无需撤销"));
+    }
+    let _lock = coordination::lock_monitor(root)?;
+    let mut entries =
+        coordination::load_authorizations_strict(root).ok_or(MonitorError::CorruptAuth)?;
+    let before = entries.len();
+    // 按账号 ID 撤销所有旧服务记录，避免残留授权继续生效。
+    entries.retain(|entry| entry.account_id != id);
+    if entries.len() == before {
+        return Ok(format!("账号 #{id} 未启用后台监控，无需撤销"));
+    }
+    coordination::save_authorizations(root, &entries)?;
+    Ok(format!(
+        "已撤销账号 #{id} 的后台监控授权，后续自动查询已停止"
+    ))
+}
+
+fn format_line(
+    account: Option<&Account>,
+    account_id: u64,
+    provider: Provider,
+    generation: Option<u64>,
+    schedule: Option<&AccountSchedule>,
+    now_unix: i64,
+) -> String {
+    let mut fields = vec![
+        format!("#{account_id}"),
+        format!("provider={}", provider_segment(provider)),
+    ];
+    match account {
+        Some(account) => {
+            fields.push(format!("alias={}", account.alias));
+            fields.push(format!(
+                "enabled={}",
+                if account.enabled { "yes" } else { "no" }
+            ));
+        }
+        None => fields.push("account=missing".to_owned()),
+    }
+    match generation {
+        Some(generation) => fields.push(format!("monitor=on generation={generation}")),
+        None => fields.push("monitor=off".to_owned()),
+    }
+    if let Some(schedule) = schedule {
+        fields.push(format!(
+            "next_attempt={}",
+            schedule
+                .next_attempt_unix
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "none".to_owned())
+        ));
+        fields.push(format!("failures={}", schedule.failures));
+        fields.push(format!(
+            "paused={}",
+            if schedule.paused_until_reauth {
+                "yes"
+            } else {
+                "no"
+            }
+        ));
+        if let Some(wait) = schedule.wait_seconds(now_unix) {
+            fields.push(format!("wait_seconds={wait}"));
+        }
+    }
+    fields.join(" ")
+}
+
+/// 查看配置账号与授权/调度状态；不读取凭据、不联网。
+pub fn list(
+    root: &Path,
+    store: &ConfigStore,
+    now: &dyn Fn() -> i64,
+) -> Result<String, MonitorError> {
+    let config = store.load().ok();
+    let entries =
+        coordination::load_authorizations_strict(root).ok_or(MonitorError::CorruptAuth)?;
+    let now_unix = now();
+    let mut lines = Vec::new();
+    if let Some(config) = &config {
+        let mut accounts: Vec<&Account> = config.accounts.iter().collect();
+        accounts.sort_by_key(|account| account.id);
+        for account in accounts {
+            let generation = entries
+                .iter()
+                .find(|entry| entry.provider == account.provider && entry.account_id == account.id)
+                .map(|entry| entry.generation);
+            let schedule = coordination::load_schedule(root, account.provider, account.id);
+            lines.push(format_line(
+                Some(account),
+                account.id,
+                account.provider,
+                generation,
+                schedule.as_ref(),
+                now_unix,
+            ));
+        }
+    }
+    for entry in &entries {
+        let known = config.as_ref().is_some_and(|config| {
+            config
+                .accounts
+                .iter()
+                .any(|account| account.provider == entry.provider && account.id == entry.account_id)
+        });
+        if !known {
+            let schedule = coordination::load_schedule(root, entry.provider, entry.account_id);
+            lines.push(format_line(
+                None,
+                entry.account_id,
+                entry.provider,
+                Some(entry.generation),
+                schedule.as_ref(),
+                now_unix,
+            ));
+        }
+    }
+    if lines.is_empty() {
+        Ok("没有账号或监控授权".to_owned())
+    } else {
+        Ok(lines.join("\n"))
+    }
+}
+
+fn config_matches(store: &ConfigStore, expected: &Config) -> bool {
+    matches!(store.load(), Ok(current) if current == *expected)
+}
+
+fn schedule_snapshot(
+    root: &Path,
+    account: &Account,
+    config: &Config,
+    generation: u64,
+    now: i64,
+) -> AccountSchedule {
+    let mut schedule = coordination::load_schedule(root, account.provider, account.id)
+        .unwrap_or_else(|| AccountSchedule::new(generation, config.refresh_seconds, now));
+    schedule.set_refresh_seconds(config.refresh_seconds);
+    schedule.generation = generation;
+    schedule
+}
+
+fn claude_failure(
+    root: &Path,
+    store: &ConfigStore,
+    config: &Config,
+    account: &Account,
+    generation: u64,
+    completed_now: i64,
+) -> QueryResult {
+    let Ok(_guard) = coordination::lock_monitor(root) else {
+        return failure_result(root, account, "error");
+    };
+    if coordination::generation_for(root, account.provider, account.id) != Some(generation)
+        || !config_matches(store, config)
+    {
+        return failure_result(root, account, "error");
+    }
+    let existing = cache::read_snapshot(root, account.provider, account.id);
+    let old_success = existing
+        .as_ref()
+        .and_then(|snapshot| snapshot.last_success_unix);
+    let old_metrics = existing
+        .as_ref()
+        .map(|snapshot| snapshot.metrics.clone())
+        .unwrap_or_default();
+    let snapshot = Snapshot {
+        status: SnapshotStatus::Error,
+        last_success_unix: old_success,
+        last_attempt_unix: completed_now,
+        metrics: old_metrics.clone(),
+    };
+    let mut committed = true;
+    match cache::write_snapshot_locked(store, root, config, account.provider, account.id, snapshot)
+    {
+        Ok(WriteOutcome::Written) => {}
+        Ok(WriteOutcome::ConfigChanged) => committed = false,
+        Err(_) => {}
+    }
+    if committed {
+        let mut schedule = schedule_snapshot(root, account, config, generation, completed_now);
+        schedule.record(
+            completed_now,
+            AttemptOutcome::OtherFailure,
+            jitter_for(account.id, completed_now),
+        );
+        let _ = coordination::save_schedule(root, account.provider, account.id, &schedule);
+        records::record_diagnostic(
+            root,
+            account.provider,
+            account.id,
+            completed_now,
+            agentmochi_core::history::DiagnosticOutcome::Error,
+        );
+    }
+    QueryResult {
+        status: "error".to_owned(),
+        stale: true,
+        last_success_unix: old_success,
+        metrics: old_metrics,
+    }
+}
+
+fn run_claude_background(
+    root: &Path,
+    store: &ConfigStore,
+    config: &Config,
+    account: &Account,
+    generation: u64,
+    now: &dyn Fn() -> i64,
+) -> QueryResult {
+    let output = match read_claude_quota(root, store, account.id, now()) {
+        Ok(output) => output,
+        Err(_) => return claude_failure(root, store, config, account, generation, now()),
+    };
+    let completed_now = now();
+    if output.observed_at_unix.is_none() || output.details.is_empty() {
+        let sample_exists = root
+            .join("quota")
+            .join("claude")
+            .join(format!("{}.json", account.id))
+            .exists();
+        if sample_exists {
+            // 损坏或无效样本按失败退避，避免每秒重试。
+            return claude_failure(root, store, config, account, generation, completed_now);
+        }
+        if let Ok(_guard) = coordination::lock_monitor(root)
+            && coordination::generation_for(root, account.provider, account.id) == Some(generation)
+            && config_matches(store, config)
+        {
+            let mut schedule = schedule_snapshot(root, account, config, generation, completed_now);
+            schedule.record_retry_later(completed_now);
+            let _ = coordination::save_schedule(root, account.provider, account.id, &schedule);
+        }
+        return QueryResult {
+            status: "waiting".to_owned(),
+            stale: true,
+            last_success_unix: None,
+            metrics: Vec::new(),
+        };
+    }
+    // 过期或非 ok 的本地样本不能当作新成功，也不能重置退避。
+    if output.stale || output.status != "ok" {
+        return claude_failure(root, store, config, account, generation, completed_now);
+    }
+    let metrics = quota_metrics(&output.details);
+    let observed = output.observed_at_unix;
+    let result = QueryResult {
+        status: "ok".to_owned(),
+        stale: false,
+        last_success_unix: observed,
+        metrics: metrics.clone(),
+    };
+    let Ok(_guard) = coordination::lock_monitor(root) else {
+        return failure_result(root, account, "error");
+    };
+    if coordination::generation_for(root, account.provider, account.id) != Some(generation)
+        || !config_matches(store, config)
+    {
+        return failure_result(root, account, "error");
+    }
+    let snapshot = Snapshot {
+        status: SnapshotStatus::Ok,
+        last_success_unix: observed,
+        last_attempt_unix: completed_now,
+        metrics,
+    };
+    match cache::write_snapshot_locked(store, root, config, account.provider, account.id, snapshot)
+    {
+        Ok(WriteOutcome::Written) => {
+            let mut schedule = schedule_snapshot(root, account, config, generation, completed_now);
+            schedule.record(completed_now, AttemptOutcome::Success, 0);
+            let _ = coordination::save_schedule(root, account.provider, account.id, &schedule);
+            let _ = records::record_success_dedup(
+                root,
+                account.provider,
+                account.id,
+                observed.unwrap_or(completed_now),
+                completed_now,
+                &result.metrics,
+            );
+            let fingerprint = coordination::config_fingerprint(config);
+            let _ = coordination::write_result(
+                root,
+                account.provider,
+                account.id,
+                generation,
+                &fingerprint,
+                &result,
+            );
+            result
+        }
+        Ok(WriteOutcome::ConfigChanged) | Err(_) => failure_result(root, account, "error"),
+    }
+}
+
+fn due_accounts(root: &Path, config: &Config, now: &dyn Fn() -> i64) -> Vec<(Account, u64)> {
+    let entries = coordination::load_authorizations(root);
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let now_unix = now();
+    let mut due = Vec::new();
+    for account in &config.accounts {
+        if !account.enabled || !supported_provider(account.provider) {
+            continue;
+        }
+        let Some(entry) = entries
+            .iter()
+            .find(|entry| entry.provider == account.provider && entry.account_id == account.id)
+        else {
+            continue;
+        };
+        if entry.generation == 0 {
+            continue;
+        }
+        if let Some(mut schedule) = coordination::load_schedule(root, account.provider, account.id)
+        {
+            schedule.set_refresh_seconds(config.refresh_seconds);
+            if !schedule.is_due(now_unix) {
+                continue;
+            }
+        }
+        due.push((account.clone(), entry.generation));
+    }
+    due.sort_by_key(|(account, _)| account.id);
+    due
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TickResult {
+    pub account_id: u64,
+    pub status: String,
+}
+
+/// 执行一轮到期的已授权账号查询。无配置或无授权时不创建目录、不发起请求。
+pub fn run_due_accounts<T: Transport + Sync>(
+    root: &Path,
+    now: &(dyn Fn() -> i64 + Sync),
+    transport: &T,
+    max_concurrency: usize,
+) -> Vec<TickResult> {
+    let store = ConfigStore::new(root);
+    let Ok(Some(config)) = load_config(&store) else {
+        return Vec::new();
+    };
+    if config.accounts.is_empty() {
+        return Vec::new();
+    }
+    let due = due_accounts(root, &config, now);
+    if due.is_empty() {
+        return Vec::new();
+    }
+    let workers = max_concurrency.max(1).min(due.len());
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::SeqCst);
+                    let Some((account, generation)) = due.get(index) else {
+                        break;
+                    };
+                    let result = run_account_once(root, account, *generation, now, transport);
+                    if let Ok(mut list) = results.lock() {
+                        list.push(TickResult {
+                            account_id: account.id,
+                            status: result.status,
+                        });
+                    }
+                }
+            });
+        }
+    });
+    let mut list = results.into_inner().unwrap_or_default();
+    list.sort_by_key(|result| result.account_id);
+    list
+}
+
+/// 读取配置与授权，返回到期账号及派发时的授权代次。无配置或无授权时不创建目录。
+pub fn due_accounts_now(root: &Path, now: &dyn Fn() -> i64) -> Vec<(Account, u64)> {
+    let store = ConfigStore::new(root);
+    let Ok(Some(config)) = load_config(&store) else {
+        return Vec::new();
+    };
+    if config.accounts.is_empty() {
+        return Vec::new();
+    }
+    due_accounts(root, &config, now)
+}
+
+/// 轮转选取到期且不在途的账号，避免账号数超过并发上限时后面的账号长期饥饿。
+pub fn select_round_robin(
+    due: &[(Account, u64)],
+    inflight: &std::collections::HashSet<u64>,
+    cursor: &mut u64,
+    limit: usize,
+) -> Vec<(Account, u64)> {
+    let mut ordered: Vec<&(Account, u64)> = due.iter().collect();
+    ordered.sort_by_key(|(account, _)| account.id);
+    let start = ordered
+        .iter()
+        .position(|(account, _)| account.id > *cursor)
+        .unwrap_or(0);
+    let mut picked = Vec::new();
+    for offset in 0..ordered.len() {
+        if picked.len() >= limit {
+            break;
+        }
+        let (account, generation) = ordered[(start + offset) % ordered.len()];
+        if inflight.contains(&account.id) {
+            continue;
+        }
+        picked.push((account.clone(), *generation));
+        *cursor = account.id;
+    }
+    picked
+}
+
+/// 执行单个到期账号。派发后先复查当前配置严格匹配派发账号与代次，再允许访问。
+pub fn run_account_once<T: Transport + Sync>(
+    root: &Path,
+    account: &Account,
+    generation: u64,
+    now: &(dyn Fn() -> i64 + Sync),
+    transport: &T,
+) -> TickResult {
+    let store = ConfigStore::new(root);
+    let Ok(Some(config)) = load_config(&store) else {
+        return TickResult {
+            account_id: account.id,
+            status: "skipped".to_owned(),
+        };
+    };
+    let current = config
+        .accounts
+        .iter()
+        .find(|candidate| candidate.id == account.id);
+    if current != Some(account)
+        || !account.enabled
+        || !supported_provider(account.provider)
+        || coordination::generation_for(root, account.provider, account.id) != Some(generation)
+    {
+        return TickResult {
+            account_id: account.id,
+            status: "skipped".to_owned(),
+        };
+    }
+    let result = if account.provider == Provider::ClaudeCode {
+        run_claude_background(root, &store, &config, account, generation, now)
+    } else {
+        query_key_account(KeyQueryContext {
+            root,
+            store: &store,
+            config: &config,
+            account,
+            transport: transport as &dyn Transport,
+            authorization: QueryAuthorization::Background { generation },
+            now,
+            arrived_ns: coordination::now_ns(),
+        })
+        .result
+    };
+    TickResult {
+        account_id: account.id,
+        status: result.status,
+    }
+}
+
+/// 托盘后台服务：单实例成功后启动，在独立线程运行 tokio 调度，退出时停止并回收。
+pub struct MonitorService {
+    root: PathBuf,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+    done: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+impl MonitorService {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            stop: Arc::new(AtomicBool::new(false)),
+            handle: None,
+            done: None,
+        }
+    }
+
+    fn spawn(&mut self) {
+        if self.handle.is_some() {
+            return;
+        }
+        let root = self.root.clone();
+        let stop = Arc::clone(&self.stop);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        self.done = Some(done_rx);
+        self.handle = Some(std::thread::spawn(move || {
+            // reqwest blocking 客户端必须在 OS 线程、异步上下文之外创建和释放。
+            let transport = match agentmochi_adapters::HttpTransport::new() {
+                Ok(transport) => Arc::new(transport),
+                Err(_) => {
+                    let _ = done_tx.send(());
+                    return;
+                }
+            };
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_time()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(_) => {
+                    let _ = done_tx.send(());
+                    return;
+                }
+            };
+            runtime.block_on(async {
+                let mut tasks: tokio::task::JoinSet<u64> = tokio::task::JoinSet::new();
+                let mut inflight: std::collections::HashSet<u64> = std::collections::HashSet::new();
+                let mut cursor: u64 = 0;
+                while !stop.load(Ordering::SeqCst) {
+                    while let Some(finished) = tasks.try_join_next() {
+                        if let Ok(account_id) = finished {
+                            inflight.remove(&account_id);
+                        }
+                    }
+                    if !stop.load(Ordering::SeqCst) && inflight.len() < MAX_CONCURRENT_ACCOUNTS {
+                        let now = || crate::quota::now_unix();
+                        let due = due_accounts_now(&root, &now);
+                        let limit = MAX_CONCURRENT_ACCOUNTS - inflight.len();
+                        let picked = select_round_robin(&due, &inflight, &mut cursor, limit);
+                        for (account, generation) in picked {
+                            inflight.insert(account.id);
+                            let task_root = root.clone();
+                            let task_transport = Arc::clone(&transport);
+                            let task_stop = Arc::clone(&stop);
+                            tasks.spawn_blocking(move || {
+                                if !task_stop.load(Ordering::SeqCst) {
+                                    let now = || crate::quota::now_unix();
+                                    run_account_once(
+                                        &task_root,
+                                        &account,
+                                        generation,
+                                        &now,
+                                        task_transport.as_ref(),
+                                    );
+                                }
+                                account.id
+                            });
+                        }
+                    }
+                    for _ in 0..5 {
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
+                tasks.abort_all();
+                while tasks.try_join_next().is_some() {}
+            });
+            runtime.shutdown_timeout(Duration::from_millis(500));
+            let _ = done_tx.send(());
+            // 运行时已关闭，在 OS 线程上释放 blocking 客户端。
+            drop(transport);
+        }));
+    }
+}
+
+impl agentmochi_windows::TrayBackground for MonitorService {
+    fn start(&mut self) {
+        self.spawn();
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // 有界等待后台线程退出；超时则分离，避免阻塞 Win32 退出回调。
+        if let Some(done) = self.done.take() {
+            let _ = done.recv_timeout(Duration::from_secs(2));
+        }
+        if let Some(handle) = self.handle.take()
+            && handle.is_finished()
+        {
+            let _ = handle.join();
+        }
+    }
+}

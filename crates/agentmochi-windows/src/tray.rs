@@ -4,14 +4,14 @@
 //! `DestroyWindow`、`TrackPopupMenuEx`、`MessageBoxW` 等可能重入的调用不会造成重叠借用。
 
 use crate::{
-    TrayError,
+    TrayBackground, TrayError,
     autostart::{self, AutostartError, AutostartState, HkcuRun},
     icon,
     lifecycle::{EnsureOutcome, TrayLifecycle},
     menu, wide,
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::c_void,
     mem::size_of,
     path::{Path, PathBuf},
@@ -64,7 +64,7 @@ const ID_ABOUT: u32 = 1;
 const ID_AUTOSTART: u32 = 2;
 const ID_EXIT: u32 = 3;
 
-pub fn run() -> Result<(), TrayError> {
+pub fn run(background: Option<Box<dyn TrayBackground>>) -> Result<(), TrayError> {
     let Some(_instance) = InstanceLock::acquire(INSTANCE_MUTEX)? else {
         // 重复启动不添加第二个入口，也不打扰已有实例。
         return Ok(());
@@ -141,24 +141,31 @@ pub fn run() -> Result<(), TrayError> {
         exit_code: Cell::new(0),
         destroyed: Cell::new(false),
         released: Cell::new(false),
+        background: RefCell::new(background),
+        background_started: Cell::new(false),
         exe,
     });
     let runtime_ptr = runtime.as_ref() as *const TrayRuntime;
     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, runtime_ptr as isize) };
 
     match start_lifecycle(&runtime, hwnd, hicon) {
-        EnsureOutcome::Visible => detach_console(&runtime),
+        EnsureOutcome::Visible => {
+            detach_console(&runtime);
+            start_background(&runtime);
+        }
         EnsureOutcome::RetryPending => {
             if !arm_timer(&runtime) {
                 runtime.exit_code.set(1);
                 request_destroy(&runtime);
+            } else {
+                start_background(&runtime);
             }
         }
         EnsureOutcome::Failed => {
             runtime.exit_code.set(1);
             request_destroy(&runtime);
         }
-        EnsureOutcome::Updated | EnsureOutcome::Noop => {}
+        EnsureOutcome::Updated | EnsureOutcome::Noop => start_background(&runtime),
     }
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -233,7 +240,27 @@ struct TrayRuntime {
     exit_code: Cell<i32>,
     destroyed: Cell<bool>,
     released: Cell<bool>,
+    background: RefCell<Option<Box<dyn TrayBackground>>>,
+    background_started: Cell<bool>,
     exe: PathBuf,
+}
+
+fn start_background(runtime: &TrayRuntime) {
+    if runtime.background_started.replace(true) {
+        return;
+    }
+    if let Some(service) = runtime.background.borrow_mut().as_mut() {
+        service.start();
+    }
+}
+
+fn stop_background(runtime: &TrayRuntime) {
+    if !runtime.background_started.replace(false) {
+        return;
+    }
+    if let Some(service) = runtime.background.borrow_mut().as_mut() {
+        service.stop();
+    }
 }
 
 fn create_icon() -> Result<HICON, TrayError> {
@@ -403,6 +430,7 @@ fn release_resources(runtime: &TrayRuntime) {
     let hwnd = runtime.hwnd;
     // 先清除 userdata，确保随后 DestroyWindow 触发的 WM_DESTROY 不再访问运行时。
     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+    stop_background(runtime);
     disarm_timer(runtime);
     let mut lifecycle = runtime.lifecycle.get();
     lifecycle.remove(|| unsafe { shell_delete(hwnd) });
@@ -418,6 +446,7 @@ fn handle_timer(runtime: &TrayRuntime) {
         EnsureOutcome::Visible => {
             disarm_timer(runtime);
             detach_console(runtime);
+            start_background(runtime);
         }
         EnsureOutcome::RetryPending => {}
         EnsureOutcome::Failed => {
@@ -434,6 +463,7 @@ fn handle_taskbar_created(runtime: &TrayRuntime) {
         EnsureOutcome::Visible | EnsureOutcome::Updated => {
             disarm_timer(runtime);
             detach_console(runtime);
+            start_background(runtime);
         }
         EnsureOutcome::RetryPending => {
             if !arm_timer(runtime) {
@@ -525,7 +555,7 @@ fn show_message(hwnd: HWND, title: &str, text: &str, flags: u32) {
 
 fn about_text() -> String {
     format!(
-        "AgentMochi {}\n\nWindows 托盘入口。\n当前版本只提供托盘图标、关于、登录时自动启动和退出；\n不联网、不读取配置或凭据、不自动刷新。\n\n右键托盘图标可打开菜单。",
+        "AgentMochi {}\n\nWindows 托盘入口。\n当前版本提供托盘图标、关于、登录时自动启动和退出；\n未授权账号不读取凭据、不联网；已授权账号在单实例托盘启动后按配置间隔后台采集。\n\n右键托盘图标可打开菜单。",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -656,9 +686,9 @@ mod tests {
     fn about_text_shows_current_version_and_scope_without_openspec_id() {
         let text = about_text();
         assert!(text.contains(concat!("AgentMochi ", env!("CARGO_PKG_VERSION"))));
-        assert!(text.contains("不联网"));
-        assert!(text.contains("不读取配置或凭据"));
-        assert!(text.contains("不自动刷新"));
+        assert!(text.contains("未授权账号不读取凭据、不联网"));
+        assert!(text.contains("已授权账号"));
+        assert!(text.contains("按配置间隔"));
         assert!(!text.contains("OpenSpec"));
     }
 }

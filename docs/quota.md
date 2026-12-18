@@ -24,7 +24,7 @@
 }
 ```
 
-`enabled` 为 `false` 的账号在桥接和查询中一律拒绝，不读取样本、不启动进程。`refresh_seconds` 只用于判断 Claude 样本是否超过两个周期未更新；默认 180 秒，即超过 360 秒无新事件视为过期。
+`enabled` 为 `false` 的账号在桥接和查询中一律拒绝，不读取样本、不启动进程。`refresh_seconds` 决定[后台采集](monitor.md)间隔，也用于判断 Claude 样本是否超过两个周期未更新；默认 180 秒，即超过 360 秒无新事件视为过期。
 
 ## 2. Claude Code 桥接与 statusLine
 

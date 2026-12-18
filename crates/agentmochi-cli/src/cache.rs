@@ -182,7 +182,7 @@ fn valid_reset(value: &str) -> bool {
     safe_reset(value).as_deref() == Some(value)
 }
 
-/// 缓存只接受四家 Key 服务的指标类型，拒绝跨服务混入。
+/// 缓存只接受四家 Key 服务与 Claude 本地样本的指标类型，拒绝跨服务混入。
 fn provider_accepts(provider: Provider, metrics: &[SafeMetric]) -> bool {
     match provider {
         Provider::Deepseek | Provider::Kimi => metrics
@@ -195,8 +195,18 @@ fn provider_accepts(provider: Provider, metrics: &[SafeMetric]) -> bool {
         Provider::Glm => metrics
             .iter()
             .all(|metric| matches!(metric, SafeMetric::Glm(_))),
+        Provider::ClaudeCode => metrics
+            .iter()
+            .all(|metric| matches!(metric, SafeMetric::Cli(CliMetric::Quota { .. }))),
         _ => false,
     }
+}
+
+/// 供协调标记等复用：指标数量、服务匹配与字段范围全部有效。
+pub fn metrics_valid(provider: Provider, metrics: &[SafeMetric]) -> bool {
+    metrics.len() <= MAX_METRICS
+        && provider_accepts(provider, metrics)
+        && metrics.iter().all(valid_metric)
 }
 
 fn validate_parts(

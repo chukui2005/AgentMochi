@@ -11,12 +11,16 @@ $mochi = ".\target\release\agentmochi.exe"
 & $mochi config check
 ```
 
-初始间隔 180 秒。interval 接受正整数秒数，暂不启动调度器。restore 以最后一次成功更新前的有效备份覆盖当前配置。手动编辑前请自行备份，手动修改不会产生备份。
+初始间隔 180 秒。interval 接受正整数秒数，v0.0.7 起作用于[已授权的托盘后台采集](monitor.md)。单独修改间隔不会授予后台访问权限。restore 以最后一次成功更新前的有效备份覆盖当前配置。手动编辑前请自行备份，手动修改不会产生备份。
 
 | %APPDATA%\AgentMochi 下的文件 | 用途 |
 |---|---|
 | config.json | 版本、刷新间隔、账号 ID、服务、标签及启用状态。不得填入密钥 |
 | config.json.bak | 上一次配置，恢复前校验结构、版本与字段值 |
+| monitor\authorizations.json | 持久后台授权，按服务、账号 ID 和授权代次区分 |
+| monitor\schedules | 各账号调度、限流、失败计数和暂停状态 |
+| coordination | 同一账号并发刷新时共享的本地结果，包含额度数据 |
+| history.sqlite3 | 本地明文 SQLite 历史与诊断，读取范围见[监控说明](monitor.md) |
 | config.lock | 通过文件锁串行化写入。进程退出时锁自动释放 |
 | credentials\7.dpapi | 示例账号 7 的当前 Windows 用户 DPAPI 密文，与服务和账号 ID 绑定 |
 | quota\claude\8.json | 示例账号 8 的最近一次有效状态栏额度样本，含账号 ID、采样时间与窗口数据 |
@@ -24,7 +28,7 @@ $mochi = ".\target\release\agentmochi.exe"
 | snapshots\glm\9.json | v0.0.5 起，示例账号 9 最近的刷新状态、时间及上次成功指标 |
 | snapshots\glm\9.lock | 同一服务和账号的刷新锁 |
 
-[统一命令](cli.md)中的 `refresh` 为 deepseek、kimi、openrouter 和 glm 各建独立子目录。快照是本地明文 JSON，包含额度信息，请勿公开。若需清除，等该账号刷新退出后删除对应的 JSON 和锁文件。原有 `balance` 命令不更新快照。为同一 ID 更换 Key 后请重新刷新，切换实际账号请用新 ID，避免沿用旧指标。
+[统一命令](cli.md)中的 `refresh` 为 deepseek、kimi、openrouter 和 glm 各建独立子目录。快照是本地明文 JSON，包含额度信息，请勿公开。如需清理，先撤销授权并退出托盘，等手动命令结束后再操作。仅删除快照不会清除共享结果或数据库历史。原有 `balance` 命令不更新快照。为同一 ID 更换 Key 后请重新刷新，切换实际账号请用新 ID，避免沿用旧指标。
 
 从 0.0.4 起，只有手动配置 [Claude Code 桥接](quota.md) 后才会产生该服务的样本。停用桥接并等命令退出后，可删除对应 ID 的 JSON 和锁文件。删除后下次查询显示等待数据。Codex 的单次查询不在此目录保存限额或客户端路径。
 

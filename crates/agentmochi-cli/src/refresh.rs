@@ -5,27 +5,23 @@
 //! 并原子写回快照。查询失败会保存安全失败状态与旧成功时间/指标；取消不写。
 //! Claude 只重读本地样本；Codex 需要显式绝对路径并按原确认单次读取，不落盘。
 
-use agentmochi_adapters::{
-    BalanceError, Scope, Transport,
-    endpoint::{BalanceTarget, GLM_QUOTA_URL, endpoint},
-    fetch_balance, fetch_glm_quota,
-};
+use agentmochi_adapters::Transport;
 use agentmochi_core::{
     config::{Config, ConfigError, ConfigStore},
-    credentials::{AuthorizedCredential, CredentialError},
     model::{Account, Provider},
 };
 use std::path::Path;
 
 use crate::{
-    balance::target_notice,
-    cache::{self, Snapshot, SnapshotStatus, WriteOutcome, provider_segment},
+    cache::provider_segment,
     claude::read_claude_quota,
     codex::{CodexConnectionFactory, run_codex_quota},
+    coordination,
+    query::{KeyQueryContext, QueryAuthorization, query_key_account},
     quota::QuotaError,
+    records,
     report::{
-        AccountReport, CommandError, Report, SafeMetric, balance_metrics, codex_credits_metrics,
-        glm_metrics, quota_metrics,
+        AccountReport, CommandError, Report, SafeMetric, codex_credits_metrics, quota_metrics,
     },
 };
 
@@ -111,6 +107,7 @@ pub fn run_refresh(
     };
     let mut reports = Vec::with_capacity(targets.len());
     let mut failed = 0usize;
+    let arrived_ns = coordination::now_ns();
     for account in &targets {
         let (report, is_failure) = refresh_account(
             root,
@@ -123,6 +120,7 @@ pub fn run_refresh(
             confirm_codex,
             codex_factory,
             now,
+            arrived_ns,
         );
         if is_failure {
             failed += 1;
@@ -171,18 +169,21 @@ fn refresh_account(
     confirm_codex: &dyn Fn(&Account, &Path) -> bool,
     codex_factory: &dyn CodexConnectionFactory,
     now: &dyn Fn() -> i64,
+    arrived_ns: u64,
 ) -> (AccountReport, bool) {
     if !account.enabled {
         eprintln!("账号 #{} 未启用，已跳过且未读取凭据", account.id);
         return (entry(account, "disabled", false, None, Vec::new()), true);
     }
     match account.provider {
-        Provider::ClaudeCode => refresh_claude(root, store, account, now),
+        Provider::ClaudeCode => refresh_claude(root, store, config, account, now),
         Provider::Codex => {
             refresh_codex(store, account, codex_exe, confirm_codex, codex_factory, now)
         }
         Provider::Deepseek | Provider::Kimi | Provider::Openrouter | Provider::Glm => {
-            refresh_key_service(root, store, config, account, transport, confirm, now)
+            refresh_key_service(
+                root, store, config, account, transport, confirm, now, arrived_ns,
+            )
         }
         Provider::Cursor | Provider::GithubCopilot | Provider::Siliconflow => {
             eprintln!(
@@ -198,12 +199,41 @@ fn refresh_account(
 fn refresh_claude(
     root: &Path,
     store: &ConfigStore,
+    config: &Config,
     account: &Account,
     now: &dyn Fn() -> i64,
 ) -> (AccountReport, bool) {
+    let auth_before = coordination::generation_for(root, account.provider, account.id);
     match read_claude_quota(root, store, account.id, now()) {
         Ok(output) => {
             let metrics = quota_metrics(&output.details);
+            let recorded = now();
+            let config_ok = matches!(store.load(), Ok(current) if current == *config);
+            let auth_ok =
+                coordination::generation_for(root, account.provider, account.id) == auth_before;
+            if config_ok && auth_ok {
+                if output.status == "ok"
+                    && !output.stale
+                    && let Some(observed) = output.observed_at_unix
+                {
+                    let _ = records::record_success_dedup(
+                        root,
+                        account.provider,
+                        account.id,
+                        observed,
+                        recorded,
+                        &metrics,
+                    );
+                } else if output.status == "expired" || output.stale {
+                    records::record_diagnostic(
+                        root,
+                        account.provider,
+                        account.id,
+                        recorded,
+                        agentmochi_core::history::DiagnosticOutcome::Error,
+                    );
+                }
+            }
             (
                 entry(
                     account,
@@ -217,6 +247,19 @@ fn refresh_claude(
         }
         Err(error) => {
             eprintln!("账号 #{} Claude 额度读取失败：{error}", account.id);
+            let recorded = now();
+            let config_ok = matches!(store.load(), Ok(current) if current == *config);
+            let auth_ok =
+                coordination::generation_for(root, account.provider, account.id) == auth_before;
+            if config_ok && auth_ok {
+                records::record_diagnostic(
+                    root,
+                    account.provider,
+                    account.id,
+                    recorded,
+                    agentmochi_core::history::DiagnosticOutcome::Error,
+                );
+            }
             (entry(account, "error", false, None, Vec::new()), true)
         }
     }
@@ -264,51 +307,7 @@ fn refresh_codex(
     }
 }
 
-enum KeyQuery {
-    Balance(BalanceTarget),
-    Glm,
-}
-
-struct KeyPlan {
-    notice: String,
-    query: KeyQuery,
-}
-
-impl KeyQuery {
-    fn fetch(
-        &self,
-        transport: &dyn Transport,
-        secret: &[u8],
-    ) -> Result<Vec<SafeMetric>, BalanceError> {
-        match self {
-            Self::Balance(target) => fetch_balance(transport, target, secret)
-                .map(|report| balance_metrics(report.metrics)),
-            Self::Glm => {
-                fetch_glm_quota(transport, secret).map(|report| glm_metrics(report.limits))
-            }
-        }
-    }
-}
-
-fn key_plan(provider: Provider) -> Option<KeyPlan> {
-    match provider {
-        Provider::Deepseek | Provider::Kimi | Provider::Openrouter => {
-            let scope = Scope::default_for(provider)?;
-            let target = BalanceTarget::new(provider, scope);
-            endpoint(&target).ok()?;
-            Some(KeyPlan {
-                notice: target_notice(&target),
-                query: KeyQuery::Balance(target),
-            })
-        }
-        Provider::Glm => Some(KeyPlan {
-            notice: format!("将查询 智谱 GLM 的 Coding Plan 额度，固定地址 {GLM_QUOTA_URL}"),
-            query: KeyQuery::Glm,
-        }),
-        _ => None,
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn refresh_key_service(
     root: &Path,
     store: &ConfigStore,
@@ -317,148 +316,37 @@ fn refresh_key_service(
     transport: &dyn Transport,
     confirm: &dyn Fn(&Account) -> bool,
     now: &dyn Fn() -> i64,
+    arrived_ns: u64,
 ) -> (AccountReport, bool) {
-    let Some(plan) = key_plan(account.provider) else {
-        eprintln!("账号 #{} 的服务暂不支持刷新", account.id);
-        return (entry(account, "unsupported", false, None, Vec::new()), true);
-    };
-    eprintln!("{}", plan.notice);
-    // 确认前不打开凭据文件；取消不获取锁、不写快照。
-    let credential = match AuthorizedCredential::request(root, account, |a| confirm(a)) {
-        Ok(credential) => credential,
-        Err(CredentialError::Cancelled) => {
-            eprintln!("账号 #{} 已取消，未读取凭据，未发起请求", account.id);
-            return failure_outcome(root, account, "cancelled");
-        }
-        Err(error) => {
-            eprintln!("账号 #{} 无法授权本机凭据：{error}", account.id);
-            return failure_outcome(root, account, "error");
-        }
-    };
-    // 确认后按账号串行化，直到请求完成并写回快照。
-    let _lock = match cache::lock_account(root, account.provider, account.id) {
-        Ok(lock) => lock,
-        Err(_) => {
-            eprintln!("账号 #{} 无法获取本地快照锁", account.id);
-            return failure_outcome(root, account, "error");
-        }
-    };
-    if !config_unchanged(store, config) {
-        eprintln!(
-            "账号 #{} 配置已变化，未读取凭据、未发起请求且未写入快照",
-            account.id
-        );
-        return failure_outcome(root, account, "error");
-    }
-    let existing = cache::read_snapshot(root, account.provider, account.id);
-    let outcome = credential.with_secret(|secret| plan.query.fetch(transport, secret));
-    let (failure_status, new_metrics) = match outcome {
-        Err(error) => {
-            eprintln!("账号 #{} 本机凭据不可用：{error}", account.id);
-            (Some("error"), None)
-        }
-        Ok(Err(error)) => {
-            eprintln!("账号 #{} 查询失败：{error}", account.id);
-            (Some(query_failure_status(&error)), None)
-        }
-        Ok(Ok(metrics)) => (None, Some(metrics)),
-    };
-    let now_unix = now();
-    if let Some(metrics) = new_metrics {
-        let snapshot = Snapshot {
-            status: SnapshotStatus::Ok,
-            last_success_unix: Some(now_unix),
-            last_attempt_unix: now_unix,
-            metrics: metrics.clone(),
-        };
-        match cache::write_snapshot_locked(
-            store,
-            root,
-            config,
-            account.provider,
-            account.id,
-            snapshot,
-        ) {
-            Ok(WriteOutcome::Written) => {
-                (entry(account, "ok", false, Some(now_unix), metrics), false)
-            }
-            Ok(WriteOutcome::ConfigChanged) => {
-                eprintln!(
-                    "账号 #{} 配置在刷新期间发生变化，已丢弃迟到结果且未写入快照",
-                    account.id
-                );
-                failure_outcome(root, account, "error")
-            }
-            Err(_) => {
-                eprintln!("账号 #{} 无法写入本地快照", account.id);
-                failure_outcome(root, account, "error")
-            }
-        }
-    } else {
-        let status = failure_status.unwrap_or("error");
-        let old_success = existing
-            .as_ref()
-            .and_then(|snapshot| snapshot.last_success_unix);
-        let old_metrics = existing
-            .as_ref()
-            .map(|snapshot| snapshot.metrics.clone())
-            .unwrap_or_default();
-        let snapshot = Snapshot {
-            status: if status == "needs_auth" {
-                SnapshotStatus::NeedsAuth
-            } else {
-                SnapshotStatus::Error
-            },
-            last_success_unix: old_success,
-            last_attempt_unix: now_unix,
-            metrics: old_metrics.clone(),
-        };
-        // 失败也保存安全状态，让 status 持续显示失败与 stale，直到恢复。
-        match cache::write_snapshot_locked(
-            store,
-            root,
-            config,
-            account.provider,
-            account.id,
-            snapshot,
-        ) {
-            Ok(WriteOutcome::Written) => {}
-            Ok(WriteOutcome::ConfigChanged) => {
-                eprintln!(
-                    "账号 #{} 配置在刷新期间发生变化，未记录失败状态",
-                    account.id
-                );
-            }
-            Err(_) => eprintln!("账号 #{} 无法写入失败状态快照", account.id),
-        }
-        (entry(account, status, true, old_success, old_metrics), true)
-    }
-}
-
-fn config_unchanged(store: &ConfigStore, expected: &Config) -> bool {
-    matches!(store.load(), Ok(current) if current == *expected)
-}
-
-fn query_failure_status(error: &BalanceError) -> &'static str {
-    match error {
-        BalanceError::Unauthorized => "needs_auth",
-        _ => "error",
-    }
-}
-
-/// 失败或取消时保留旧成功值与时间并标 stale；没有旧值时只返回失败状态。
-fn failure_outcome(root: &Path, account: &Account, status: &'static str) -> (AccountReport, bool) {
-    match cache::read_snapshot(root, account.provider, account.id) {
-        Some(snapshot) => (
-            entry(
-                account,
-                status,
-                true,
-                snapshot.last_success_unix,
-                snapshot.metrics,
-            ),
-            true,
+    let outcome = query_key_account(KeyQueryContext {
+        root,
+        store,
+        config,
+        account,
+        transport,
+        authorization: QueryAuthorization::Manual(confirm),
+        now,
+        arrived_ns,
+    });
+    let result = outcome.result;
+    (
+        entry(
+            account,
+            static_status(&result.status),
+            result.stale,
+            result.last_success_unix,
+            result.metrics,
         ),
-        None => (entry(account, status, true, None, Vec::new()), true),
+        outcome.failed,
+    )
+}
+
+fn static_status(status: &str) -> &'static str {
+    match status {
+        "ok" => "ok",
+        "needs_auth" => "needs_auth",
+        "cancelled" => "cancelled",
+        "unsupported" => "unsupported",
+        _ => "error",
     }
 }

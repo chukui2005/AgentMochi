@@ -1,7 +1,7 @@
 //! Windows 原生桌面集成。
 //!
-//! 0.0.6（OpenSpec 4.1）只提供显式托盘入口、右键菜单和可选的登录自启；
-//! 不联网、不读取配置或凭据、不自动刷新。
+//! 提供显式托盘入口、右键菜单和可选的登录自启；未授权账号不读取凭据、不联网，
+//! 已授权账号在单实例成功后按配置间隔后台采集。
 
 #[cfg(windows)]
 mod autostart;
@@ -52,14 +52,26 @@ impl fmt::Display for TrayError {
 
 impl std::error::Error for TrayError {}
 
+/// 托盘单实例成功后可启动的后台任务；由 CLI 注入，退出清理时调用 stop。
+pub trait TrayBackground {
+    fn start(&mut self);
+    fn stop(&mut self);
+}
+
 /// 启动托盘入口。仅在显式 `agentmochi tray` 时调用。
 pub fn run_tray() -> Result<(), TrayError> {
+    run_tray_with(None)
+}
+
+/// 与 [`run_tray`] 相同，但在单实例成功后启动注入的后台任务。
+pub fn run_tray_with(background: Option<Box<dyn TrayBackground>>) -> Result<(), TrayError> {
     #[cfg(windows)]
     {
-        tray::run()
+        tray::run(background)
     }
     #[cfg(not(windows))]
     {
+        let _ = background;
         Err(TrayError::Unsupported)
     }
 }
