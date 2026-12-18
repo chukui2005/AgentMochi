@@ -1,5 +1,11 @@
 # 版本记录
 
+## 0.0.6 · 2026-12-18
+
+- 新增 [Windows 系统托盘](docs/tray.md)，运行 `agentmochi tray`，支持单实例、右键菜单和 Explorer 重建后恢复。
+- 登录自启默认关闭，只在用户主动操作后修改当前用户的启动项。托盘不查询服务，不读取凭据。现有 CLI 和配置格式不变。
+- 回退前从原路径启动本版，取消登录自启并退出，再换回 0.0.5。后续版本安排见[路线图](ROADMAP.md)。
+
 ## 0.0.5 · 2026-12-17
 
 - 新增 [providers、add-key、refresh 和 status --json](docs/cli.md)。统一查看已启用账号，保留既有 balance 和 quota 命令。

@@ -34,6 +34,7 @@ const USAGE: &str = "AgentMochi • Windows
   agentmochi quota <account-id> [--codex-exe <绝对 codex.exe 路径>]
   agentmochi refresh [<account-id>] [--codex-exe <绝对 codex.exe 路径>]
   agentmochi status --json
+  agentmochi tray
 providers 列出九家服务及支持范围，不需要本地配置。
 add-key 仅支持 DeepSeek、Kimi、OpenRouter、智谱 GLM 的已启用账号，复用 credential set 的
 DPAPI 保存流程；密钥只在交互终端隐藏输入，不接受命令行或管道传入。
@@ -49,7 +50,8 @@ OpenRouter 默认只查 Key 限额，加 --account 才查账户额度，两者�
 claude-bridge 由用户手动加入 Claude Code statusLine，从 stdin 读取有界 JSON，
 只保存白名单额度字段且不输出内容；quota 对 Claude 只重读最近样本，对 Codex
 仅在交互终端确认当前登录对应别名和绝对 codex.exe 路径后启动一次 app-server，
-不保存路径、不读取凭据或日志、不猜测账号身份。其他服务暂不支持额度查询。";
+不保存路径、不读取凭据或日志、不猜测账号身份。其他服务暂不支持额度查询。
+tray 启动通知区域托盘入口，仅显式运行；不联网、不读取配置或凭据、不自动刷新。";
 
 fn main() -> ExitCode {
     match run() {
@@ -75,6 +77,10 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         }
         ["providers"] => {
             print!("{}", providers_text());
+            return Ok(ExitCode::SUCCESS);
+        }
+        ["tray"] => {
+            agentmochi_windows::run_tray()?;
             return Ok(ExitCode::SUCCESS);
         }
         _ => {}

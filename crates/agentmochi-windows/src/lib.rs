@@ -1,1 +1,70 @@
 //! Windows 原生桌面集成。
+//!
+//! 0.0.6（OpenSpec 4.1）只提供显式托盘入口、右键菜单和可选的登录自启；
+//! 不联网、不读取配置或凭据、不自动刷新。
+
+#[cfg(windows)]
+mod autostart;
+#[cfg(windows)]
+mod icon;
+#[cfg(windows)]
+mod lifecycle;
+#[cfg(windows)]
+mod menu;
+#[cfg(windows)]
+mod tray;
+
+use std::fmt;
+
+/// 托盘启动或运行期间的可报告错误，不包含用户数据或凭据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayError {
+    Unsupported,
+    Instance(u32),
+    Executable,
+    Module(u32),
+    Class(u32),
+    Window(u32),
+    Icon(u32),
+    Message(u32),
+    ShellNotReady,
+    MessageLoop(u32),
+}
+
+impl fmt::Display for TrayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported => write!(f, "当前平台不支持 Windows 托盘"),
+            Self::Instance(code) => write!(f, "无法创建托盘单实例互斥量（Windows 错误 {code}）"),
+            Self::Executable => write!(f, "无法确定当前程序路径，未启动托盘"),
+            Self::Module(code) => write!(f, "无法获取当前程序模块（Windows 错误 {code}）"),
+            Self::Class(code) => write!(f, "无法注册托盘窗口类（Windows 错误 {code}）"),
+            Self::Window(code) => write!(f, "无法创建托盘隐藏窗口（Windows 错误 {code}）"),
+            Self::Icon(code) => write!(f, "无法创建托盘图标（Windows 错误 {code}）"),
+            Self::Message(code) => write!(f, "无法注册托盘系统消息（Windows 错误 {code}）"),
+            Self::ShellNotReady => {
+                write!(f, "Windows 通知区域未就绪，托盘图标未能创建，程序已退出")
+            }
+            Self::MessageLoop(code) => write!(f, "托盘消息循环异常退出（错误 {code}）"),
+        }
+    }
+}
+
+impl std::error::Error for TrayError {}
+
+/// 启动托盘入口。仅在显式 `agentmochi tray` 时调用。
+pub fn run_tray() -> Result<(), TrayError> {
+    #[cfg(windows)]
+    {
+        tray::run()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(TrayError::Unsupported)
+    }
+}
+
+#[cfg(windows)]
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
