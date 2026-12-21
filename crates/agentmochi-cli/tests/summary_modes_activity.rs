@@ -504,9 +504,9 @@ fn activity_corrupt_files_and_export_privacy_are_safe() {
     let status_text = run_command(&root, &["activity", "status"]).unwrap();
     assert!(!status_text.contains("fictional-private-path"));
 
-    // 导出仍包含六模式与轮播/活跃窗口偏好。
+    // 导出包含单球模式与轮播/活跃窗口偏好。
     let value: serde_json::Value = serde_json::from_str(&exported).unwrap();
-    assert_eq!(value["summary"]["mode"], "smart");
+    assert_eq!(value["summary"]["mode"], "ball");
     assert_eq!(value["summary"]["carousel_seconds"], 10);
     assert_eq!(value["summary"]["active_window_seconds"], 180);
 

@@ -1020,6 +1020,8 @@ fn mode_index(mode: SummaryMode) -> usize {
 
 fn mode_label(language: Language, mode: SummaryMode) -> &'static str {
     match (language.is_en(), mode) {
+        (false, SummaryMode::Ball) => "额度球",
+        (true, SummaryMode::Ball) => "Quota ball",
         (false, SummaryMode::Smart) => "智能",
         (false, SummaryMode::Quiet) => "安静",
         (false, SummaryMode::Fixed) => "固定",

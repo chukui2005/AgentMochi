@@ -1238,6 +1238,21 @@ fn apply_setting(root: &Path, action: Action) -> String {
 }
 
 impl agentmochi_windows::TrayBackground for MonitorService {
+    fn dashboard_loader(&self) -> Option<agentmochi_ui::Loader> {
+        let root = self.root.clone();
+        let panel = Arc::clone(&self.panel);
+        Some(Box::new(move || {
+            let urgent: Vec<_> = panel
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .rows
+                .iter()
+                .filter(|row| row.urgent)
+                .map(|row| row.account.clone())
+                .collect();
+            crate::dashboard::load(&root, &urgent)
+        }))
+    }
     fn start(&mut self) {
         self.spawn_summary();
         self.spawn();

@@ -1,1 +1,677 @@
-//! 按需打开的仪表盘和设置。
+//! On-demand dashboard. No handles, network access or persistence.
+use chrono::{DateTime, Local};
+use egui::{Align2 as A, Color32 as C, *};
+use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
+
+pub type Loader = Box<dyn Fn() -> Board + Send>;
+#[derive(Default)]
+pub struct Board {
+    pub entries: Vec<Entry>,
+}
+#[derive(Default)]
+pub struct Entry {
+    pub id: u64,
+    pub provider: &'static str,
+    pub alias: String,
+    pub updated: Option<i64>,
+    pub stale: bool,
+    pub urgent: bool,
+    pub history_error: bool,
+    pub series: Vec<Series>,
+}
+#[derive(Default)]
+pub struct Series {
+    pub key: String,
+    pub label: String,
+    pub unit: String,
+    pub value: Option<String>,
+    pub used: Option<String>,
+    pub reset: Option<i64>,
+    pub points: Vec<(i64, f64)>,
+}
+impl Series {
+    pub fn number(&self) -> Option<f64> {
+        self.value
+            .as_ref()?
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+    }
+    fn title(&self, en: bool) -> String {
+        match (self.label.as_str(), en) {
+            ("Balance", false) => "可用余额".into(),
+            ("Credits", false) => "积分".into(),
+            ("Key", false) => "Key 余额".into(),
+            (_, false) if self.unit == "%" => format!(
+                "{} 剩余",
+                self.label.replace(" h", " 小时").replace(" d", " 天")
+            ),
+            (_, true) if self.unit == "%" => format!("{} left", self.label),
+            _ => self.label.clone(),
+        }
+    }
+}
+impl Board {
+    fn resets(&self, at: i64) -> Vec<(i64, &Entry, &Series)> {
+        let mut events = vec![];
+        for e in &self.entries {
+            for s in &e.series {
+                if let Some(t) = s.reset.filter(|&t| t > at && t <= at.saturating_add(86400)) {
+                    events.push((t, e, s))
+                }
+            }
+        }
+        events.sort_by_key(|v| v.0);
+        events
+    }
+}
+pub fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+fn time(t: i64) -> String {
+    local_time(t, &Local)
+}
+fn local_time<T: chrono::TimeZone>(t: i64, zone: &T) -> String
+where
+    T::Offset: std::fmt::Display,
+{
+    DateTime::from_timestamp(t, 0)
+        .map(|d| d.with_timezone(zone).format("%m/%d %H:%M").to_string())
+        .unwrap_or_else(|| "—".into())
+}
+const WHITE: C = C::from_rgb(243, 245, 255);
+const MUTED: C = C::from_rgb(167, 180, 208);
+const TILE: C = C::from_rgb(35, 44, 66);
+const BG: C = C::from_rgb(22, 29, 48);
+const ACCENT: C = C::from_rgb(123, 215, 238);
+fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect::from_min_size(pos2(x, y), vec2(w, h))
+}
+fn text(p: &Painter, r: Rect, align: A, t: impl ToString, size: f32, c: C) {
+    p.with_clip_rect(r).text(
+        align.pos_in_rect(&r),
+        align,
+        t.to_string(),
+        FontId::proportional(size),
+        c,
+    );
+}
+fn button(ui: &mut Ui, r: Rect, t: &str, active: bool) -> bool {
+    let response = ui.allocate_rect(r, Sense::click());
+    let hover = response.hovered();
+    if active || hover {
+        ui.painter().rect_filled(
+            r,
+            8.,
+            if active {
+                C::from_rgb(53, 66, 96)
+            } else {
+                TILE
+            },
+        );
+    }
+    text(
+        ui.painter(),
+        r.shrink(2.),
+        A::CENTER_CENTER,
+        t,
+        14.,
+        if active || hover { WHITE } else { MUTED },
+    );
+    response.clicked()
+}
+#[derive(Default, Copy, Clone, Debug, PartialEq)]
+pub enum Action {
+    #[default]
+    None,
+    Close,
+    Details(u64),
+}
+#[derive(Default)]
+struct Selection {
+    account: Option<u64>,
+    metric: usize,
+    timeline: bool,
+    page: usize,
+}
+pub struct Dashboard {
+    ctx: Context,
+    renderer: EguiSoftwareRender,
+    pub board: Option<Board>,
+    selection: Selection,
+    en: bool,
+    pub pixels: Vec<[u8; 4]>,
+    pub events: Vec<Event>,
+}
+pub use egui::{Event, Modifiers, PointerButton, pos2};
+impl Dashboard {
+    pub fn new(account: Option<u64>, en: bool) -> Self {
+        let ctx = Context::default();
+        let mut fonts = FontDefinitions::default();
+        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\msyh.ttc") {
+            fonts
+                .font_data
+                .insert("yahei".into(), FontData::from_owned(bytes).into());
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .push("yahei".into());
+            ctx.set_fonts(fonts);
+        }
+        Self {
+            ctx,
+            renderer: EguiSoftwareRender::new(ColorFieldOrder::Bgra),
+            board: None,
+            selection: Selection {
+                account,
+                ..Default::default()
+            },
+            en,
+            pixels: vec![],
+            events: vec![],
+        }
+    }
+    pub fn frame(&mut self, w: usize, h: usize, scale: f32) -> Action {
+        let mut input = RawInput {
+            screen_rect: Some(rect(0., 0., w as f32 / scale, h as f32 / scale)),
+            events: std::mem::take(&mut self.events),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .entry(ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(scale);
+        let mut action = Action::None;
+        let output = self.ctx.run_ui(input, |ui| {
+            action = draw(ui, self.board.as_ref(), &mut self.selection, self.en, now());
+        });
+        let jobs = self.ctx.tessellate(output.shapes, output.pixels_per_point);
+        self.pixels.resize(w * h, [0; 4]);
+        self.renderer.render(
+            &mut BufferMutRef::new(&mut self.pixels, w, h),
+            &jobs,
+            &output.textures_delta,
+            output.pixels_per_point,
+        );
+        action
+    }
+}
+
+fn draw(ui: &mut Ui, board: Option<&Board>, sel: &mut Selection, en: bool, at: i64) -> Action {
+    let tr = |zh: &'static str, eng: &'static str| if en { eng } else { zh };
+    let p = ui.painter().clone();
+    p.rect_filled(ui.max_rect(), 0., BG);
+    text(
+        &p,
+        rect(20., 12., 170., 36.),
+        A::LEFT_CENTER,
+        "AgentMochi",
+        21.,
+        WHITE,
+    );
+    if button(
+        ui,
+        rect(212., 14., 156., 31.),
+        tr("24 小时重置时间线", "24h resets"),
+        sel.timeline,
+    ) {
+        sel.timeline = !sel.timeline;
+        sel.page = 0;
+    }
+    if button(ui, rect(389., 12., 36., 35.), "×", false) {
+        return Action::Close;
+    }
+    let Some(board) = board else {
+        text(
+            &p,
+            rect(20., 160., 400., 70.),
+            A::CENTER_CENTER,
+            tr("正在读取本机记录…", "Reading local data…"),
+            16.,
+            MUTED,
+        );
+        return Action::None;
+    };
+    if sel.timeline {
+        let events = board.resets(at);
+        sel.page = sel.page.min(events.len().saturating_sub(1) / 8);
+        text(
+            &p,
+            rect(20., 62., 390., 30.),
+            A::LEFT_CENTER,
+            tr(
+                "接下来 24 小时   ·   本地时间",
+                "Next 24 hours   ·   Local time",
+            ),
+            16.,
+            WHITE,
+        );
+        if events.is_empty() {
+            text(
+                &p,
+                rect(20., 170., 400., 40.),
+                A::CENTER_CENTER,
+                tr("暂无已知重置", "No known resets"),
+                16.,
+                MUTED,
+            );
+        }
+        for (i, (t, e, s)) in events.iter().skip(sel.page * 8).take(8).enumerate() {
+            let y = 100. + i as f32 * 46.;
+            if button(
+                ui,
+                rect(17., y, 405., 42.),
+                &format!(
+                    "{}   {} #{} {}   ·   {}",
+                    time(*t),
+                    e.provider,
+                    e.id,
+                    e.alias.chars().take(6).collect::<String>(),
+                    s.label
+                ),
+                false,
+            ) {
+                sel.account = Some(e.id);
+                sel.metric = e.series.iter().position(|v| v.key == s.key).unwrap_or(0);
+                sel.timeline = false;
+            }
+        }
+        if sel.page > 0 && button(ui, rect(18., 478., 68., 34.), "‹", false) {
+            sel.page -= 1;
+        }
+        if events.len() > (sel.page + 1) * 8 && button(ui, rect(352., 478., 68., 34.), "›", false)
+        {
+            sel.page += 1;
+        }
+        if button(
+            ui,
+            rect(145., 478., 150., 34.),
+            tr("返回额度", "Back"),
+            false,
+        ) {
+            sel.timeline = false
+        }
+        return Action::None;
+    }
+    let n = board.entries.len();
+    if n == 0 {
+        text(
+            &p,
+            rect(20., 180., 400., 60.),
+            A::CENTER_CENTER,
+            tr("暂无启用账号，请在设置中添加", "No enabled accounts"),
+            16.,
+            MUTED,
+        );
+        return Action::None;
+    }
+    let mut index = board
+        .entries
+        .iter()
+        .position(|e| Some(e.id) == sel.account)
+        .unwrap_or(0);
+    if button(ui, rect(12., 60., 30., 34.), "‹", false) {
+        index = (index + n - 1) % n;
+    }
+    if button(ui, rect(398., 60., 30., 34.), "›", false) {
+        index = (index + 1) % n;
+    }
+    let urgent = board.entries.iter().filter(|a| a.urgent).count();
+    if urgent > 0 {
+        text(
+            &p,
+            rect(146., 14., 66., 31.),
+            A::CENTER_CENTER,
+            if en {
+                format!("{urgent} urgent")
+            } else {
+                format!("{urgent} 告急")
+            },
+            13.,
+            C::from_rgb(255, 151, 128),
+        );
+    }
+    let start = index / 3 * 3;
+    for (i, a) in board.entries.iter().enumerate().skip(start).take(3) {
+        let mut label = if board
+            .entries
+            .iter()
+            .filter(|e| e.provider == a.provider)
+            .count()
+            > 1
+        {
+            format!("{} #{}", a.provider, a.id)
+        } else {
+            a.provider.into()
+        };
+        if a.urgent {
+            label.insert(0, '!');
+        }
+        if button(
+            ui,
+            rect(43. + (i - start) as f32 * 119., 60., 115., 34.),
+            &label,
+            i == index,
+        ) {
+            index = i;
+        }
+    }
+    let e = &board.entries[index];
+    if sel.account != Some(e.id) {
+        sel.account = Some(e.id);
+        sel.metric = 0;
+    }
+    sel.metric = sel.metric.min(e.series.len().saturating_sub(1));
+    text(
+        &p,
+        rect(20., 105., 216., 28.),
+        A::LEFT_CENTER,
+        format!("{}  ·  #{}", e.provider, e.id),
+        17.,
+        WHITE,
+    );
+    text(
+        &p,
+        rect(241., 105., 178., 28.),
+        A::RIGHT_CENTER,
+        &e.alias,
+        14.,
+        MUTED,
+    );
+    let accent = match e.provider {
+        "Claude Code" => C::from_rgb(255, 181, 125),
+        "Codex" => C::from_rgb(174, 157, 255),
+        _ => ACCENT,
+    };
+    let start = sel.metric / 2 * 2;
+    let visible = e.series.iter().skip(start).take(2);
+    let visible_count = visible.len();
+    let width = 400. / visible_count.max(1) as f32;
+    if e.series.is_empty() {
+        text(
+            &p,
+            rect(20., 175., 400., 80.),
+            A::CENTER_CENTER,
+            tr("尚无可用读数", "No reading yet"),
+            16.,
+            MUTED,
+        );
+    }
+    for (i, s) in visible.enumerate() {
+        let x = 20. + width * (i as f32 + 0.5);
+        let r = rect(x - width / 2., 140., width, 156.);
+        if ui.allocate_rect(r, Sense::click()).clicked() {
+            sel.metric = start + i;
+        }
+        let expired = s.reset.is_some_and(|t| t <= at);
+        let c = if expired || e.stale { MUTED } else { accent };
+        text(
+            &p,
+            rect(r.left(), 140., width, 24.),
+            A::CENTER_CENTER,
+            s.title(en),
+            14.,
+            if sel.metric == start + i { c } else { WHITE },
+        );
+        let center = pos2(x, 216.);
+        let value = if expired { None } else { s.value.as_deref() };
+        if s.unit == "%" {
+            p.circle_stroke(center, 44., Stroke::new(6_f32, C::from_rgb(54, 65, 88)));
+            if let Some(v) = s.number().filter(|v| !expired && *v > 0.) {
+                let points = (0..=96)
+                    .map(|i| {
+                        center
+                            + Vec2::angled(
+                                std::f32::consts::TAU
+                                    * (i as f32 / 96. * (v.min(100.) as f32 / 100.) - 0.25),
+                            ) * 44.
+                    })
+                    .collect();
+                p.add(Shape::line(points, Stroke::new(6_f32, c)));
+            }
+        }
+        let t = match value {
+            Some(v) if s.unit == "%" => format!("{v}%"),
+            Some(v) => format!("{} {v}", s.unit),
+            None => "—".into(),
+        };
+        text(
+            &p,
+            rect(r.left(), 192., width, 48.),
+            A::CENTER_CENTER,
+            &t,
+            if s.unit != "%" && t.len() < 13 && visible_count == 1 {
+                32.
+            } else if t.len() > 6 {
+                15.
+            } else {
+                23.
+            },
+            WHITE,
+        );
+        let sub = match s.reset {
+            Some(_) if expired => tr("待新样本", "Awaiting sample").into(),
+            Some(t) => {
+                let m = (t - at + 59) / 60;
+                match (en, m) {
+                    (true, _) => format!("Resets in {}h {:02}m", m / 60, m % 60),
+                    (_, 0..60) => format!("{m} 分钟后重置"),
+                    (_, 60..1440) if m % 60 == 0 => format!("{} 小时后重置", m / 60),
+                    (_, 60..1440) => format!("{} 小时 {} 分后重置", m / 60, m % 60),
+                    _ => format!("{} 天 {} 小时后重置", m / 1440, m / 60 % 24),
+                }
+            }
+            None => s
+                .used
+                .as_ref()
+                .map(|v| format!("{} {} {v}", tr("已用", "Used"), s.unit))
+                .unwrap_or_default(),
+        };
+        text(
+            &p,
+            rect(r.left(), 268., width, 24.),
+            A::CENTER_CENTER,
+            sub,
+            13.,
+            MUTED,
+        );
+    }
+    p.rect_filled(rect(18., 307., 404., 128.), 13., TILE);
+    if let Some(s) = e.series.get(sel.metric) {
+        if button(
+            ui,
+            rect(27., 314., 270., 26.),
+            &format!(
+                "{}   ·   {}  {}",
+                tr("历史", "History"),
+                s.title(en),
+                s.unit
+            ),
+            false,
+        ) {
+            sel.metric = (sel.metric + 1) % e.series.len();
+        }
+        if e.series.len() > 1
+            && button(
+                ui,
+                rect(307., 314., 106., 26.),
+                &format!("{} / {}   ›", sel.metric + 1, e.series.len()),
+                false,
+            )
+        {
+            sel.metric = (sel.metric + 1) % e.series.len();
+        }
+        if s.points.len() >= 2 {
+            let (t0, _) = s.points[0];
+            let t1 = s.points.last().unwrap().0;
+            let (lo, hi) = s
+                .points
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), (_, v)| {
+                    (l.min(*v), h.max(*v))
+                });
+            let y = |v: f64| {
+                if hi == lo {
+                    375.
+                } else {
+                    399. - ((v - lo) / (hi - lo) * 48.) as f32
+                }
+            };
+            for v in [lo, hi] {
+                p.line_segment(
+                    [pos2(93., y(v)), pos2(406., y(v))],
+                    Stroke::new(1_f32, C::from_rgb(58, 69, 90)),
+                );
+                text(
+                    &p,
+                    rect(24., y(v) - 9., 62., 18.),
+                    A::RIGHT_CENTER,
+                    format!("{v:.2}"),
+                    11.,
+                    MUTED,
+                );
+            }
+            let points: Vec<_> = s
+                .points
+                .iter()
+                .map(|(t, v)| {
+                    pos2(
+                        93. + 313. * ((*t - t0) as f32 / (t1 - t0).max(1) as f32),
+                        y(*v),
+                    )
+                })
+                .collect();
+            if let Some(last) = points.last() {
+                p.circle_filled(*last, 3.2, accent);
+            }
+            p.add(Shape::line(points, Stroke::new(2.2_f32, accent)));
+            text(
+                &p,
+                rect(32., 406., 160., 22.),
+                A::LEFT_CENTER,
+                time(t0),
+                12.,
+                MUTED,
+            );
+            text(
+                &p,
+                rect(235., 406., 170., 22.),
+                A::RIGHT_CENTER,
+                time(t1),
+                12.,
+                MUTED,
+            );
+        }
+    }
+    if e.series.get(sel.metric).is_none_or(|s| s.points.len() < 2) {
+        text(
+            &p,
+            rect(20., 350., 400., 42.),
+            A::CENTER_CENTER,
+            if e.history_error {
+                tr("历史暂不可用", "History unavailable")
+            } else {
+                tr("至少需要两条历史记录", "Waiting for two samples")
+            },
+            14.,
+            MUTED,
+        );
+    }
+    text(
+        &p,
+        rect(20., 442., 400., 24.),
+        A::LEFT_CENTER,
+        if e.series
+            .get(sel.metric)
+            .is_some_and(|s| s.label == "Balance")
+        {
+            tr(
+                "模型占比不可用   ·   余额变化不计作花费",
+                "No model split   ·   Balance changes are not costs",
+            )
+        } else {
+            tr(
+                "本地记录   ·   暂无模型占比数据",
+                "Local samples   ·   Model breakdown unavailable",
+            )
+        },
+        13.,
+        MUTED,
+    );
+    text(
+        &p,
+        rect(20., 476., 258., 34.),
+        A::LEFT_CENTER,
+        format!(
+            "{}  {}",
+            if e.stale {
+                tr("待更新", "Stale")
+            } else {
+                tr("更新于", "Updated")
+            },
+            e.updated.map(time).unwrap_or_default()
+        ),
+        13.,
+        MUTED,
+    );
+    if button(
+        ui,
+        rect(285., 476., 135., 34.),
+        tr("账号明细  ›", "Details  ›"),
+        true,
+    ) {
+        return Action::Details(e.id);
+    }
+    Action::None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ordered_timeline_excludes_unknown_past_and_beyond_24h() {
+        let board = Board {
+            entries: vec![
+                Entry {
+                    id: 1,
+                    series: [Some(86500), Some(100), None, Some(86501)]
+                        .map(|reset| Series {
+                            reset,
+                            ..Default::default()
+                        })
+                        .into(),
+                    ..Default::default()
+                },
+                Entry {
+                    id: 2,
+                    series: vec![Series {
+                        reset: Some(101),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+        };
+        assert_eq!(
+            board
+                .resets(100)
+                .iter()
+                .map(|(t, e, _)| (*t, e.id))
+                .collect::<Vec<_>>(),
+            [(101, 2), (86500, 1)]
+        );
+    }
+    #[test]
+    fn timezone_can_change_the_calendar_day() {
+        assert_eq!(
+            local_time(0, &chrono::FixedOffset::west_opt(8 * 3600).unwrap()),
+            "12/31 16:00"
+        );
+        assert_eq!(
+            local_time(0, &chrono::FixedOffset::east_opt(8 * 3600).unwrap()),
+            "01/01 08:00"
+        );
+    }
+}

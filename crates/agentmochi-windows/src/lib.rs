@@ -10,6 +10,8 @@ mod character;
 #[cfg(windows)]
 mod character_window;
 #[cfg(windows)]
+mod dashboard;
+#[cfg(windows)]
 mod details;
 #[cfg(windows)]
 mod icon;
@@ -75,6 +77,7 @@ use agentmochi_core::{
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Panel {
     pub summary: Summary,
+    pub ball_account: Option<u64>,
     pub preferences: Preferences,
     pub rows: Vec<Detail>,
     pub notice: String,
@@ -135,6 +138,9 @@ pub enum Action {
 
 /// 托盘单实例成功后可启动的后台任务；由 CLI 注入，退出清理时调用 stop。
 pub trait TrayBackground {
+    fn dashboard_loader(&self) -> Option<agentmochi_ui::Loader> {
+        None
+    }
     fn start(&mut self);
     fn stop(&mut self);
     fn panel(&self) -> Panel {

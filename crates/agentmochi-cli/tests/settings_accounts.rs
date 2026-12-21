@@ -328,6 +328,10 @@ fn account_lifecycle_default_summary_and_delete_isolate_other_accounts() {
         r#"[{"kind":"key_limit","currency":"USD","limit_state":"limited","limit":"100","remaining":"3","used":"97"}]"#,
         now,
     );
+    let ball = agentmochi_cli::panel::build_panel(&root, now, "");
+    assert_eq!(ball.ball_account, Some(a.id));
+    assert_eq!(ball.summary.cells[0].percent, Some(3));
+    agentmochi_cli::summary::run_command(&root, &["mode", "smart"]).unwrap();
     let summary = agentmochi_cli::summary::build_summary(&root, now);
     assert_eq!(summary.cells[0].text, "!工作号 3%");
     assert_eq!(summary.cells[0].mark, "OR");

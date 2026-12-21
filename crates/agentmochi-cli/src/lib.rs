@@ -9,6 +9,7 @@ pub mod claude;
 pub mod codex;
 pub mod coordination;
 pub mod copilot;
+mod dashboard;
 pub mod monitor;
 pub mod panel;
 pub mod query;

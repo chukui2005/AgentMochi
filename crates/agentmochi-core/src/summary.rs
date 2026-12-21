@@ -66,20 +66,23 @@ pub enum SummaryMode {
     Carousel,
     #[serde(alias = "active_mode")]
     Active,
+    Ball,
 }
 
 impl SummaryMode {
-    pub const ALL: [SummaryMode; 6] = [
+    pub const ALL: [SummaryMode; 7] = [
         Self::Smart,
         Self::Quiet,
         Self::Fixed,
         Self::DotMatrix,
         Self::Carousel,
         Self::Active,
+        Self::Ball,
     ];
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "ball" | "单球" => Some(Self::Ball),
             "smart" | "smart_mode" | "intelligent" | "智能" => Some(Self::Smart),
             "quiet" | "quiet_mode" | "silent" | "dot_only" | "安静" => Some(Self::Quiet),
             "fixed" | "fixed_mode" | "固定" => Some(Self::Fixed),
@@ -93,6 +96,7 @@ impl SummaryMode {
 
     pub fn code(self) -> &'static str {
         match self {
+            Self::Ball => "ball",
             Self::Smart => "smart",
             Self::Quiet => "quiet",
             Self::Fixed => "fixed",
@@ -1029,6 +1033,31 @@ pub fn summarize_with_risk_at_page_lang(
     carousel_page: Option<usize>,
     language: Language,
 ) -> (Summary, usize) {
+    let (summary, pages, _) = summarize_for_panel(
+        input,
+        preferences,
+        defaults,
+        labels,
+        risk,
+        now_unix,
+        carousel_page,
+        language,
+    );
+    (summary, pages)
+}
+
+/// Keep the selected account tied to the same read as the tray percentage.
+#[allow(clippy::too_many_arguments)]
+pub fn summarize_for_panel(
+    input: &SummaryInput,
+    preferences: &Preferences,
+    defaults: &BTreeMap<Provider, u64>,
+    labels: &BTreeMap<u64, String>,
+    risk: &BTreeMap<u64, RiskCellOverride>,
+    now_unix: i64,
+    carousel_page: Option<usize>,
+    language: Language,
+) -> (Summary, usize, Option<u64>) {
     let slots = preferences.slots.clamp(MIN_SLOTS, MAX_SLOTS) as usize;
     let pins = unique_pins(&preferences.pins);
 
@@ -1104,6 +1133,31 @@ pub fn summarize_with_risk_at_page_lang(
     };
 
     match preferences.mode {
+        SummaryMode::Ball => {
+            let order = smart_order(&services, &pins, &input.active, preferences.urgent_first);
+            let selected = all_urgent
+                .first()
+                .copied()
+                .filter(|_| preferences.urgent_first)
+                .or_else(|| {
+                    order
+                        .iter()
+                        .find_map(|p| services.iter().find(|(k, _)| k == p).map(|(_, v)| v))
+                        .or_else(|| services.first().map(|(_, v)| v))
+                });
+            return (
+                Summary {
+                    visible: preferences.visible,
+                    folded: 0,
+                    cells: selected
+                        .map(|v| cell_from_view(v.provider, v))
+                        .into_iter()
+                        .collect(),
+                },
+                1,
+                selected.map(|v| v.account_id),
+            );
+        }
         SummaryMode::Smart => {
             let order = smart_order(&services, &pins, &input.active, preferences.urgent_first);
             place_order(&mut cells, &mut placed, order, &services, slots);
@@ -1276,6 +1330,7 @@ pub fn summarize_with_risk_at_page_lang(
             visible: preferences.visible,
         },
         pages,
+        None,
     )
 }
 

@@ -427,6 +427,7 @@ mod tests {
             detail(4, Provider::Openrouter, "备用", false, true),
         ];
         Panel {
+            ball_account: None,
             summary: Summary::default(),
             preferences: Default::default(),
             rows,

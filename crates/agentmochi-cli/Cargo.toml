@@ -11,6 +11,7 @@ name = "agentmochi"
 path = "src/main.rs"
 
 [dependencies]
+agentmochi-ui = { path = "../agentmochi-ui" }
 agentmochi-adapters = { path = "../agentmochi-adapters" }
 agentmochi-core = { path = "../agentmochi-core" }
 rpassword = "7"

@@ -169,6 +169,8 @@ pub fn run(background: Option<Box<dyn TrayBackground>>) -> Result<(), TrayError>
     let runtime = Box::new(TrayRuntime {
         hwnd,
         icon: Cell::new(hicon),
+        ball_icon: Cell::new(null_mut()),
+        ball_state: RefCell::new(None),
         lifecycle: Cell::new(TrayLifecycle::new(MAX_SHELL_ATTEMPTS)),
         taskbar_created_msg,
         callback_msg: CALLBACK_MESSAGE,
@@ -276,6 +278,8 @@ impl Drop for InstanceLock {
 struct TrayRuntime {
     hwnd: HWND,
     icon: Cell<HICON>,
+    ball_icon: Cell<HICON>,
+    ball_state: RefCell<Option<(Option<agentmochi_core::summary::Cell>, String)>>,
     lifecycle: Cell<TrayLifecycle>,
     taskbar_created_msg: u32,
     callback_msg: u32,
@@ -315,8 +319,10 @@ fn stop_background(runtime: &TrayRuntime) {
 }
 
 fn create_icon() -> Result<HICON, TrayError> {
+    create_pixels(icon::render_bgra())
+}
+fn create_pixels(pixels: Vec<u8>) -> Result<HICON, TrayError> {
     let size = icon::ICON_SIZE as i32;
-    let pixels = icon::render_bgra();
     unsafe {
         let screen_dc = GetDC(null_mut());
         if screen_dc.is_null() {
@@ -417,6 +423,7 @@ fn start_lifecycle(runtime: &TrayRuntime, hwnd: HWND, hicon: HICON) -> EnsureOut
 }
 
 fn retry_lifecycle(runtime: &TrayRuntime) -> EnsureOutcome {
+    runtime.ball_state.replace(None);
     let hwnd = runtime.hwnd;
     let hicon = runtime.icon.get();
     let mut lifecycle = runtime.lifecycle.get();
@@ -427,6 +434,7 @@ fn retry_lifecycle(runtime: &TrayRuntime) -> EnsureOutcome {
 }
 
 fn taskbar_lifecycle(runtime: &TrayRuntime) -> EnsureOutcome {
+    runtime.ball_state.replace(None);
     let hwnd = runtime.hwnd;
     let hicon = runtime.icon.get();
     let tip = tooltip(runtime.hint.get());
@@ -481,7 +489,13 @@ fn refresh_summary(runtime: &TrayRuntime) {
         },
         Err(_) => return,
     };
-    let summary = panel.summary.clone();
+    let ball = panel.preferences.mode == agentmochi_core::summary::SummaryMode::Ball
+        && panel.preferences.visible;
+    let summary = if ball {
+        Default::default()
+    } else {
+        panel.summary.clone()
+    };
     // 克隆窗口引用后释放借用，避免 Win32 调用期间仍持有 RefCell 借用。
     let window = runtime.overlay.borrow().clone();
     let hint = match window.as_ref() {
@@ -491,7 +505,7 @@ fn refresh_summary(runtime: &TrayRuntime) {
     };
     let details = runtime.details.borrow().clone();
     if let Some(details) = details {
-        details.update(&panel, &summary);
+        details.update(&panel, &panel.summary);
     }
     let settings_window = runtime.settings_window.borrow().clone();
     if let Some(window) = settings_window {
@@ -506,6 +520,7 @@ fn refresh_summary(runtime: &TrayRuntime) {
         handle_ui_events(runtime, &settings, ui_events);
     }
     set_tray_hint(runtime, hint);
+    update_ball(runtime, ball.then_some(&panel));
 }
 
 fn ensure_character(runtime: &TrayRuntime) -> Option<Rc<character_window::CharacterWindow>> {
@@ -578,7 +593,8 @@ fn show_toast(hwnd: HWND, hicon: HICON, event: &UiEvent) {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: TRAY_ICON_ID,
-        uFlags: NIF_INFO | NIF_ICON,
+        // A notification must not replace the live quota icon.
+        uFlags: NIF_INFO,
         hIcon: hicon,
         szInfoTitle: title,
         szInfo: body,
@@ -732,6 +748,84 @@ fn open_details(runtime: &TrayRuntime, view: View, hint: Option<&str>) {
     details.show(view, hint, &panel, &summary);
 }
 
+fn open_dashboard(runtime: &TrayRuntime) {
+    let snapshot = runtime
+        .background
+        .borrow()
+        .as_ref()
+        .and_then(|b| Some((b.panel(), b.dashboard_loader()?)));
+    if let Some((panel, load)) = snapshot
+        && crate::dashboard::show(
+            runtime.hwnd,
+            runtime.requests.clone(),
+            load,
+            panel.ball_account,
+            panel.language == Language::EnUs,
+        )
+    {
+        return;
+    }
+    open_details(runtime, View::All, None);
+}
+
+fn update_ball(runtime: &TrayRuntime, panel: Option<&Panel>) {
+    let state = panel.map(|p| {
+        let cell = p.summary.cells.first().cloned();
+        let mut tip =
+            if let Some(row) = p.rows.iter().find(|r| Some(r.account.id) == p.ball_account) {
+                format!(
+                    "AgentMochi · {}\n{}  {}\n{}",
+                    crate::interact::row_title_for(row, p.language),
+                    cell.as_ref().map_or("", |v| &v.text),
+                    row.lines.first().map_or("", |s| s.as_str()),
+                    row.lines.get(3).map_or("", |s| s.as_str())
+                )
+            } else {
+                TOOLTIP.into()
+            };
+        let urgent = p.rows.iter().filter(|r| r.urgent).count();
+        if urgent > 1 {
+            tip.insert_str(
+                0,
+                &localized(
+                    p.language,
+                    &format!("{urgent} 个告急 · "),
+                    &format!("{urgent} urgent · "),
+                ),
+            );
+        }
+        (cell, tip)
+    });
+    if *runtime.ball_state.borrow() == state {
+        return;
+    }
+    let (handle, tip) = if let Some((cell, tip)) = &state {
+        let Ok(h) = create_pixels(icon::ball(cell.as_ref())) else {
+            return;
+        };
+        (h, tip.as_str())
+    } else {
+        (runtime.icon.get(), tooltip(runtime.hint.get()))
+    };
+    if !unsafe { shell_modify(runtime.hwnd, handle, tip) } {
+        if state.is_some() {
+            unsafe {
+                DestroyIcon(handle);
+            }
+        }
+        return;
+    }
+    let old = runtime
+        .ball_icon
+        .replace(if state.is_some() { handle } else { null_mut() });
+    if !old.is_null() {
+        unsafe {
+            DestroyIcon(old);
+        }
+    }
+    runtime.ball_state.replace(state);
+}
+
 fn set_tray_hint(runtime: &TrayRuntime, hint: bool) {
     if runtime.hint.replace(hint) == hint {
         return;
@@ -808,6 +902,12 @@ fn release_resources(runtime: &TrayRuntime) {
     let mut lifecycle = runtime.lifecycle.get();
     lifecycle.remove(|| unsafe { shell_delete(hwnd) });
     runtime.lifecycle.set(lifecycle);
+    let ball = runtime.ball_icon.replace(null_mut());
+    if !ball.is_null() {
+        unsafe {
+            DestroyIcon(ball);
+        }
+    }
     let hicon = runtime.icon.replace(null_mut());
     if !hicon.is_null() {
         unsafe { DestroyIcon(hicon) };
@@ -905,7 +1005,11 @@ unsafe extern "system" fn wnd_proc(
         }
         _ => {
             if msg == runtime.callback_msg {
-                if (lparam as u32) & 0xFFFF == WM_RBUTTONUP {
+                if (lparam as u32) & 0xffff
+                    == windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP
+                {
+                    open_dashboard(runtime);
+                } else if (lparam as u32) & 0xFFFF == WM_RBUTTONUP {
                     show_menu(runtime);
                 }
                 0
@@ -1078,7 +1182,7 @@ fn show_menu(runtime: &TrayRuntime) {
             Request::Action(Action::Visible(!panel.preferences.visible)),
         ),
         ID_REFRESH_PICK => post_request(hwnd, &runtime.requests, Request::OpenForRefresh),
-        ID_OVERVIEW => post_request(hwnd, &runtime.requests, Request::Open(View::All)),
+        ID_OVERVIEW => open_dashboard(runtime),
         ID_SETTINGS => post_request(hwnd, &runtime.requests, Request::OpenSettings),
         ID_ABOUT => show_message(
             hwnd,

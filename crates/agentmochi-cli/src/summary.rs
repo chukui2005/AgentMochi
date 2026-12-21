@@ -33,7 +33,7 @@ const PREFERENCES_SCHEMA_VERSION: u32 = 1;
 const PREFERENCES_FILE: &str = "summary.json";
 const MAX_PREFERENCES_BYTES: usize = 16 * 1024;
 
-pub const SUMMARY_USAGE: &str = "用法：agentmochi summary show | hide | slots <2|3> | pins [服务名...最多 2 个] | urgent <on|off> | mode <smart|quiet|fixed|dots|carousel|active> | fixed [服务名...2–4 个] | carousel <pinned|all|interval 3–60> | active-window <秒> | activity authorize <服务名> <绝对路径> | activity revoke <服务名> | activity status [--json]";
+pub const SUMMARY_USAGE: &str = "用法：agentmochi summary show | hide | slots <2|3> | pins [服务名...最多 2 个] | urgent <on|off> | mode <ball|smart|quiet|fixed|dots|carousel|active> | fixed [服务名...2–4 个] | carousel <pinned|all|interval 3–60> | active-window <秒> | activity authorize <服务名> <绝对路径> | activity revoke <服务名> | activity status [--json]";
 
 /// 摘要命令错误，只包含固定中文提示，不回显任意输入。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,7 +145,12 @@ fn preferences_path(root: &Path) -> PathBuf {
 pub fn load_preferences(root: &Path) -> Preferences {
     let file = match fs::File::open(preferences_path(root)) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Preferences::default(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Preferences {
+                mode: SummaryMode::Ball,
+                ..Preferences::default()
+            };
+        }
         Err(_) => return hidden_default(),
     };
     let mut bytes = Vec::new();

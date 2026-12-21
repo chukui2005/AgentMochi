@@ -35,6 +35,8 @@ pub fn mode_title(language: Language) -> &'static str {
 
 pub fn mode_label(language: Language, mode: SummaryMode) -> &'static str {
     match (language.is_en(), mode) {
+        (false, SummaryMode::Ball) => "额度球",
+        (true, SummaryMode::Ball) => "Quota ball",
         (false, SummaryMode::Smart) => "智能",
         (false, SummaryMode::Quiet) => "安静",
         (false, SummaryMode::Fixed) => "固定",
@@ -340,6 +342,7 @@ mod tests {
 
     fn panel(pins: Vec<Provider>, slots: u8, visible: bool) -> Panel {
         Panel {
+            ball_account: None,
             summary: Summary::default(),
             preferences: Preferences {
                 visible,

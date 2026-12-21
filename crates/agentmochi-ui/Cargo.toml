@@ -5,3 +5,8 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 description = "按需打开的仪表盘和设置"
+
+[dependencies]
+egui = "0.34"
+egui_software_backend = { version = "0.0.3", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }

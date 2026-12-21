@@ -1747,7 +1747,9 @@ unsafe fn handle_right_click(hwnd: HWND, shared: &Shared, lparam: LPARAM) {
         ID_OVERVIEW => single_request(model.request(menu::ContextCommand::Overview)),
         ID_SETTINGS => single_request(model.request(menu::ContextCommand::Settings)),
         ID_EXIT => single_request(model.request(menu::ContextCommand::Exit)),
-        command if (ID_MODE_BASE..ID_MODE_BASE + 6).contains(&command) => {
+        command
+            if (ID_MODE_BASE..ID_MODE_BASE + SummaryMode::ALL.len() as u32).contains(&command) =>
+        {
             let mode = SummaryMode::ALL[(command - ID_MODE_BASE) as usize];
             single_request(model.request(menu::ContextCommand::Mode(mode)))
         }

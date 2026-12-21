@@ -57,10 +57,91 @@ fn circle(x: f32, y: f32, cx: f32, cy: f32, r: f32) -> bool {
     dx * dx + dy * dy <= r * r
 }
 
+/// Premultiplied BGRA. No scale is implied for a monetary balance.
+pub fn ball(cell: Option<&agentmochi_core::summary::Cell>) -> Vec<u8> {
+    use agentmochi_core::summary::Tone;
+    let pct = cell.and_then(|v| v.percent).map(|v| v.min(100));
+    let accent = match cell.map(|v| v.tone) {
+        Some(Tone::Green) => [210, 231, 110],
+        Some(Tone::Red) => [116, 107, 255],
+        Some(Tone::Yellow) => [101, 192, 255],
+        _ => [203, 185, 168],
+    };
+    let mut pixels = vec![0; 32 * 32 * 4];
+    for y in 0..32 {
+        for x in 0..32 {
+            let i = (y * 32 + x) * 4;
+            let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
+            let d = dx.hypot(dy);
+            let alpha = (16. - d).clamp(0., 1.);
+            let angle = dx.atan2(-dy).rem_euclid(std::f32::consts::TAU);
+            let c = if d < 12.0 {
+                [52, 34, 26]
+            } else if pct.is_none_or(|v| angle < std::f32::consts::TAU * v as f32 / 100.) {
+                accent
+            } else {
+                [119, 98, 85]
+            };
+            for j in 0..3 {
+                pixels[i + j] = (c[j] as f32 * alpha) as u8;
+            }
+            pixels[i + 3] = (255. * alpha) as u8;
+        }
+    }
+    const DIGITS: [u16; 10] = [
+        0o75557, 0o26227, 0o71747, 0o71717, 0o55711, 0o74717, 0o74757, 0o71111, 0o75757, 0o75717,
+    ];
+    let digits = pct.map(|p| p.to_string()).unwrap_or_default();
+    let w = if digits.len() == 3 { 2 } else { 3 };
+    let left = 16 - (digits.len() * 4).saturating_sub(1) * w / 2;
+    for (n, ch) in digits.bytes().enumerate() {
+        let code = DIGITS[(ch - b'0') as usize];
+        for y in 0..15 {
+            for x in 0..3 * w {
+                if code & (1 << (14 - y / 3 * 3 - x / w)) != 0 {
+                    let i = ((y + 8) * 32 + left + 4 * w * n + x) * 4;
+                    pixels[i..i + 4].fill(255);
+                }
+            }
+        }
+    }
+    if pct.is_none() {
+        for y in 9..23 {
+            for x in 9..23 {
+                if (x as f32 - 15.5).hypot(y as f32 - 15.5) < 5.5 {
+                    let i = (y * 32 + x) * 4;
+                    pixels[i..i + 3].copy_from_slice(&accent);
+                }
+            }
+        }
+    }
+    pixels
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn quota_ball_distinguishes_empty_full_and_unavailable() {
+        use agentmochi_core::summary::{Cell, Tone};
+        let draw = |percent| {
+            ball(Some(&Cell {
+                mark: "CX".into(),
+                text: String::new(),
+                percent,
+                tone: Tone::Green,
+            }))
+        };
+        assert_ne!(draw(None), draw(Some(0)));
+        assert_ne!(draw(Some(100)), draw(Some(0)));
+        for n in 0..=100 {
+            let pixels = draw(Some(n));
+            assert_eq!(pixels.len(), 32 * 32 * 4);
+            assert_eq!(pixels[3], 0);
+            assert_eq!(pixel_at(&pixels, 16, 16)[3], 255);
+        }
+    }
     fn pixel_at(pixels: &[u8], x: usize, y: usize) -> [u8; 4] {
         let index = (y * ICON_SIZE + x) * 4;
         [

@@ -543,7 +543,8 @@ pub(crate) fn update_activity(
         || !preferences.visible
         || !matches!(
             preferences.mode,
-            agentmochi_core::summary::SummaryMode::Smart
+            agentmochi_core::summary::SummaryMode::Ball
+                | agentmochi_core::summary::SummaryMode::Smart
                 | agentmochi_core::summary::SummaryMode::Active
         )
     {

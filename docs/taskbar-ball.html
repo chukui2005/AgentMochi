@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgentMochi · 任务栏试用</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:14px "Segoe UI","Microsoft YaHei UI",sans-serif;color:white;height:100dvh}
+body{background:radial-gradient(ellipse at 90% 120%,#69aebe,transparent 60%),radial-gradient(ellipse at 6% -5%,#58518a,transparent 65%),#141b36}
+header{padding:6vh 6vw;color:#ffffffa8;letter-spacing:1px}h1{font-size:23px;letter-spacing:0;color:white;font-weight:500}
+footer{position:fixed;bottom:0;width:100%;height:52px;background:#101424ed;display:flex;align-items:center;justify-content:end;gap:16px;padding:0 20px;font-size:12px}
+time{text-align:right}button{color:inherit;background:none;border:none;font:inherit;cursor:pointer;border-radius:9px;padding:8px 11px}button:hover,button[aria-pressed=true]{background:#ffffff16}
+#ball,.ring{display:grid;place-items:center;border-radius:50%;background:conic-gradient(var(--color) var(--fill),#ffffff22 0);padding:3px;width:38px;height:38px}
+#ball{font-size:12px;font-weight:600;position:relative}
+#ball:hover{box-shadow:0 0 12px #a5dcff55}
+#ball span,.ring span{width:100%;height:100%;border-radius:50%;display:grid;place-items:center;background:radial-gradient(circle at 35% 15%,#394366,#13182c 76%)}
+main{position:fixed;bottom:62px;right:12px;width:min(448px,calc(100vw - 24px));max-height:calc(100dvh - 76px);overflow:auto;background:linear-gradient(150deg,#232942f7,#111727fa);border:1px solid #ffffff26;border-radius:21px;box-shadow:0 18px 60px #060a214d;padding:19px 21px}
+.row,nav,.metrics{display:flex;align-items:center;justify-content:space-between;gap:8px}
+strong{font-size:17px;letter-spacing:.2px}small{font-size:12px;color:#b6bfd9}nav{padding:14px 0 18px;border-bottom:1px solid #ffffff18}nav button{flex:1;padding:8px 0;font-size:13px}nav button[aria-pressed=true]{color:#fff;box-shadow:inset 0 0 0 1px #ffffff18}
+.metrics{padding:22px 0}.metric{flex:1;text-align:center}.ring{width:98px;height:98px;margin:12px auto;padding:6px;font-size:24px;font-weight:600}
+#history{background:#ffffff09;border-radius:13px;padding:13px 16px;margin-bottom:14px}svg{display:block;width:100%;height:62px;margin:9px 0}#hint{position:fixed;bottom:66px;right:24px;color:#fff;background:#15192c;padding:11px 16px;border-radius:10px}
+[hidden]{display:none!important}#ball:focus-visible{outline:2px solid white;outline-offset:3px}
+</style>
+<header>AgentMochi　/　交互样稿<h1>点击右下角的额度球</h1>示例数据 · 可切换服务查看不同额度</header>
+<main hidden aria-label="额度面板">
+<div class="row"><strong>AgentMochi</strong><small>本地示例</small><button id="close" aria-label="收起">✕</button></div>
+<nav></nav>
+<div class="row"><strong id="service"></strong><small id="account"></small></div>
+<div class="metrics"></div>
+<div id="history"><div class="row"><span id="chart"></span><small>过去 4 小时</small></div>
+<svg viewBox="0 0 360 62" preserveAspectRatio="none" aria-label="剩余额度走势"><path stroke="#ffffff14" d="M0 1H360 M0 31H360 M0 61H360"/><path id="line" stroke-width="2.4" fill="none" stroke-linejoin="round"/></svg>
+<div class="row"><small>4 小时前</small><small>现在</small></div></div>
+<div class="row"><small>更新于 14:31</small><small>按 Esc 收起</small></div>
+</main>
+<div id="hint" hidden></div>
+<footer><button id="ball" aria-expanded="false" aria-label="打开额度面板"><span></span></button><span>中</span><time>14:32<br>2026/12/21</time></footer>
+<script>
+const q=s=>document.querySelector(s), panel=q('main'),ball=q('#ball'),hint=q('#hint');
+const data=[
+ ['Codex','工作','#76e5cc',68,84,'2 小时 15 分','3 天 6 小时',[5,7,7,10,12,15,15,16,21,21,23,25]],
+ ['Claude Code','个人','#ffbb88',12,48,'40 分钟','2 天 3 小时',[4,10,13,22,22,26,36,41,43,51,53,56]],
+ ['DeepSeek','开发','#9abaff',null,null,'','',[8,8,15,17,17,23,24,25,30,30,32,32]]
+];
+const show=open=>{panel.hidden=!open;hint.hidden=true;ball.setAttribute('aria-expanded',open);ball.setAttribute('aria-label',open?'收起额度面板':'打开额度面板')};
+function choose(i){
+ const [service,alias,color,a,b,t,u,points]=data[i];
+ q('#service').textContent=service;q('#account').textContent=alias+' 账号';
+ [...q('nav').children].forEach((el,j)=>el.setAttribute('aria-pressed',i===j));
+ ball.style.setProperty('--color',color);ball.style.setProperty('--fill',a===null?'0%':a+'%');
+ q('#ball span').textContent=a===null?'DS':a+'%';
+ hint.textContent=service+' · '+alias+' · '+(a===null?'余额 ¥36.80':'5 小时剩余 '+a+'%');
+ q('.metrics').innerHTML=a===null?'<div class="metric">可用余额<h1 style="color:'+color+'">¥36.80</h1><small>按量计费 · 人民币</small></div>':[[a,t,'5 小时'],[b,u,'本周']].map(([v,time,label])=>'<div class="metric">'+label+'剩余<div class="ring" style="--color:'+color+';--fill:'+v+'%"><span>'+v+'%</span></div><small>'+time+'后重置</small></div>').join('');
+ q('#chart').textContent=a===null?'余额走势':'5 小时窗口剩余';
+ q('#line').setAttribute('stroke',color);q('#line').setAttribute('d','M'+points.map((y,k)=>k*360/11+','+y).join(' L'));
+}
+data.forEach(([name],i)=>{let b=document.createElement('button');b.textContent=name;b.onclick=()=>choose(i);q('nav').append(b)});
+ball.onclick=()=>show(panel.hidden);ball.onmouseenter=()=>hint.hidden=!panel.hidden;ball.onmouseleave=()=>hint.hidden=true;
+q('#close').onclick=()=>show(false);document.onkeydown=e=>{if(e.key==='Escape'){show(false);ball.focus()}};
+document.onpointerdown=e=>{if(!panel.contains(e.target)&&!ball.contains(e.target))show(false)};
+choose(0)
+</script></html>

@@ -94,6 +94,7 @@ fn build_panel_internal(
         .as_ref()
         .map(|config| risk::assess_locals(root, config, &locals, settings, now_unix))
         .unwrap_or_default();
+    let mut ball_account = None;
     let (summary, pages) = if preferences.visible {
         let overrides = risk::summary_overrides(&risks);
         let labels: std::collections::BTreeMap<u64, String> = locals
@@ -101,7 +102,7 @@ fn build_panel_internal(
             .map(|local| (local.account.id, local.account.alias.clone()))
             .collect();
         let input = summary_input_from_locals_with_active(&locals, active);
-        let (mut summary, pages) = summarize_with_risk_at_page_lang(
+        let (mut summary, pages, selected) = agentmochi_core::summary::summarize_for_panel(
             &input,
             &preferences,
             &settings.default_map(),
@@ -111,6 +112,7 @@ fn build_panel_internal(
             explicit_page,
             settings.language,
         );
+        ball_account = selected;
         if explicit_page.is_none()
             && let Some(clock) = clock
         {
@@ -158,6 +160,7 @@ fn build_panel_internal(
         .collect();
     (
         Panel {
+            ball_account,
             summary,
             preferences,
             rows,

@@ -107,7 +107,13 @@ fn cli_preferences_default_and_commands_are_independent_and_atomic() {
 
     // 无偏好文件：默认可见、三格、告急优先、无置顶。
     let defaults = load_preferences(&root);
-    assert_eq!(defaults, Preferences::default());
+    assert_eq!(
+        defaults,
+        Preferences {
+            mode: agentmochi_core::summary::SummaryMode::Ball,
+            ..Preferences::default()
+        }
+    );
 
     let output = run_cli(tmp.path(), &["summary", "hide"]);
     assert_eq!(output.status.code(), Some(0));
@@ -336,6 +342,8 @@ fn snapshot_states_cover_unknown_error_stale_and_auth_failure() {
         r#"{"limit_id":"five_hour","duration_minutes":300,"reset_at_unix":4000,"used_percent":"15"}"#,
     );
 
+    assert_eq!(build_summary(&root, now).cells.len(), 1);
+    run_command(&root, &["mode", "smart"]).unwrap();
     let summary = build_summary(&root, now);
     assert_eq!(
         summary
@@ -465,6 +473,8 @@ fn openrouter_key_limit_uses_checked_positive_denominator() {
         r#"{"kind":"key_limit","currency":"USD","limit_state":"limited","limit":"0.00000000000000000001","remaining":"79228162514264337593543950335","used":null}"#,
     );
 
+    assert_eq!(build_summary(&root, now).cells.len(), 1);
+    run_command(&root, &["mode", "smart"]).unwrap();
     let summary = build_summary(&root, now);
     // 同服务多账号去重后仍有极小正值与耗尽两个告急账号，按账号计数合并。
     assert_eq!(
@@ -619,7 +629,13 @@ fn preferences_control_pins_slots_urgent_and_visibility_in_built_summary() {
         r#"{"kind":"key_limit","currency":"USD","limit_state":"limited","limit":"100","remaining":"10","used":"90"}"#,
     );
 
-    // 默认：告急项抢首格，其余可用服务补位，Codex 无快照在最后补位。
+    // 单球聚焦最紧急账号，转回智能后保留多格语义。
+    let ball = agentmochi_cli::panel::build_panel(&root, now, "");
+    assert_eq!(ball.ball_account, Some(3));
+    assert_eq!(ball.summary.cells.len(), 1);
+    assert_eq!(ball.summary.cells[0].percent, Some(10));
+    assert_eq!(ball.summary.folded, 0);
+    run_command(&root, &["mode", "smart"]).unwrap();
     let default = build_summary(&root, now);
     assert_eq!(
         default
