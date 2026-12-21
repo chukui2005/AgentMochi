@@ -1,6 +1,6 @@
 //! 按服务绑定的 AI 娘角色资源加载与损坏回退。
 //!
-//! 内置素材是 v0.0.12 临时占位素材（见 assets/characters/README.md），不是最终
+//! v0.0.12 临时占位素材仅用于测试，不作为默认
 //! 角色美术；状态、服务绑定与窗口渲染独立于资源，后续可直接替换为定稿素材。
 //! `.mchi` 格式：`MCHI` + version/width/height/delay_ms/frame_count/reserved（u16 LE）
 //! + 逐帧 64×64 预乘 Alpha BGRA。解码严格校验长度、尺寸与预乘范围，损坏时回退。
@@ -15,6 +15,7 @@ pub const MAX_CHARACTER_FRAMES: u16 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CharacterState {
+    #[cfg(test)]
     Idle,
     Sleepy,
     Wilted,
@@ -135,6 +136,7 @@ pub fn decode_asset(bytes: &[u8]) -> Result<FrameSet, AssetError> {
     })
 }
 
+#[cfg(test)]
 macro_rules! state_set {
     ($dir:literal) => {
         [
@@ -148,6 +150,7 @@ macro_rules! state_set {
     };
 }
 
+#[cfg(test)]
 fn state_index(state: CharacterState) -> usize {
     match state {
         CharacterState::Idle => 0,
@@ -159,6 +162,7 @@ fn state_index(state: CharacterState) -> usize {
     }
 }
 
+#[cfg(test)]
 fn provider_sets(provider: Provider) -> [&'static [u8]; 6] {
     match provider {
         Provider::ClaudeCode => state_set!("../assets/characters/claude_code"),
@@ -174,26 +178,74 @@ fn provider_sets(provider: Provider) -> [&'static [u8]; 6] {
 }
 
 /// 按服务与状态加载内置角色；损坏时先回退该服务的 `idle`，再回退程序化占位。
+#[cfg(test)]
 pub fn load_character(provider: Provider, state: CharacterState) -> FrameSet {
     let sets = provider_sets(provider);
     decode_or_fallback(provider, state, sets[state_index(state)])
 }
 
-/// Local artwork is optional. Only load fixed names beside the executable.
-/// Prefer a dedicated 30-frame clip, then the legacy 16-frame preview, then the three poses.
-pub(crate) fn alert_frames(provider: Provider, state: CharacterState) -> FrameSet {
-    let name = match provider {
-        Provider::ClaudeCode => "claude_code",
-        Provider::Codex => "codex",
-        Provider::Cursor => "cursor",
-        Provider::GithubCopilot => "github_copilot",
-        Provider::Deepseek => "deepseek",
-        Provider::Kimi => "kimi",
-        Provider::Glm => "glm",
-        Provider::Siliconflow => "siliconflow",
-        Provider::Openrouter => "openrouter",
+/// Compiled by the CLI. Only read the requested state from the local cache.
+fn installed(path: &std::path::Path, state: CharacterState) -> Option<FrameSet> {
+    use std::io::{Read, Seek, SeekFrom};
+    const LEN: usize = MCHI_HEADER_BYTES + 240 * 240 * 4 * 30;
+    let index = match state {
+        CharacterState::Sleepy => 0,
+        CharacterState::Wilted => 1,
+        CharacterState::Panic => 2,
+        _ => return None,
     };
-    let local = std::env::current_exe().ok().and_then(|exe| {
+    use std::os::windows::fs::MetadataExt;
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() != 3 * (LEN + 4) as u64 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(index * (LEN + 4) as u64)).ok()?;
+    let mut checksum = [0; 4];
+    file.read_exact(&mut checksum).ok()?;
+    let mut data = vec![0; LEN];
+    file.read_exact(&mut data).ok()?;
+    if crc32fast::hash(&data) != u32::from_le_bytes(checksum) {
+        return None;
+    }
+    let set = decode_asset(&data).ok()?;
+    (set.width == 240 && set.height == 240 && set.frames.len() == 30).then_some(set)
+}
+
+fn default_art(provider: Provider) -> Option<&'static str> {
+    match provider {
+        Provider::ClaudeCode | Provider::Codex | Provider::Deepseek | Provider::Kimi => {
+            Some(agentmochi_core::accounts::provider_key(provider))
+        }
+        Provider::Cursor => Some("grok"),
+        Provider::GithubCopilot | Provider::Siliconflow | Provider::Glm | Provider::Openrouter => {
+            None
+        }
+    }
+}
+
+pub(crate) fn alert_frames(provider: Provider, state: CharacterState) -> Option<FrameSet> {
+    let name = agentmochi_core::accounts::provider_key(provider);
+    if let Some(set) = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .and_then(|p| {
+            installed(
+                &p.join("AgentMochi/skins").join(format!("{name}.pack")),
+                state,
+            )
+        })
+    {
+        return Some(set);
+    }
+    preview(default_art(provider)?, state)
+}
+
+fn preview(name: &str, state: CharacterState) -> Option<FrameSet> {
+    std::env::current_exe().ok().and_then(|exe| {
         use std::io::Read;
         let dir = exe.parent()?.join("alert-art");
         let read = |filename: &str, count: usize| {
@@ -223,11 +275,11 @@ pub(crate) fn alert_frames(provider: Provider, state: CharacterState) -> FrameSe
                 }
             })
             .or_else(|| read(&format!("{name}.mchi"), 3))
-    });
-    local.unwrap_or_else(|| load_character(provider, state))
+    })
 }
 
 /// 测试与加载器共用：解码失败时回退该服务的默认 `idle` 或程序化占位。
+#[cfg(test)]
 pub fn decode_or_fallback(provider: Provider, state: CharacterState, bytes: &[u8]) -> FrameSet {
     match decode_asset(bytes) {
         Ok(mut decoded) => {
@@ -253,6 +305,7 @@ pub fn decode_or_fallback(provider: Provider, state: CharacterState, bytes: &[u8
     }
 }
 
+#[cfg(test)]
 fn provider_color(provider: Provider) -> (u8, u8, u8) {
     match provider {
         Provider::ClaudeCode => (236, 139, 66),
@@ -267,6 +320,7 @@ fn provider_color(provider: Provider) -> (u8, u8, u8) {
     }
 }
 
+#[cfg(test)]
 fn state_color(state: CharacterState) -> (u8, u8, u8) {
     match state {
         CharacterState::Idle => (180, 190, 210),
@@ -279,6 +333,7 @@ fn state_color(state: CharacterState) -> (u8, u8, u8) {
 }
 
 /// 最终回退：64×64 单帧纯色占位，不依赖任何外部文件。
+#[cfg(test)]
 pub fn procedural_fallback(provider: Provider, state: CharacterState) -> FrameSet {
     let width = 64u16;
     let height = 64u16;
@@ -316,6 +371,53 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
+    #[test]
+    fn default_art_never_selects_unapproved_studies() {
+        assert_eq!(default_art(Provider::Codex), Some("codex"));
+        assert_eq!(default_art(Provider::Cursor), Some("grok"));
+        for provider in [
+            Provider::GithubCopilot,
+            Provider::Glm,
+            Provider::Siliconflow,
+            Provider::Openrouter,
+        ] {
+            assert_eq!(default_art(provider), None);
+        }
+    }
+
+    #[test]
+    fn installed_clips_are_isolated_and_corruption_falls_back() {
+        use std::io::{Seek, Write};
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for n in 1u8..=3 {
+            let mut data = b"MCHI".to_vec();
+            for field in [1u16, 240, 240, 167, 30, 0] {
+                data.extend(field.to_le_bytes());
+            }
+            data.resize(16 + 240 * 240 * 30 * 4, n);
+            file.write_all(&crc32fast::hash(&data).to_le_bytes())
+                .unwrap();
+            file.write_all(&data).unwrap();
+        }
+        for (i, state) in [
+            CharacterState::Sleepy,
+            CharacterState::Wilted,
+            CharacterState::Panic,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let clip = installed(file.path(), state).unwrap();
+            assert_eq!(clip.frames[29][0], (i + 1) as u8);
+        }
+        file.seek(std::io::SeekFrom::Start(35)).unwrap();
+        file.write_all(&[0]).unwrap();
+        assert!(installed(file.path(), CharacterState::Sleepy).is_none());
+        assert!(installed(file.path(), CharacterState::Panic).is_some());
+        file.as_file().set_len(42).unwrap();
+        assert!(installed(file.path(), CharacterState::Panic).is_none());
+    }
+
     fn providers() -> [Provider; 9] {
         [
             Provider::ClaudeCode,
@@ -351,7 +453,8 @@ mod tests {
                 CharacterState::Wilted,
                 CharacterState::Panic,
             ] {
-                let clip = alert_frames(provider, state);
+                let clip =
+                    preview(agentmochi_core::accounts::provider_key(provider), state).unwrap();
                 assert_eq!(clip.delay_ms, 167);
                 assert!(unique.insert(clip.frames[15].clone()));
                 assert_eq!(

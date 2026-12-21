@@ -338,12 +338,9 @@ fn format_settings_text(view: &SettingsView) -> String {
         ),
         localized(
             lang,
+            &format!("角色皮肤：{}（默认值，可按服务单独换肤）", view.skin.code()),
             &format!(
-                "角色皮肤：{}（按服务绑定的 AI 娘临时占位素材，美术待定稿；外部皮肤包未实现）",
-                view.skin.code()
-            ),
-            &format!(
-                "Character skin: {} (per-service AI-girl placeholder art pending final artwork; external skins not implemented)",
+                "Character skin: {} (default, can be overridden per service)",
                 view.skin.code()
             )
         ),
@@ -435,8 +432,8 @@ fn format_settings_text(view: &SettingsView) -> String {
         ),
         localized(
             lang,
-            "外部皮肤包和仪表盘未在本版提供；活跃检测日志授权请使用 agentmochi summary activity。",
-            "External skin packages and the dashboard are not available in this version; authorize activity logs with agentmochi summary activity."
+            "用 agentmochi skin apply <服务> <skin.json> 换肤；活跃检测日志授权请使用 agentmochi summary activity。",
+            "Use agentmochi skin apply <service> <skin.json> for skins; authorize activity logs with agentmochi summary activity."
         )
     )
 }
@@ -524,15 +521,12 @@ fn set_value(
         }
         "skin" => {
             let skin = SkinChoice::parse(value).ok_or(SettingsCommandError::Invalid(
-                "仅支持内置各服务 AI 娘角色 builtin_mochi（临时占位素材，美术待定稿）；外部皮肤包留给 5.6",
+                "默认映射使用 builtin_mochi。按服务换肤请用 skin apply",
             ))?;
             settings_store
                 .update(|s| s.skin = skin)
                 .map_err(|_| SettingsCommandError::Io)?;
-            Ok(
-                "角色皮肤已设为内置 AI 娘角色（临时占位素材，美术待定稿；外部皮肤包尚未实现）"
-                    .to_owned(),
-            )
+            Ok("已选择默认角色映射。单独安装的皮肤请用 skin reset <服务> 恢复".to_owned())
         }
         "history-retention" => {
             let days = value

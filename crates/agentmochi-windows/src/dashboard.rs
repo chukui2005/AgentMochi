@@ -166,7 +166,27 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     InvalidateRect(hwnd, null_mut(), 0);
                 }
             }
+            0x02A3 => {
+                // WM_MOUSELEAVE
+                STATE.with(|s| {
+                    if let Some(p) = s.borrow_mut().as_mut() {
+                        p.ui.events.push(Event::PointerGone);
+                    }
+                });
+                InvalidateRect(hwnd, null_mut(), 0);
+            }
             WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                if msg == WM_MOUSEMOVE {
+                    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                        TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+                    };
+                    TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    });
+                }
                 STATE.with(|s| {
                     if let Some(p) = s.borrow_mut().as_mut() {
                         let pos = pos2(

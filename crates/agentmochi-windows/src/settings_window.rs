@@ -1,7 +1,7 @@
 //! 原生设置窗口：中英文、登录自启、显示、刷新、提醒、内置角色与历史保留期。
 //!
 //! 控件只读写内存表单；保存请求投递回托盘消息循环，磁盘写入在后台设置线程完成。
-//! 未实现的外部皮肤包、其他显示模式和仪表盘只显示说明，不提供假入口。
+//! 换肤由独立进程校验与应用，和常规设置表单分开。
 
 use crate::{
     Panel,
@@ -24,12 +24,12 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::Gdi::{COLOR_BTNFACE, DeleteObject, HFONT},
+    Graphics::Gdi::{COLOR_WINDOW, DeleteObject, HFONT},
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         HiDpi::GetDpiForSystem,
         WindowsAndMessaging::{
-            BN_CLICKED, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow,
+            BN_CLICKED, BS_OWNERDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
             ES_AUTOHSCROLL, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowTextW,
             HWND_TOPMOST, IDC_ARROW, IsWindowVisible, LoadCursorW, RegisterClassExW, SW_HIDE,
             SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SendMessageW, SetForegroundWindow,
@@ -40,20 +40,24 @@ use windows_sys::Win32::{
     },
 };
 
+mod skin_menu;
+mod style;
+
 const CLASS_NAME: &str = "AgentMochiSettings";
 const WINDOW_TITLE_ZH: &str = "AgentMochi 设置";
 const WINDOW_TITLE_EN: &str = "AgentMochi Settings";
 const FONT_DIP: i32 = 13;
 const WIDTH_DIP: i32 = 860;
-const HEIGHT_DIP: i32 = 720;
-const PAD_DIP: i32 = 12;
-const GAP_DIP: i32 = 8;
+const HEIGHT_DIP: i32 = 666;
+const PAD_DIP: i32 = 24;
+const HEADER_DIP: i32 = 64;
+const GAP_DIP: i32 = 10;
 const ROW_DIP: i32 = 34;
 const CHECK_ROW_DIP: i32 = 28;
-const BUTTON_HEIGHT_DIP: i32 = 28;
+const BUTTON_HEIGHT_DIP: i32 = 34;
 const BUTTON_WIDTH_DIP: i32 = 112;
-const LEFT_WIDTH_DIP: i32 = 360;
-const LABEL_WIDTH_DIP: i32 = 220;
+const LEFT_WIDTH_DIP: i32 = 366;
+const LABEL_WIDTH_DIP: i32 = 228;
 
 const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
 const BM_GETCHECK: u32 = 0x00F0;
@@ -141,13 +145,13 @@ pub fn labels(language: Language) -> Labels {
     if language.is_en() {
         Labels {
             title: WINDOW_TITLE_EN,
-            english: "English UI (reopen to refresh all labels)",
-            autostart: "Start on sign-in (HKCU Run)",
+            english: "English  ·  英文界面",
+            autostart: "Start when I sign in",
             visible: "Show taskbar summary",
-            slots3: "Taskbar summary uses 3 slots (unchecked = 2)",
+            slots3: "Three smart slots (off = two)",
             urgent: "Urgent services take priority",
-            toast: "Enable Windows Toast notifications",
-            character: "Enable per-service AI-girl character",
+            toast: "Windows notifications",
+            character: "Show a 5-second character alert",
             quiet_enabled: "Enable custom quiet hours",
             refresh: "Refresh interval (seconds)",
             warning: "Warning threshold (%)",
@@ -158,11 +162,11 @@ pub fn labels(language: Language) -> Labels {
             quiet_end: "Quiet end (HH:MM)",
             mode: "Taskbar display mode",
             fixed: "Fixed services (2–4, in order)",
-            carousel_all: "Carousel includes all normal services (unchecked = pinned only)",
+            carousel_all: "Rotate normal services (off = pinned only)",
             carousel_interval: "Carousel interval (3–60 s)",
-            active_window: "Activity expiry window (s)",
-            skin_note: "Character/skin: built-in per-service AI-girl placeholders (original temporary art; final artwork pending). External skin packages are not implemented yet (5.6).",
-            mode_note: "Modes: smart, quiet, fixed, dot matrix, carousel, active. Fixed uses 2–4 services (separate from the 2 pins); carousel defaults to pinned only. Activity log authorization is explicit per service via: agentmochi summary activity authorize <service> <absolute path>; revoke with activity revoke. Only file metadata is read.",
+            active_window: "Activity expiry (s)",
+            skin_note: "AI-girl skins    ·    Import skin.json or reset…",
+            mode_note: "Choose a quota ball or smart, quiet, fixed, dot matrix, carousel, active mode. Activity uses file timestamps only. Grant access with agentmochi summary activity authorize <service> <path>.",
             save: "Save",
             close: "Close",
             invalid: "Invalid settings (check thresholds, ranges and HH:MM). Nothing was saved.",
@@ -171,13 +175,13 @@ pub fn labels(language: Language) -> Labels {
     } else {
         Labels {
             title: WINDOW_TITLE_ZH,
-            english: "英文界面（重新打开窗口后刷新全部文案）",
-            autostart: "登录时自动启动（HKCU Run）",
+            english: "English  ·  英文界面",
+            autostart: "登录 Windows 时启动",
             visible: "显示任务栏摘要",
-            slots3: "任务栏摘要使用 3 格（取消勾选为 2 格）",
+            slots3: "智能模式显示三格（关闭后显示两格）",
             urgent: "告急服务优先占位",
-            toast: "启用 Windows Toast 通知",
-            character: "启用各服务独立 AI 娘角色",
+            toast: "Windows 通知",
+            character: "预警时显示 AI 娘动画（5 秒）",
             quiet_enabled: "启用自定义免打扰时段",
             refresh: "刷新间隔（秒）",
             warning: "警告阈值（%）",
@@ -188,11 +192,11 @@ pub fn labels(language: Language) -> Labels {
             quiet_end: "免打扰结束（HH:MM）",
             mode: "任务栏显示模式",
             fixed: "固定模式服务（2–4 个，按顺序）",
-            carousel_all: "轮播包含全部正常服务（取消仅置顶）",
+            carousel_all: "轮播全部正常服务（关闭后仅轮播置顶）",
             carousel_interval: "轮播间隔（3–60 秒）",
             active_window: "活跃过期窗口（秒）",
-            skin_note: "角色/皮肤：按服务绑定的内置 AI 娘临时占位素材（原创临时图，最终原画与动画待定稿）；外部皮肤包尚未实现（留待 5.6）。",
-            mode_note: "显示模式：智能、安静、固定、点阵、轮播、活跃。固定模式独立选择 2–4 家服务（不占两家置顶上限）；轮播默认仅置顶。活跃日志需按服务显式授权：agentmochi summary activity authorize <服务> <绝对路径>，revoke 撤销；仅检查文件修改时间。",
+            skin_note: "AI 娘皮肤    ·    导入 skin.json 或恢复默认…",
+            mode_note: "可选额度球、智能、安静、固定、点阵、轮播、活跃七种模式。活跃模式仅读取文件修改时间。\n授权命令  agentmochi summary activity authorize <服务> <绝对路径>",
             save: "保存",
             close: "关闭",
             invalid: "设置无效（请检查阈值倒置、范围或 HH:MM），未保存任何更改。",
@@ -249,18 +253,18 @@ pub fn layout(client_w: i32, client_h: i32, dpi: u32) -> Controls {
     let button_h = scale(BUTTON_HEIGHT_DIP, dpi);
     let button_w = scale(BUTTON_WIDTH_DIP, dpi);
     let left_w = scale(LEFT_WIDTH_DIP, dpi).min((client_w - pad * 2 - gap).max(1));
-    let right_x = pad + left_w + gap;
+    let right_x = pad + left_w + scale(32, dpi);
     let right_w = (client_w - pad - right_x).max(1);
     let label_w = scale(LABEL_WIDTH_DIP, dpi).min((right_w - gap - 1).max(1));
     let edit_x = right_x + label_w + gap;
     let edit_w = (right_x + right_w - edit_x).max(1);
     let left = |index: i32, h: i32| -> Rect {
-        let top = pad + index * (check_row + gap / 2);
+        let top = scale(HEADER_DIP, dpi) + index * (check_row + scale(8, dpi));
         Rect::new(pad, top, pad + left_w, top + h)
     };
     let mut field_index = 0;
     let mut field = || -> (Rect, Rect) {
-        let top = pad + field_index * row;
+        let top = scale(HEADER_DIP, dpi) + field_index * row;
         field_index += 1;
         (
             Rect::new(right_x, top, right_x + label_w, top + row - gap),
@@ -278,14 +282,14 @@ pub fn layout(client_w: i32, client_h: i32, dpi: u32) -> Controls {
     let (fixed_label, fixed_edit) = field();
     let (carousel_label, carousel_edit) = field();
     let (active_label, active_edit) = field();
-    let notes_top = pad + 11 * row + gap;
+    let notes_top = scale(HEADER_DIP, dpi) + 11 * row + gap;
     let notes_w = (client_w - pad * 2).max(1);
-    let skin_note = Rect::new(pad, notes_top, pad + notes_w, notes_top + scale(46, dpi));
+    let skin_note = left(9, scale(40, dpi));
     let mode_note = Rect::new(
         pad,
-        skin_note.bottom + gap,
+        notes_top + gap,
         pad + notes_w,
-        skin_note.bottom + gap + scale(46, dpi),
+        notes_top + gap + scale(56, dpi),
     );
     let buttons_top = (client_h - pad - button_h).max(pad);
     let notice = Rect::new(
@@ -470,7 +474,7 @@ impl SettingsWindow {
             hInstance: module,
             hIcon: null_mut(),
             hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
-            hbrBackground: (COLOR_BTNFACE + 1) as usize as *mut c_void,
+            hbrBackground: (COLOR_WINDOW + 1) as usize as *mut c_void,
             lpszMenuName: null(),
             lpszClassName: class_name.as_ptr(),
             hIconSm: null_mut(),
@@ -529,7 +533,7 @@ impl SettingsWindow {
         let check = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX;
         let edit = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32;
         let label = WS_CHILD | WS_VISIBLE | SS_NOPREFIX;
-        let button = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32;
+        let button = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32;
         let _ = make(
             "BUTTON",
             labels.english,
@@ -758,10 +762,10 @@ impl SettingsWindow {
         );
         let _ = make("EDIT", "180", ID_ACTIVE_EDIT, edit, controls.active_edit, 0);
         let _ = make(
-            "STATIC",
+            "BUTTON",
             labels.skin_note,
             ID_SKIN_NOTE,
-            label,
+            button,
             controls.skin_note,
             0,
         );
@@ -773,13 +777,16 @@ impl SettingsWindow {
             controls.mode_note,
             0,
         );
-        let notice_style = WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE | ES_READONLY;
+        let notice_style = WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY;
         let _ = make("EDIT", "", ID_NOTICE, notice_style, controls.notice, 0);
         let _ = make("BUTTON", labels.save, ID_SAVE, button, controls.save, 0);
         let _ = make("BUTTON", labels.close, ID_CLOSE, button, controls.close, 0);
         if handles.len() != 36 || handles.iter().any(|handle| handle.is_null()) {
             unsafe { DestroyWindow(hwnd) };
             return None;
+        }
+        for &control in &handles[..9] {
+            style::switch(control, dpi);
         }
         let handles = Handles {
             english: handles[0],
@@ -1008,7 +1015,10 @@ fn apply_labels(hwnd: HWND, shared: &Shared) {
         SendMessageW(handles.mode_combo, CB_SETCURSEL, selected, 0);
     }
     let title = wide(text.title);
-    unsafe { SetWindowTextW(hwnd, title.as_ptr()) };
+    unsafe {
+        SetWindowTextW(hwnd, title.as_ptr());
+        windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, null(), 1);
+    };
 }
 
 fn mode_index(mode: SummaryMode) -> usize {
@@ -1264,12 +1274,19 @@ unsafe extern "system" fn wnd_proc(
     }
     unsafe { Rc::increment_strong_count(ptr) };
     let shared = unsafe { Rc::from_raw(ptr) };
+    if let Some(result) = style::paint(hwnd, msg, wparam, lparam, &shared) {
+        return result;
+    }
     match msg {
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as i32;
             let code = ((wparam >> 16) & 0xFFFF) as u32;
             if code == BN_CLICKED {
                 match id {
+                    ID_SKIN_NOTE => {
+                        let en = shared.state.borrow().language == Language::EnUs;
+                        skin_menu::show(hwnd, en);
+                    }
                     ID_SAVE => handle_save(&shared),
                     ID_CLOSE => {
                         unsafe { ShowWindow(hwnd, SW_HIDE) };
@@ -1410,14 +1427,14 @@ mod tests {
     }
 
     #[test]
-    fn labels_are_bilingual_and_do_not_offer_unimplemented_skins() {
+    fn labels_offer_skin_import_in_both_languages() {
         let zh = labels(Language::ZhCn);
         let en = labels(Language::EnUs);
         assert_ne!(zh.title, en.title);
         assert!(zh.skin_note.contains("AI 娘"));
-        assert!(zh.skin_note.contains("外部皮肤包尚未实现"));
+        assert!(zh.skin_note.contains("skin.json"));
         assert!(en.skin_note.contains("AI-girl"));
-        assert!(en.skin_note.contains("not implemented"));
+        assert!(en.skin_note.contains("skin.json"));
         assert!(zh.mode_note.contains("智能、安静、固定、点阵、轮播、活跃"));
         assert!(zh.mode_note.contains("activity authorize"));
         assert!(

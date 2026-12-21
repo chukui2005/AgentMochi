@@ -1,12 +1,12 @@
 # AgentMochi · 麻薯｜Windows 版产品需求
 
-**评审稿 · 0.1.0**　[版本路线图](../ROADMAP.md) · [系统托盘](tray.md) · [任务栏摘要](summary.md) · [账号明细](panel.md) · [设置与账号](settings.md) · [后台采集与历史](monitor.md) · [风险与提醒](alerts.md) · [AI 娘角色](characters.md) · [Copilot 接入](copilot.md) · [原始简报](agentmochi-requirements.md) · [提案](../openspec/changes/add-agentmochi-windows-mvp/proposal.md) · [设计](../openspec/changes/add-agentmochi-windows-mvp/design.md) · [开发任务](../openspec/changes/add-agentmochi-windows-mvp/tasks.md) · [接入核验](providers.md) · [发布验收](acceptance.md)
+**评审稿 · 0.1.0**　[版本路线图](../ROADMAP.md) · [系统托盘](tray.md) · [任务栏摘要](summary.md) · [账号明细](panel.md) · [设置与账号](settings.md) · [后台采集与历史](monitor.md) · [风险与提醒](alerts.md) · [AI 娘角色](characters.md) · [换肤指南](skins.md) · [Copilot 接入](copilot.md) · [原始简报](agentmochi-requirements.md) · [提案](../openspec/changes/add-agentmochi-windows-mvp/proposal.md) · [设计](../openspec/changes/add-agentmochi-windows-mvp/design.md) · [开发任务](../openspec/changes/add-agentmochi-windows-mvp/tasks.md) · [接入核验](providers.md) · [发布验收](acceptance.md)
 
 **接入调研更新（2026-12-16）**　[九家官网与开源实现对照](provider-research.md)记录了可用来源和验证顺序。硅基流动中国站旧接口已停服，Cursor 个人额度来源待确认。原稿的接入路径和排期需结合调研结果评估。
 
 ## AI 娘提醒
 
-“麻薯”是 AgentMochi 的中文昵称。额度提醒采用社区常见的模型娘化表达，每个模型都有独立的二次元女性拟人形象。用户从造型认出是哪家服务，从动作判断发生了什么，再从文字核对账号和额度。角色为非官方形象。只有额度首次进入预警或风险升级时，才在屏幕右下角的可用工作区显示对应 AI 娘，避开任务栏。播放一次，5 秒内淡出并完全隐藏，不抢焦点，不保留静帧或待机循环。首次采样仅建立基线，连续同级读数、恢复和普通查询异常均不弹角色。详见[角色设计与素材边界](ai-characters.md)。
+“麻薯”是 AgentMochi 的中文昵称。额度提醒采用社区常见的模型娘化表达，角色按需绑定。优先采用项目负责人认可、有社区二创参考的模型形象。缺少对应参考时保留服务标识和文字提醒，不为凑齐服务数量自创角色。用户从造型认出是哪家服务，从动作判断发生了什么，再从文字核对账号和额度。角色为非官方形象。只有额度首次进入预警或风险升级时，才在屏幕右下角的可用工作区显示对应 AI 娘，避开任务栏。播放一次，5 秒内淡出并完全隐藏，不抢焦点，不保留静帧或待机循环。首次采样仅建立基线，连续同级读数、恢复和普通查询异常均不弹角色。详见[角色设计与素材边界](ai-characters.md)。
 
 ## 产品判断
 

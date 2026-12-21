@@ -1,3 +1,4 @@
+mod skin;
 use agentmochi_adapters::HttpTransport;
 use agentmochi_cli::accounts;
 use agentmochi_cli::addkey::{KEY_SERVICE_LIST, is_key_service, providers_text};
@@ -30,6 +31,7 @@ use std::{
 
 const USAGE: &str = "AgentMochi • Windows
   agentmochi --version
+  agentmochi skin apply <服务> <skin.json> | skin reset <服务>
   agentmochi providers
   agentmochi config init | check | restore
   agentmochi config interval <seconds>
@@ -327,6 +329,18 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         ["summary", rest @ ..] => {
             let message = summary::run_command(&root, rest)?;
             println!("{message}");
+        }
+        ["skin", "apply", key, file] => {
+            skin::install(
+                &root,
+                accounts::parse_account_provider(key)?,
+                Path::new(file),
+            )?;
+            println!("皮肤已应用，下次预警生效。");
+        }
+        ["skin", "reset", key] => {
+            skin::reset(&root, accounts::parse_account_provider(key)?)?;
+            println!("已恢复默认皮肤。");
         }
         ["settings", rest @ ..] => {
             let message = settings_cli::run_command(&root, rest, now_unix())?;

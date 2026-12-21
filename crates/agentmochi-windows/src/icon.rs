@@ -57,6 +57,13 @@ fn circle(x: f32, y: f32, cx: f32, cy: f32, r: f32) -> bool {
     dx * dx + dy * dy <= r * r
 }
 
+fn stamp(pixels: &mut [u8], x: usize, y: usize) {
+    for row in y..y + 2 {
+        let i = 4 * (row * 32 + x);
+        pixels[i..i + 8].fill(255);
+    }
+}
+
 /// Premultiplied BGRA. No scale is implied for a monetary balance.
 pub fn ball(cell: Option<&agentmochi_core::summary::Cell>) -> Vec<u8> {
     use agentmochi_core::summary::Tone;
@@ -75,32 +82,56 @@ pub fn ball(cell: Option<&agentmochi_core::summary::Cell>) -> Vec<u8> {
             let d = dx.hypot(dy);
             let alpha = (16. - d).clamp(0., 1.);
             let angle = dx.atan2(-dy).rem_euclid(std::f32::consts::TAU);
-            let c = if d < 12.0 {
-                [52, 34, 26]
-            } else if pct.is_none_or(|v| angle < std::f32::consts::TAU * v as f32 / 100.) {
+            let track = if pct.is_none_or(|v| angle < std::f32::consts::TAU * v as f32 / 100.) {
                 accent
             } else {
-                [119, 98, 85]
+                [111, 94, 80]
             };
+            let mix = (d - 12.).clamp(0., 1.);
             for j in 0..3 {
-                pixels[i + j] = (c[j] as f32 * alpha) as u8;
+                let c = [38., 27., 19.][j] * (1. - mix) + track[j] as f32 * mix;
+                pixels[i + j] = (c * alpha).round() as u8;
             }
             pixels[i + 3] = (255. * alpha) as u8;
         }
     }
-    const DIGITS: [u16; 10] = [
-        0o75557, 0o26227, 0o71747, 0o71717, 0o55711, 0o74717, 0o74757, 0o71111, 0o75757, 0o75717,
+    // Keep a full pixel of clearance from the ring, including at 100.
+    const DIGITS: [[u8; 7]; 10] = [
+        [6, 9, 9, 9, 9, 9, 6],
+        [2, 6, 2, 2, 2, 2, 7],
+        [6, 9, 1, 2, 4, 8, 15],
+        [14, 1, 1, 6, 1, 1, 14],
+        [2, 6, 10, 10, 15, 2, 2],
+        [15, 8, 8, 14, 1, 1, 14],
+        [6, 8, 8, 14, 9, 9, 6],
+        [15, 1, 1, 2, 4, 4, 4],
+        [6, 9, 9, 6, 9, 9, 6],
+        [6, 9, 9, 7, 1, 1, 6],
     ];
-    let digits = pct.map(|p| p.to_string()).unwrap_or_default();
-    let w = if digits.len() == 3 { 2 } else { 3 };
-    let left = 16 - (digits.len() * 4).saturating_sub(1) * w / 2;
-    for (n, ch) in digits.bytes().enumerate() {
-        let code = DIGITS[(ch - b'0') as usize];
-        for y in 0..15 {
-            for x in 0..3 * w {
-                if code & (1 << (14 - y / 3 * 3 - x / w)) != 0 {
-                    let i = ((y + 8) * 32 + left + 4 * w * n + x) * 4;
-                    pixels[i..i + 4].fill(255);
+    if pct == Some(100) {
+        // A condensed 1 and two rounded zeros.
+        for (x, rows) in [
+            (4, [1, 3, 1, 1, 1, 1]),
+            (12, [2, 5, 5, 5, 5, 2]),
+            (20, [2, 5, 5, 5, 5, 2]),
+        ] {
+            for (y, bits) in rows.into_iter().enumerate() {
+                for col in 0..3 {
+                    if bits & (4 >> col) != 0 {
+                        stamp(&mut pixels, x + col * 2, 10 + y * 2);
+                    }
+                }
+            }
+        }
+    } else if let Some(percent) = pct {
+        let digits = percent.to_string();
+        let left = if digits.len() == 1 { 12 } else { 7 };
+        for (n, ch) in digits.bytes().enumerate() {
+            for (y, bits) in DIGITS[(ch - b'0') as usize].iter().enumerate() {
+                for col in 0..4 {
+                    if bits & (8 >> col) != 0 {
+                        stamp(&mut pixels, left + 10 * n + col * 2, 9 + y * 2);
+                    }
                 }
             }
         }
@@ -137,6 +168,14 @@ mod tests {
         assert_ne!(draw(Some(100)), draw(Some(0)));
         for n in 0..=100 {
             let pixels = draw(Some(n));
+            for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                if *pixel == [255; 4] {
+                    assert!(
+                        ((i % 32) as f32 - 15.5).hypot((i / 32) as f32 - 15.5) < 12.,
+                        "{n}"
+                    );
+                }
+            }
             assert_eq!(pixels.len(), 32 * 32 * 4);
             assert_eq!(pixels[3], 0);
             assert_eq!(pixel_at(&pixels, 16, 16)[3], 255);

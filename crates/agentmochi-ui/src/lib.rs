@@ -80,10 +80,10 @@ where
         .unwrap_or_else(|| "—".into())
 }
 const WHITE: C = C::from_rgb(243, 245, 255);
-const MUTED: C = C::from_rgb(167, 180, 208);
-const TILE: C = C::from_rgb(35, 44, 66);
-const BG: C = C::from_rgb(22, 29, 48);
-const ACCENT: C = C::from_rgb(123, 215, 238);
+const MUTED: C = C::from_rgb(158, 172, 193);
+const TILE: C = C::from_rgb(29, 37, 51);
+const BG: C = C::from_rgb(15, 20, 30);
+const ACCENT: C = C::from_rgb(104, 232, 200);
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::from_min_size(pos2(x, y), vec2(w, h))
 }
@@ -104,7 +104,7 @@ fn button(ui: &mut Ui, r: Rect, t: &str, active: bool) -> bool {
             r,
             8.,
             if active {
-                C::from_rgb(53, 66, 96)
+                C::from_rgb(48, 61, 81)
             } else {
                 TILE
             },
@@ -199,22 +199,76 @@ impl Dashboard {
     }
 }
 
+fn tint(name: &str) -> C {
+    match name {
+        "Claude Code" => C::from_rgb(255, 166, 118),
+        "Codex" => C::from_rgb(186, 165, 255),
+        "DeepSeek" => C::from_rgb(104, 181, 255),
+        "Kimi" => C::from_rgb(167, 183, 255),
+        _ => ACCENT,
+    }
+}
+
+fn brand(p: &Painter) {
+    let center = pos2(31., 30.);
+    p.circle_filled(center, 11., ACCENT);
+    p.rect_filled(rect(20., 28., 22., 12.), 5., ACCENT);
+    for x in [26., 33.] {
+        p.rect_filled(rect(x, 28., 3., 5.), 1.5, BG);
+    }
+}
+
+fn area(p: &Painter, points: &[Pos2], color: C) {
+    let mut mesh = Mesh::default();
+    for (i, &point) in points.iter().enumerate() {
+        mesh.colored_vertex(point, color.gamma_multiply(0.29));
+        mesh.colored_vertex(pos2(point.x, 405.), C::TRANSPARENT);
+        if i > 0 {
+            let j = i as u32 * 2;
+            mesh.add_triangle(j - 2, j - 1, j);
+            mesh.add_triangle(j, j - 1, j + 1);
+        }
+    }
+    p.add(Shape::mesh(mesh));
+}
+
+fn range(points: &[(i64, f64)]) -> (f64, f64) {
+    points
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), (_, v)| {
+            (l.min(*v), h.max(*v))
+        })
+}
+
+fn nearest(points: &[Pos2], x: f32) -> Option<usize> {
+    points
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (a.x - x).abs().total_cmp(&(b.x - x).abs()))
+        .map(|(i, _)| i)
+}
+
 fn draw(ui: &mut Ui, board: Option<&Board>, sel: &mut Selection, en: bool, at: i64) -> Action {
     let tr = |zh: &'static str, eng: &'static str| if en { eng } else { zh };
     let p = ui.painter().clone();
     p.rect_filled(ui.max_rect(), 0., BG);
+    brand(&p);
     text(
         &p,
-        rect(20., 12., 170., 36.),
+        rect(51., 12., 110., 36.),
         A::LEFT_CENTER,
         "AgentMochi",
-        21.,
+        18.,
         WHITE,
     );
     if button(
         ui,
         rect(212., 14., 156., 31.),
-        tr("24 小时重置时间线", "24h resets"),
+        if sel.timeline {
+            tr("‹  返回额度", "‹  Overview")
+        } else {
+            tr("重置时间线  ›", "24h resets  ›")
+        },
         sel.timeline,
     ) {
         sel.timeline = !sel.timeline;
@@ -260,19 +314,50 @@ fn draw(ui: &mut Ui, board: Option<&Board>, sel: &mut Selection, en: bool, at: i
         }
         for (i, (t, e, s)) in events.iter().skip(sel.page * 8).take(8).enumerate() {
             let y = 100. + i as f32 * 46.;
-            if button(
-                ui,
-                rect(17., y, 405., 42.),
-                &format!(
-                    "{}   {} #{} {}   ·   {}",
-                    time(*t),
-                    e.provider,
-                    e.id,
-                    e.alias.chars().take(6).collect::<String>(),
-                    s.label
-                ),
-                false,
-            ) {
+            let row = rect(17., y, 405., 42.);
+            let response = ui.allocate_rect(row, Sense::click());
+            if response.hovered() {
+                p.rect_filled(row, 9., TILE);
+            }
+            let c = tint(e.provider);
+            if i + 1 < (events.len() - sel.page * 8).min(8) {
+                p.line_segment(
+                    [pos2(36., y + 21.), pos2(36., y + 67.)],
+                    Stroke::new(1.5_f32, C::from_rgb(55, 68, 88)),
+                );
+            }
+            p.circle_filled(pos2(36., y + 21.), 6., BG);
+            p.circle_stroke(pos2(36., y + 21.), 4., Stroke::new(2_f32, c));
+            text(&p, rect(52., y, 97., 42.), A::LEFT_CENTER, time(*t), 13., c);
+            text(
+                &p,
+                rect(155., y, 152., 22.),
+                A::LEFT_CENTER,
+                format!("{}  #{}", e.provider, e.id),
+                14.,
+                WHITE,
+            );
+            text(
+                &p,
+                rect(155., y + 21., 152., 18.),
+                A::LEFT_CENTER,
+                &e.alias,
+                12.,
+                MUTED,
+            );
+            text(
+                &p,
+                rect(310., y, 100., 42.),
+                A::RIGHT_CENTER,
+                if en {
+                    s.label.clone()
+                } else {
+                    s.label.replace(" h", " 小时").replace(" d", " 天")
+                },
+                14.,
+                MUTED,
+            );
+            if response.clicked() {
                 sel.account = Some(e.id);
                 sel.metric = e.series.iter().position(|v| v.key == s.key).unwrap_or(0);
                 sel.timeline = false;
@@ -285,13 +370,20 @@ fn draw(ui: &mut Ui, board: Option<&Board>, sel: &mut Selection, en: bool, at: i
         {
             sel.page += 1;
         }
-        if button(
-            ui,
-            rect(145., 478., 150., 34.),
-            tr("返回额度", "Back"),
-            false,
-        ) {
-            sel.timeline = false
+        if !events.is_empty() {
+            text(
+                &p,
+                rect(90., 478., 260., 34.),
+                A::CENTER_CENTER,
+                format!(
+                    "{}   ·   {} / {}",
+                    tr("选择记录查看趋势", "Select to view trend"),
+                    sel.page + 1,
+                    events.len().div_ceil(8)
+                ),
+                13.,
+                MUTED,
+            );
         }
         return Action::None;
     }
@@ -312,17 +404,18 @@ fn draw(ui: &mut Ui, board: Option<&Board>, sel: &mut Selection, en: bool, at: i
         .iter()
         .position(|e| Some(e.id) == sel.account)
         .unwrap_or(0);
-    if button(ui, rect(12., 60., 30., 34.), "‹", false) {
+    p.rect_filled(rect(16., 57., 408., 40.), 12., TILE);
+    if n > 1 && button(ui, rect(12., 60., 30., 34.), "‹", false) {
         index = (index + n - 1) % n;
     }
-    if button(ui, rect(398., 60., 30., 34.), "›", false) {
+    if n > 1 && button(ui, rect(398., 60., 30., 34.), "›", false) {
         index = (index + 1) % n;
     }
     let urgent = board.entries.iter().filter(|a| a.urgent).count();
     if urgent > 0 {
         text(
             &p,
-            rect(146., 14., 66., 31.),
+            rect(154., 14., 63., 31.),
             A::CENTER_CENTER,
             if en {
                 format!("{urgent} urgent")
@@ -334,6 +427,7 @@ fn draw(ui: &mut Ui, board: Option<&Board>, sel: &mut Selection, en: bool, at: i
         );
     }
     let start = index / 3 * 3;
+    let tab_width = 357. / (n - start).min(3) as f32;
     for (i, a) in board.entries.iter().enumerate().skip(start).take(3) {
         let mut label = if board
             .entries
@@ -351,7 +445,12 @@ fn draw(ui: &mut Ui, board: Option<&Board>, sel: &mut Selection, en: bool, at: i
         }
         if button(
             ui,
-            rect(43. + (i - start) as f32 * 119., 60., 115., 34.),
+            rect(
+                43. + (i - start) as f32 * tab_width,
+                60.,
+                tab_width - 4.,
+                34.,
+            ),
             &label,
             i == index,
         ) {
@@ -380,11 +479,7 @@ fn draw(ui: &mut Ui, board: Option<&Board>, sel: &mut Selection, en: bool, at: i
         14.,
         MUTED,
     );
-    let accent = match e.provider {
-        "Claude Code" => C::from_rgb(255, 181, 125),
-        "Codex" => C::from_rgb(174, 157, 255),
-        _ => ACCENT,
-    };
+    let accent = tint(e.provider);
     let start = sel.metric / 2 * 2;
     let visible = e.series.iter().skip(start).take(2);
     let visible_count = visible.len();
@@ -402,14 +497,31 @@ fn draw(ui: &mut Ui, board: Option<&Board>, sel: &mut Selection, en: bool, at: i
     for (i, s) in visible.enumerate() {
         let x = 20. + width * (i as f32 + 0.5);
         let r = rect(x - width / 2., 140., width, 156.);
-        if ui.allocate_rect(r, Sense::click()).clicked() {
+        let response = ui.allocate_rect(r, Sense::click());
+        if response.clicked() {
             sel.metric = start + i;
+        }
+        let card = r.shrink2(vec2(3., 0.));
+        p.rect_filled(card, 14., TILE);
+        let selected = sel.metric == start + i;
+        if selected || response.hovered() {
+            p.rect_filled(
+                card,
+                14.,
+                accent.gamma_multiply(if response.hovered() { 0.12 } else { 0.055 }),
+            );
+            p.rect_stroke(
+                card,
+                14.,
+                Stroke::new(1_f32, accent.gamma_multiply(0.5)),
+                StrokeKind::Inside,
+            );
         }
         let expired = s.reset.is_some_and(|t| t <= at);
         let c = if expired || e.stale { MUTED } else { accent };
         text(
             &p,
-            rect(r.left(), 140., width, 24.),
+            rect(r.left(), 144., width, 24.),
             A::CENTER_CENTER,
             s.title(en),
             14.,
@@ -418,18 +530,21 @@ fn draw(ui: &mut Ui, board: Option<&Board>, sel: &mut Selection, en: bool, at: i
         let center = pos2(x, 216.);
         let value = if expired { None } else { s.value.as_deref() };
         if s.unit == "%" {
-            p.circle_stroke(center, 44., Stroke::new(6_f32, C::from_rgb(54, 65, 88)));
+            p.circle_stroke(center, 42., Stroke::new(7_f32, C::from_rgb(56, 67, 86)));
             if let Some(v) = s.number().filter(|v| !expired && *v > 0.) {
-                let points = (0..=96)
+                let points: Vec<_> = (0..=96)
                     .map(|i| {
                         center
                             + Vec2::angled(
                                 std::f32::consts::TAU
                                     * (i as f32 / 96. * (v.min(100.) as f32 / 100.) - 0.25),
-                            ) * 44.
+                            ) * 42.
                     })
                     .collect();
-                p.add(Shape::line(points, Stroke::new(6_f32, c)));
+                for tip in [points[0], points[96]] {
+                    p.circle_filled(tip, 3.5, c);
+                }
+                p.add(Shape::line(points, Stroke::new(7_f32, c)));
             }
         }
         let t = match value {
@@ -443,11 +558,11 @@ fn draw(ui: &mut Ui, board: Option<&Board>, sel: &mut Selection, en: bool, at: i
             A::CENTER_CENTER,
             &t,
             if s.unit != "%" && t.len() < 13 && visible_count == 1 {
-                32.
-            } else if t.len() > 6 {
+                36.
+            } else if t.len() > 5 {
                 15.
             } else {
-                23.
+                25.
             },
             WHITE,
         );
@@ -463,6 +578,10 @@ fn draw(ui: &mut Ui, board: Option<&Board>, sel: &mut Selection, en: bool, at: i
                     _ => format!("{} 天 {} 小时后重置", m / 1440, m / 60 % 24),
                 }
             }
+            None if s.label == "Balance" && s.points.len() >= 2 && visible_count == 1 => {
+                let (lo, hi) = range(&s.points);
+                format!("{}  {lo:.2}   –   {hi:.2}", tr("图中范围", "Chart range"))
+            }
             None => s
                 .used
                 .as_ref()
@@ -471,7 +590,7 @@ fn draw(ui: &mut Ui, board: Option<&Board>, sel: &mut Selection, en: bool, at: i
         };
         text(
             &p,
-            rect(r.left(), 268., width, 24.),
+            rect(r.left(), 265., width, 24.),
             A::CENTER_CENTER,
             sub,
             13.,
@@ -480,17 +599,25 @@ fn draw(ui: &mut Ui, board: Option<&Board>, sel: &mut Selection, en: bool, at: i
     }
     p.rect_filled(rect(18., 307., 404., 128.), 13., TILE);
     if let Some(s) = e.series.get(sel.metric) {
-        if button(
-            ui,
-            rect(27., 314., 270., 26.),
-            &format!(
-                "{}   ·   {}  {}",
-                tr("历史", "History"),
+        let heading = rect(32., 314., 270., 26.);
+        text(
+            &p,
+            heading,
+            A::LEFT_CENTER,
+            format!(
+                "{}   ·   {}{}",
+                tr("趋势", "Trend"),
                 s.title(en),
-                s.unit
+                if s.unit.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", s.unit)
+                }
             ),
-            false,
-        ) {
+            14.,
+            WHITE,
+        );
+        if ui.allocate_rect(heading, Sense::click()).clicked() {
             sel.metric = (sel.metric + 1) % e.series.len();
         }
         if e.series.len() > 1
@@ -506,12 +633,7 @@ fn draw(ui: &mut Ui, board: Option<&Board>, sel: &mut Selection, en: bool, at: i
         if s.points.len() >= 2 {
             let (t0, _) = s.points[0];
             let t1 = s.points.last().unwrap().0;
-            let (lo, hi) = s
-                .points
-                .iter()
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), (_, v)| {
-                    (l.min(*v), h.max(*v))
-                });
+            let (lo, hi) = range(&s.points);
             let y = |v: f64| {
                 if hi == lo {
                     375.
@@ -519,7 +641,7 @@ fn draw(ui: &mut Ui, board: Option<&Board>, sel: &mut Selection, en: bool, at: i
                     399. - ((v - lo) / (hi - lo) * 48.) as f32
                 }
             };
-            for v in [lo, hi] {
+            for v in [lo, hi].into_iter().take(if lo == hi { 1 } else { 2 }) {
                 p.line_segment(
                     [pos2(93., y(v)), pos2(406., y(v))],
                     Stroke::new(1_f32, C::from_rgb(58, 69, 90)),
@@ -543,10 +665,34 @@ fn draw(ui: &mut Ui, board: Option<&Board>, sel: &mut Selection, en: bool, at: i
                     )
                 })
                 .collect();
-            if let Some(last) = points.last() {
-                p.circle_filled(*last, 3.2, accent);
-            }
+            area(&p, &points, accent);
+            let hovered = ui
+                .input(|i| i.pointer.hover_pos())
+                .filter(|pos| rect(90., 344., 322., 62.).contains(*pos))
+                .and_then(|pos| nearest(&points, pos.x));
+            let idx = hovered.unwrap_or(points.len() - 1);
+            let point = points[idx];
             p.add(Shape::line(points, Stroke::new(2.2_f32, accent)));
+            if hovered.is_some() {
+                p.line_segment(
+                    [pos2(point.x, 344.), pos2(point.x, 405.)],
+                    Stroke::new(1_f32, accent),
+                );
+                let (t, v) = s.points[idx];
+                let tip = rect((point.x - 99.).clamp(24., 216.), 311., 200., 31.);
+                p.rect_filled(rect(21., 310., 396., 33.), 7., TILE);
+                p.rect_filled(tip, 7., BG);
+                text(
+                    &p,
+                    tip,
+                    A::CENTER_CENTER,
+                    format!("{}    {v} {}", time(t), s.unit),
+                    13.,
+                    WHITE,
+                );
+            }
+            p.circle_filled(point, 6., accent.gamma_multiply(0.24));
+            p.circle_filled(point, 3.4, accent);
             text(
                 &p,
                 rect(32., 406., 160., 22.),
@@ -616,12 +762,22 @@ fn draw(ui: &mut Ui, board: Option<&Board>, sel: &mut Selection, en: bool, at: i
         13.,
         MUTED,
     );
-    if button(
-        ui,
-        rect(285., 476., 135., 34.),
+    let details = rect(285., 476., 135., 34.);
+    let response = ui.allocate_rect(details, Sense::click());
+    p.rect_filled(
+        details,
+        10.,
+        if response.hovered() { WHITE } else { accent },
+    );
+    text(
+        &p,
+        details,
+        A::CENTER_CENTER,
         tr("账号明细  ›", "Details  ›"),
-        true,
-    ) {
+        14.,
+        BG,
+    );
+    if response.clicked() {
         return Action::Details(e.id);
     }
     Action::None
@@ -630,6 +786,43 @@ fn draw(ui: &mut Ui, board: Option<&Board>, sel: &mut Selection, en: bool, at: i
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hover_and_exit_repaint_at_each_scale() {
+        for scale in [1.0, 1.25, 1.5, 2.] {
+            let mut panel = Dashboard::new(None, scale > 1.4);
+            panel.board = Some(Board {
+                entries: vec![Entry {
+                    provider: "DeepSeek",
+                    series: vec![Series {
+                        label: "Balance".into(),
+                        unit: "CNY".into(),
+                        value: Some("6".into()),
+                        points: vec![(10, 4.), (30, 6.)],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            });
+            let (w, h) = ((440. * scale) as usize, (526. * scale) as usize);
+            panel.frame(w, h, scale);
+            panel.frame(w, h, scale);
+            let before = panel.pixels.clone();
+            panel.events.push(Event::PointerMoved(pos2(120., 370.)));
+            panel.frame(w, h, scale);
+            assert!(before != panel.pixels);
+            panel.events.push(Event::PointerGone);
+            panel.frame(w, h, scale);
+            assert!(before == panel.pixels);
+        }
+    }
+    #[test]
+    fn hover_uses_sample_time_not_index() {
+        let pts = [pos2(93., 370.), pos2(96., 380.), pos2(406., 350.)];
+        assert_eq!(nearest(&pts, 90.), Some(0));
+        assert_eq!(nearest(&pts, 230.), Some(1));
+        assert_eq!(nearest(&pts, 410.), Some(2));
+        assert_eq!(nearest(&[], 100.), None);
+    }
     #[test]
     fn ordered_timeline_excludes_unknown_past_and_beyond_24h() {
         let board = Board {

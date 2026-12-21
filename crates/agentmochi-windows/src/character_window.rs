@@ -432,7 +432,9 @@ impl CharacterWindow {
             return;
         }
         let state = CharacterState::from_event(event.kind);
-        let frames = alert_frames(event.provider, state);
+        let Some(frames) = alert_frames(event.provider, state) else {
+            return;
+        };
         let mut st = self.shared.state.borrow_mut();
         st.event = Some(event);
         st.frames = Some(frames);

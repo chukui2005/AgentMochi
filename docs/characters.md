@@ -2,9 +2,11 @@
 
 [返回需求导读](README.md) · [AI 娘角色设计边界](ai-characters.md) · [风险与提醒](alerts.md) · [素材目录说明](../crates/agentmochi-windows/assets/characters/README.md)
 
+以下记录 v0.0.12 的技术试映。九套样稿只用于测试。后续默认选择见[角色选用原则](ai-characters.md)，服务接入无需配套精灵图。
+
 ## 实现范围
 
-v0.0.12 接通**角色加载、按服务独立绑定、状态动画、逐像素透明窗口和提醒机制**，便于后续替换为设计阶段的高质量角色素材；完整外部皮肤包、换肤编辑体验留给任务 5.6。
+v0.0.12 接通**角色加载、按服务独立绑定、状态动画、逐像素透明窗口和提醒机制**，便于后续替换为设计阶段的高质量角色素材；v0.0.15 的导入与恢复方式见[本地皮肤](skins.md)。
 
 - 服务绑定：`agentmochi-windows/src/character.rs` 按 `Provider` 选择资源集，角色按事件所属账号触发；标题/正文同时带服务名和账号别名，确保同服务多账号告警可辨认。
 - 模板与额度分离：风险/预测在 `core::risk`、`core::forecast`、`core::alerts` 中计算，窗口只消费 `UiEvent { provider, kind, title, body, language }`；替换角色资源不改变服务、账号、阈值和提醒状态。
@@ -12,7 +14,7 @@ v0.0.12 接通**角色加载、按服务独立绑定、状态动画、逐像素�
 - 透明窗口：`character_window.rs` 使用 `WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE` + `UpdateLayeredWindow` 预乘 Alpha；不抢焦点、不占任务栏按钮，每次播放重新计算工作区右下角位置，禁止拖动，单击打开对应账号明细，右键忽略本次/静音一小时/角色与皮肤设置。
 - 播放与资源：按实际经过时间推进 200 个 25 ms 时间步，共 5 秒，淡入后按状态切换姿势并淡出，播放结束 `KillTimer`、完全隐藏窗口并释放 DIB/DC/位图，不保留静帧或待机循环。旧配置中的 `character_resident` 字段仅兼容读取并规范为 `false`，设置窗口与 CLI 已移除常驻入口，不能使角色常驻。托盘退出会销毁窗口并释放资源。
 - 损坏回退：素材解码校验魔数、版本、尺寸、帧数、长度与预乘 Alpha；损坏时先回退该服务 `idle`，全部损坏时回退程序化 64×64 占位，不崩溃、不中断监控。
-- 平台边界：OpenRouter 聚合平台显示 `OpenRouter（平台）` 并使用平台路线箭头占位，不冒充单一模型；Codex 与 ChatGPT 娘对应关系尚未定稿，当前使用独立的 `codex` 占位角色。
+- 平台边界：OpenRouter 聚合平台显示 `OpenRouter（平台）` 并使用平台路线箭头占位，不冒充单一模型；Codex 对应 GPT 娘，Cursor 对应 Grok 娘。旧版占位素材仅记录实现历史。
 
 ## 临时占位素材与许可
 
@@ -21,7 +23,7 @@ v0.0.12 接通**角色加载、按服务独立绑定、状态动画、逐像素�
 | 服务 | 占位识别元素（临时） |
 | --- | --- |
 | Claude Code | 橙发、花饰、书本/长裙 |
-| Codex | 银发、终端纹样（ChatGPT 娘映射待定稿） |
+| Codex | 银发、终端纹样（旧占位，目标为 GPT 娘） |
 | Cursor | 青绿短发、光标箭头 |
 | GitHub Copilot | 绿白短发、护目镜与围巾 |
 | DeepSeek | 蓝长发、鲸尾、深蓝白女仆装 |
@@ -38,7 +40,7 @@ v0.0.12 接通**角色加载、按服务独立绑定、状态动画、逐像素�
 
 旧版三姿势图集放在可执行文件同目录下的 `alert-art/<服务目录名>.mchi`。仅使用上表对应的固定文件名，文件须为 691216 字节的 MCHI v1、240×240、三张预乘 BGRA 关键帧，顺序为困倦、萎靡、慌张。时序由程序控制。缺失或校验失败时加载内置素材。完整皮肤包和编辑器仍属任务 5.6。
 
-试映使用 OpenAI ImageGen 按用户提供的设定参考生成的非官方 Q 版样稿。DeepSeek、Claude、Kimi 分别保留鲸尾女仆、橙发花饰与书、月牙和长笛。Codex 暂用 ChatGPT 银白龙形象，待确认。Copilot、GLM、Cursor、SiliconFlow、OpenRouter 为补充设计，后两家平台的形象只代表平台。用户提及的 zipzippipe 为创作线索，未核实各图作者、授权和署名要求。参考图与本地试映文件均不纳入仓库、安装包或仓库的 Apache-2.0 许可声明。
+试映使用 OpenAI ImageGen 按用户提供的设定参考生成的非官方 Q 版样稿。DeepSeek、Claude、Kimi 分别保留鲸尾女仆、橙发花饰与书、月牙和长笛。Codex 的 ChatGPT 银白龙形象已确认映射。Cursor 青发试映稿不作为默认形象，后续采用 Grok 娘。Copilot、GLM、Cursor、SiliconFlow、OpenRouter 为补充设计，后两家平台的形象只代表平台。用户提及的 zipzippipe 为创作线索，未核实各图作者、授权和署名要求。参考图与本地试映文件均不纳入仓库、安装包或仓库的 Apache-2.0 许可声明。
 
 同一批多个账号预警时只播放一个角色，依次优先展示已紧急或耗尽、预测紧急、普通警告。同级取第一条。系统通知仍逐条提交。播放中进入全屏或系统禁止通知状态时立即隐藏。
 

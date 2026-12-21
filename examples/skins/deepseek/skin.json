@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "name": "DeepSeek local preview",
+  "author": "AgentMochi local demo",
+  "warning": { "kind": "sheet", "file": "deepseek-30.png" },
+  "depleted": { "kind": "sheet", "file": "deepseek-wilted-30.png" },
+  "predicted": { "kind": "sheet", "file": "deepseek-panic-30.png" }
+}

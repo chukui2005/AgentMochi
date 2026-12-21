@@ -11,6 +11,8 @@ name = "agentmochi"
 path = "src/main.rs"
 
 [dependencies]
+crc32fast = "1"
+image = { version = "0.25.10", default-features = false, features = ["png", "webp"] }
 agentmochi-ui = { path = "../agentmochi-ui" }
 agentmochi-adapters = { path = "../agentmochi-adapters" }
 agentmochi-core = { path = "../agentmochi-core" }
@@ -24,3 +26,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+png = "0.18"
