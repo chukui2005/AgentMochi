@@ -25,21 +25,21 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::Gdi::{COLOR_BTNFACE, DeleteObject, HFONT},
+    Graphics::Gdi::{COLOR_BTNFACE, HFONT},
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Controls::{EM_GETFIRSTVISIBLELINE, EM_LINESCROLL, EM_SETSEL},
         HiDpi::{GetDpiForSystem, GetDpiForWindow},
         WindowsAndMessaging::{
-            BN_CLICKED, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow,
+            BN_CLICKED, BS_OWNERDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
             ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, GetClientRect,
             GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, LB_ADDSTRING,
             LB_GETCURSEL, LB_GETITEMDATA, LB_RESETCONTENT, LB_SETCURSEL, LB_SETITEMDATA,
             LBN_SELCHANGE, LBS_NOTIFY, LoadCursorW, MoveWindow, RegisterClassExW, SW_HIDE,
             SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SendMessageW, SetForegroundWindow,
             SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_CLOSE, WM_COMMAND,
-            WM_DESTROY, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
-            WS_EX_TOOLWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+            WM_DESTROY, WM_SETFONT, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_POPUP,
+            WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
         },
     },
 };
@@ -64,13 +64,13 @@ const OVERVIEW_LABEL: &str = "总览";
 const CLOSE_LABEL: &str = "关闭";
 
 // 尺寸以 96 DPI 逻辑像素给出，布局时按实际 DPI 缩放。
-const WIDTH_DIP: i32 = 640;
-const HEIGHT_DIP: i32 = 420;
-const PAD_DIP: i32 = 10;
+const WIDTH_DIP: i32 = 738;
+const HEIGHT_DIP: i32 = 526;
+const PAD_DIP: i32 = 32;
 const GAP_DIP: i32 = 8;
-const BUTTON_HEIGHT_DIP: i32 = 28;
-const BUTTON_WIDTH_DIP: i32 = 108;
-const LIST_HEIGHT_DIP: i32 = 120;
+const BUTTON_HEIGHT_DIP: i32 = 36;
+const BUTTON_WIDTH_DIP: i32 = 122;
+const LIST_HEIGHT_DIP: i32 = 72;
 
 /// 明细窗控件位置（客户区坐标）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,12 +92,17 @@ pub fn layout(client_w: i32, client_h: i32, dpi: u32) -> Controls {
     let button_w = scale(BUTTON_WIDTH_DIP, dpi);
     let right = (client_w - pad).max(pad + 1);
     let buttons_top = (client_h - pad - button_h).max(pad);
-    let list_top = pad;
+    let list_top = pad + scale(40, dpi);
     let room = (buttons_top - gap - list_top).max(2);
     let list_h = scale(LIST_HEIGHT_DIP, dpi).min((room / 2).max(1));
     let list = Rect::new(pad, list_top, right, list_top + list_h);
-    let body_top = list.bottom + gap;
-    let body = Rect::new(pad, body_top, right, (buttons_top - gap).max(body_top + 1));
+    let body_top = list.bottom + gap * 5;
+    let body = Rect::new(
+        pad,
+        body_top,
+        right,
+        (buttons_top - gap * 3).max(body_top + 1),
+    );
     let refresh = Rect::new(pad, buttons_top, pad + button_w, buttons_top + button_h);
     let same_provider = Rect::new(
         refresh.right + gap,
@@ -213,7 +218,10 @@ impl Details {
                 WS_EX_TOOLWINDOW,
                 class_name.as_ptr(),
                 window_name.as_ptr(),
-                WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                WS_POPUP
+                    | WS_CAPTION
+                    | WS_SYSMENU
+                    | windows_sys::Win32::UI::WindowsAndMessaging::WS_CLIPCHILDREN,
                 0,
                 0,
                 scale(WIDTH_DIP, dpi),
@@ -228,7 +236,8 @@ impl Details {
             return None;
         }
         let list = child(hwnd, "LISTBOX", "", ID_LIST, listbox_style(), 0);
-        let body = child(hwnd, "EDIT", "", ID_BODY, body_style(), WS_EX_CLIENTEDGE);
+        crate::settings_window::style::dark_title(hwnd);
+        let body = child(hwnd, "EDIT", "", ID_BODY, body_style(), 0);
         let refresh = child(hwnd, "BUTTON", REFRESH_LABEL, ID_REFRESH, button_style(), 0);
         let same_provider = child(
             hwnd,
@@ -260,6 +269,14 @@ impl Details {
             return None;
         }
         // 按 DPI 创建界面字体，退出销毁窗口时释放。
+        unsafe {
+            SendMessageW(
+                list,
+                windows_sys::Win32::UI::WindowsAndMessaging::LB_SETITEMHEIGHT,
+                0,
+                scale(36, dpi) as isize,
+            );
+        }
         let font = unsafe { create_font(scale(FONT_DIP, dpi), 400) };
         if !font.is_null() {
             for control in [list, body, refresh, same_provider, switch, overview, close] {
@@ -376,7 +393,14 @@ impl Details {
 }
 
 fn listbox_style() -> u32 {
-    WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | WS_TABSTOP | (LBS_NOTIFY as u32)
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_OWNERDRAWFIXED,
+    };
+    WS_CHILD
+        | WS_VISIBLE
+        | WS_VSCROLL
+        | WS_TABSTOP
+        | ((LBS_NOTIFY | LBS_HASSTRINGS | LBS_OWNERDRAWFIXED | LBS_NOINTEGRALHEIGHT) as u32)
 }
 
 fn body_style() -> u32 {
@@ -384,7 +408,7 @@ fn body_style() -> u32 {
 }
 
 fn button_style() -> u32 {
-    WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_PUSHBUTTON as u32)
+    WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_OWNERDRAW as u32)
 }
 
 fn child(parent: HWND, class: &str, text: &str, id: i32, style: u32, ex_style: u32) -> HWND {
@@ -558,9 +582,9 @@ fn sync(hwnd: HWND, shared: &Shared) {
 }
 
 fn apply_button_language(shared: &Shared, language: Language) {
-    let refresh = localized(language, REFRESH_LABEL, "Refresh selected account");
-    let same_provider = localized(language, SAME_PROVIDER_LABEL, "Same-service accounts");
-    let switch = localized(language, SWITCH_LABEL, "Switch view account");
+    let refresh = localized(language, REFRESH_LABEL, "Refresh account");
+    let same_provider = localized(language, SAME_PROVIDER_LABEL, "Same service");
+    let switch = localized(language, SWITCH_LABEL, "Switch account");
     let overview = localized(language, OVERVIEW_LABEL, "Overview");
     let close = localized(language, CLOSE_LABEL, "Close");
     for (control, label) in [
@@ -748,7 +772,103 @@ unsafe extern "system" fn wnd_proc(
     let Some(shared) = shared_strong(hwnd) else {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
+    use crate::settings_window::style::*;
+    use windows_sys::Win32::{
+        Graphics::Gdi::*,
+        UI::{
+            Controls::DRAWITEMSTRUCT,
+            WindowsAndMessaging::{
+                WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND, WM_PAINT,
+            },
+        },
+    };
     match msg {
+        WM_ERASEBKGND => 1,
+        WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX => colors(wparam as HDC, SURFACE, 0xf9f4ed),
+        WM_DRAWITEM if lparam != 0 => {
+            let item = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
+            if item.CtlID == ID_LIST as u32 {
+                use windows_sys::Win32::UI::Controls::ODS_SELECTED;
+                let dpi = unsafe { GetDpiForWindow(hwnd) };
+                let r = item.rcItem;
+                let on = item.itemState & ODS_SELECTED != 0;
+                fill(item.hDC, r, SURFACE);
+                if on {
+                    rounded(item.hDC, r, scale(14, dpi), 0x494331);
+                }
+                if let Ok(state) = shared.state.try_borrow()
+                    && let Some(label) = state.listed_labels.get(item.itemID as usize)
+                {
+                    caption(
+                        item.hDC,
+                        RECT {
+                            left: r.left + scale(12, dpi),
+                            ..r
+                        },
+                        label,
+                        scale(14, dpi),
+                        500,
+                        if on { 0xcde665 } else { 0xf9f4ed },
+                    );
+                }
+                return 1;
+            }
+            action(
+                item,
+                shared.font,
+                unsafe { GetDpiForWindow(hwnd) },
+                BG,
+                item.CtlID == ID_REFRESH as u32,
+            );
+            1
+        }
+        WM_PAINT => unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let mut r = RECT::default();
+            GetClientRect(hwnd, &mut r);
+            let dpi = GetDpiForWindow(hwnd);
+            let px = |n| scale(n, dpi);
+            let c = layout(r.right, r.bottom, dpi);
+            fill(dc, r, BG);
+            let en = shared
+                .state
+                .try_borrow()
+                .ok()
+                .is_some_and(|s| s.panel.language.is_en());
+            caption(
+                dc,
+                RECT {
+                    left: px(24),
+                    top: px(10),
+                    right: r.right,
+                    bottom: px(52),
+                },
+                if en {
+                    "Account details"
+                } else {
+                    "账号明细"
+                },
+                px(21),
+                600,
+                0xf9f4ed,
+            );
+            for b in [c.list, c.body] {
+                rounded(
+                    dc,
+                    RECT {
+                        left: b.left - px(12),
+                        top: b.top - px(12),
+                        right: b.right + px(12),
+                        bottom: b.bottom + px(12),
+                    },
+                    px(20),
+                    SURFACE,
+                );
+            }
+            EndPaint(hwnd, &ps);
+            0
+        },
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as i32;
             let code = ((wparam >> 16) & 0xFFFF) as u32;
@@ -850,12 +970,12 @@ mod tests {
         assert_ne!(body & (ES_MULTILINE as u32), 0);
         assert_ne!(body & (ES_READONLY as u32), 0);
         assert_ne!(body & (ES_AUTOVSCROLL as u32), 0);
-        assert_eq!(body & WS_EX_CLIENTEDGE, 0);
+
         assert_ne!(body & WS_VSCROLL, 0);
         // 按钮可聚焦，点击产生 BN_CLICKED。
         let button = button_style();
         assert_ne!(button & WS_TABSTOP, 0);
-        assert_eq!(button & (BS_PUSHBUTTON as u32), 0);
+        assert_ne!(button & (BS_OWNERDRAW as u32), 0);
         assert_ne!(BN_CLICKED, LBN_SELCHANGE);
     }
 }

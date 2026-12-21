@@ -247,7 +247,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         if action != Action::None {
                             PostMessageW(hwnd, WM_CLOSE, 0, 0);
                         }
-                        if let Action::Details(id) = action {
+                        if action == Action::Settings {
+                            post_request(p.tray, &p.requests, Request::OpenSettings);
+                        } else if let Action::Details(id) = action {
                             post_request(p.tray, &p.requests, Request::Open(View::Account(id)));
                         }
                     }

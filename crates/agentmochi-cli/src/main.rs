@@ -30,6 +30,7 @@ use std::{
 };
 
 const USAGE: &str = "AgentMochi • Windows
+  agentmochi                 打开仪表盘并启动托盘
   agentmochi --version
   agentmochi skin apply <服务> <skin.json> | skin reset <服务>
   agentmochi providers
@@ -122,7 +123,11 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let args: Vec<_> = args.iter().map(|a| a.to_str().unwrap_or("")).collect();
     match args.as_slice() {
-        [] | ["--help"] | ["-h"] => {
+        [] if !cfg!(windows) || env::var_os("APPDATA").is_none() => {
+            println!("{USAGE}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        ["--help"] | ["-h"] => {
             println!("{USAGE}");
             return Ok(ExitCode::SUCCESS);
         }
@@ -134,7 +139,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             print!("{}", providers_text());
             return Ok(ExitCode::SUCCESS);
         }
-        ["tray"] => {
+        [] | ["tray"] => {
             let background = env::var_os("APPDATA")
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
@@ -142,7 +147,11 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                     Box::new(monitor::MonitorService::new(base.join("AgentMochi")))
                         as Box<dyn agentmochi_windows::TrayBackground>
                 });
-            agentmochi_windows::run_tray_with(background)?;
+            if args.is_empty() {
+                agentmochi_windows::launch_dashboard(background)?;
+            } else {
+                agentmochi_windows::run_tray_with(background)?;
+            }
             return Ok(ExitCode::SUCCESS);
         }
         _ => {}

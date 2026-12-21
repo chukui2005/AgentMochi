@@ -8,13 +8,15 @@
 
 ## 启动
 
-推荐从仓库根目录以隐藏窗口方式启动：
+双击 agentmochi.exe 或直接无参数运行，显示仪表盘。再次双击可唤回面板。关闭面板后托盘继续运行，退出请用右键菜单。命令帮助使用 --help。
+
+只启动托盘可在仓库目录运行以下命令。
 
 ```powershell
 Start-Process -FilePath .\target\release\agentmochi.exe -ArgumentList tray -WindowStyle Hidden
 ```
 
-也可在终端显式运行 `& .\target\release\agentmochi.exe tray`。程序使用原生 Win32 隐藏顶层窗口并尝试脱离控制台，但不保证控制台子系统启动时不会短暂闪窗。同一登录会话只保留一个托盘实例；重复启动会直接退出，不添加第二个图标。
+也可在终端显式运行 `& .\target\release\agentmochi.exe tray`。程序使用原生 Win32 隐藏顶层窗口并尝试脱离控制台，但不保证控制台子系统启动时不会短暂闪窗。同一登录会话只保留一个托盘实例；重复执行 tray 会直接退出，不添加第二个图标。
 
 ## 菜单与行为
 
@@ -23,7 +25,7 @@ Start-Process -FilePath .\target\release\agentmochi.exe -ArgumentList tray -Wind
 - **显示或隐藏任务栏摘要** 只调整本地显示偏好。
 - **刷新账号…** 打开[账号明细](panel.md)，选择账号并单独确认。
 - **总览** 打开本地仪表盘，可切换账号、查看历史和未来 24 小时内的重置。
-- **设置…** 打开原生设置窗口，调整语言、登录自启、显示、刷新、提醒阈值、AI 娘提醒与历史保留期，见[设置与账号管理](settings.md)。
+- **设置…** 打开原生设置窗口，调整语言、登录自启、显示、刷新、提醒阈值、精灵提醒与历史保留期，见[设置与账号管理](settings.md)。
 - **关于 AgentMochi**：显示当前版本、托盘范围与限制。
 - **登录时自动启动**：勾选状态反映当前用户启动项的实际状态。仅在点击时写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `AgentMochi` 值，命令为带引号的当前 exe 绝对路径加 ` tray`。若同名值由其他程序写入或格式异常，不覆盖、不删除并提示冲突。关闭自启只能通过当前程序菜单取消勾选，不要手动修改或删除同名值。
 - **退出**：移除图标并结束托盘进程。

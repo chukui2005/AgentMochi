@@ -1,4 +1,4 @@
-//! 原创 AI 娘角色透明分层窗口（按服务绑定、按事件播放）。
+//! 精灵透明分层窗口（按服务绑定、按事件播放）。
 //!
 //! 使用 `UpdateLayeredWindow` 逐像素预乘 Alpha；窗口无边框、无任务栏按钮、不抢焦点。
 //! 仅在预警时播放一次，结束隐藏并释放位图。
@@ -135,7 +135,7 @@ impl Playback {
     }
 }
 
-/// 纯函数：窗口物理尺寸、角色显示尺寸、标签区与 DPI。
+/// 纯函数：窗口物理尺寸、精灵显示尺寸、标签区与 DPI。
 pub(crate) fn window_metrics(dpi: u32) -> (i32, i32, i32, i32, i32) {
     let dpi = normalize_dpi(dpi);
     (
@@ -759,7 +759,7 @@ fn handle_right_click(window: &CharacterWindow) {
         append_menu(
             hmenu,
             ID_SETTINGS,
-            &localized(language, "换肤/角色设置…", "Character / skin settings…"),
+            &localized(language, "精灵与皮肤设置…", "Sprite / skin settings…"),
         );
         let mut point = POINT { x: 0, y: 0 };
         GetCursorPos(&mut point);
@@ -985,7 +985,7 @@ mod tests {
         let (width, height, _, _, _) = window_metrics(96);
         let pixels = compose_frame(0, &set, 0, width, height, 96);
         assert_eq!(pixels.len(), (width * height * 4) as usize);
-        // 四角透明，角色区域有不透明像素，标签底板有半透明暗色。
+        // 四角透明，精灵区域有不透明像素，标签底板有半透明暗色。
         let corner = 0usize;
         assert_eq!(pixels[corner + 3], 0);
         let has_character = pixels.as_chunks::<4>().0.iter().any(|p| p[3] == 255);

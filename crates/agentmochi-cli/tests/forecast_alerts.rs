@@ -1,4 +1,4 @@
-//! v0.0.12 预测、告警与 AI 娘绑定的离线回归：临时目录、虚构数据。
+//! v0.0.12 预测、告警与 精灵绑定的离线回归：临时目录、虚构数据。
 
 use agentmochi_cli::{
     cache::{self, Snapshot, SnapshotStatus, WriteOutcome},

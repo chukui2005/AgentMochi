@@ -105,7 +105,7 @@ pub struct UiEvent {
     pub language: Language,
 }
 
-/// 只有额度首次进入预警或风险升级（含预测慌张）才弹 AI 娘；
+/// 只有额度首次进入预警或风险升级（含预测慌张）才弹 精灵；
 /// 恢复与查询异常只更新摘要/明细（并可走独立 Toast 渠道），不弹角色。
 pub fn event_shows_character(kind: EventKind) -> bool {
     matches!(
@@ -204,20 +204,40 @@ pub fn desktop_dnd() -> bool {
     }
 }
 
-/// 启动托盘入口。仅在显式 `agentmochi tray` 时调用。
+/// 启动托盘入口。在 `agentmochi tray` 时调用。
 pub fn run_tray() -> Result<(), TrayError> {
     run_tray_with(None)
 }
 
 /// 与 [`run_tray`] 相同，但在单实例成功后启动注入的后台任务。
 pub fn run_tray_with(background: Option<Box<dyn TrayBackground>>) -> Result<(), TrayError> {
+    launch(background, false)
+}
+/// Interactive launch also activates an existing instance.
+pub fn launch_dashboard(background: Option<Box<dyn TrayBackground>>) -> Result<(), TrayError> {
+    let result = launch(background, true);
+    #[cfg(windows)]
+    if let Err(error) = &result {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                wide(&error.to_string()).as_ptr(),
+                wide("AgentMochi").as_ptr(),
+                MB_ICONERROR,
+            );
+        }
+    }
+    result
+}
+fn launch(background: Option<Box<dyn TrayBackground>>, interactive: bool) -> Result<(), TrayError> {
     #[cfg(windows)]
     {
-        tray::run(background)
+        tray::run(background, interactive)
     }
     #[cfg(not(windows))]
     {
-        let _ = background;
+        let _ = (background, interactive);
         Err(TrayError::Unsupported)
     }
 }

@@ -91,11 +91,11 @@ def wait_for(proc, name):
 def preview(base):
     env = dict(os.environ, APPDATA=str(base))
     fixtures(base, env)
-    proc = subprocess.Popen([EXE, "tray"], env=env, creationflags=subprocess.CREATE_NO_WINDOW)
+    if USER.FindWindowW("AgentMochiTrayWindow", None):
+        raise RuntimeError("请先退出运行中的托盘，避免演示操作干扰已有实例。")
+    proc = subprocess.Popen([EXE], env=env, creationflags=subprocess.CREATE_NO_WINDOW)
     try:
         host = wait_for(proc, "AgentMochiTrayWindow")
-        time.sleep(1.5)
-        USER.PostMessageW(host, 0x8001, 1, 0x202)  # tray left button up
         dashboard = wait_for(proc, "AgentMochiDashboard")
         if "--smoke" in sys.argv:
             time.sleep(1)
@@ -105,6 +105,18 @@ def preview(base):
             time.sleep(0.5)
             if own_window(proc, "AgentMochiDashboard"):
                 raise RuntimeError("Esc 未关闭仪表盘")
+            # A second interactive start recalls the dashboard on the original process.
+            for _ in range(2):
+                subprocess.run([EXE], env=env, creationflags=subprocess.CREATE_NO_WINDOW,
+                               check=True, timeout=8)
+                dashboard = wait_for(proc, "AgentMochiDashboard")
+                time.sleep(0.5)
+                if not USER.IsWindowVisible(dashboard):
+                    raise RuntimeError("再次启动未能唤回仪表盘")
+            USER.PostMessageW(dashboard, 0x10, 0, 0)
+            time.sleep(0.5)
+            USER.PostMessageW(host, 0x8001, 1, 0x202)  # tray left button up
+            wait_for(proc, "AgentMochiDashboard")
         else:
             input("当前为虚构账号预览。按回车关闭演示并清理临时数据。")
     finally:

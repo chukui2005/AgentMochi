@@ -34,30 +34,48 @@ use windows_sys::Win32::{
             HWND_TOPMOST, IDC_ARROW, IsWindowVisible, LoadCursorW, RegisterClassExW, SW_HIDE,
             SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SendMessageW, SetForegroundWindow,
             SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_CLOSE, WM_COMMAND,
-            WM_DESTROY, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW,
-            WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+            WM_DESTROY, WM_SETFONT, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_POPUP,
+            WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
         },
     },
 };
 
 mod skin_menu;
-mod style;
+pub(crate) mod style;
 
 const CLASS_NAME: &str = "AgentMochiSettings";
 const WINDOW_TITLE_ZH: &str = "AgentMochi 设置";
 const WINDOW_TITLE_EN: &str = "AgentMochi Settings";
-const FONT_DIP: i32 = 13;
-const WIDTH_DIP: i32 = 860;
-const HEIGHT_DIP: i32 = 666;
-const PAD_DIP: i32 = 24;
-const HEADER_DIP: i32 = 64;
-const GAP_DIP: i32 = 10;
-const ROW_DIP: i32 = 34;
-const CHECK_ROW_DIP: i32 = 28;
-const BUTTON_HEIGHT_DIP: i32 = 34;
-const BUTTON_WIDTH_DIP: i32 = 112;
-const LEFT_WIDTH_DIP: i32 = 366;
-const LABEL_WIDTH_DIP: i32 = 228;
+const FONT_DIP: i32 = 14;
+const WIDTH_DIP: i32 = 796;
+const HEIGHT_DIP: i32 = 612;
+const NAV: i32 = 50;
+const PAGES: [(&str, &str, &str, &str); 4] = [
+    (
+        "通用",
+        "General",
+        "选择界面语言，调整本机数据的更新与保留时间。",
+        "Language, startup and local data preferences.",
+    ),
+    (
+        "任务栏",
+        "Taskbar",
+        "单击额度球打开仪表盘，右键切换显示模式。",
+        "Click the ball for usage. Right-click to switch modes.",
+    ),
+    (
+        "提醒",
+        "Alerts",
+        "按剩余额度提醒。紧急阈值应低于警告阈值。",
+        "Alerts use remaining quota. Set critical below warning.",
+    ),
+    (
+        "精灵",
+        "Sprites",
+        "触发预警时，精灵在屏幕右下角短暂出现。",
+        "Sprites appear briefly in the lower right on alerts.",
+    ),
+];
 
 const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
 const BM_GETCHECK: u32 = 0x00F0;
@@ -151,7 +169,7 @@ pub fn labels(language: Language) -> Labels {
             slots3: "Three smart slots (off = two)",
             urgent: "Urgent services take priority",
             toast: "Windows notifications",
-            character: "Show a 5-second character alert",
+            character: "Show a 5-second sprite alert",
             quiet_enabled: "Enable custom quiet hours",
             refresh: "Refresh interval (seconds)",
             warning: "Warning threshold (%)",
@@ -165,8 +183,8 @@ pub fn labels(language: Language) -> Labels {
             carousel_all: "Rotate normal services (off = pinned only)",
             carousel_interval: "Carousel interval (3–60 s)",
             active_window: "Activity expiry (s)",
-            skin_note: "AI-girl skins    ·    Import skin.json or reset…",
-            mode_note: "Choose a quota ball or smart, quiet, fixed, dot matrix, carousel, active mode. Activity uses file timestamps only. Grant access with agentmochi summary activity authorize <service> <path>.",
+            skin_note: "Sprite skins    ·    Import skin.json or reset…",
+            mode_note: "Active mode reads file timestamps only. Authorize with:\nagentmochi summary activity authorize <service> <path>",
             save: "Save",
             close: "Close",
             invalid: "Invalid settings (check thresholds, ranges and HH:MM). Nothing was saved.",
@@ -181,12 +199,12 @@ pub fn labels(language: Language) -> Labels {
             slots3: "智能模式显示三格（关闭后显示两格）",
             urgent: "告急服务优先占位",
             toast: "Windows 通知",
-            character: "预警时显示 AI 娘动画（5 秒）",
+            character: "预警时显示精灵动画（5 秒）",
             quiet_enabled: "启用自定义免打扰时段",
             refresh: "刷新间隔（秒）",
             warning: "警告阈值（%）",
             emergency: "紧急阈值（%）",
-            cooldown: "同级冷却（分钟）",
+            cooldown: "同级提醒间隔（分钟）",
             retention: "历史保留期（天）",
             quiet_start: "免打扰开始（HH:MM）",
             quiet_end: "免打扰结束（HH:MM）",
@@ -195,8 +213,8 @@ pub fn labels(language: Language) -> Labels {
             carousel_all: "轮播全部正常服务（关闭后仅轮播置顶）",
             carousel_interval: "轮播间隔（3–60 秒）",
             active_window: "活跃过期窗口（秒）",
-            skin_note: "AI 娘皮肤    ·    导入 skin.json 或恢复默认…",
-            mode_note: "可选额度球、智能、安静、固定、点阵、轮播、活跃七种模式。活跃模式仅读取文件修改时间。\n授权命令  agentmochi summary activity authorize <服务> <绝对路径>",
+            skin_note: "精灵皮肤    ·    导入 skin.json 或恢复默认…",
+            mode_note: "活跃模式仅在授权后读取文件修改时间。\nagentmochi summary activity authorize <服务> <绝对路径>",
             save: "保存",
             close: "关闭",
             invalid: "设置无效（请检查阈值倒置、范围或 HH:MM），未保存任何更改。",
@@ -246,80 +264,56 @@ pub struct Controls {
 }
 
 pub fn layout(client_w: i32, client_h: i32, dpi: u32) -> Controls {
-    let pad = scale(PAD_DIP, dpi);
-    let gap = scale(GAP_DIP, dpi);
-    let row = scale(ROW_DIP, dpi);
-    let check_row = scale(CHECK_ROW_DIP, dpi);
-    let button_h = scale(BUTTON_HEIGHT_DIP, dpi);
-    let button_w = scale(BUTTON_WIDTH_DIP, dpi);
-    let left_w = scale(LEFT_WIDTH_DIP, dpi).min((client_w - pad * 2 - gap).max(1));
-    let right_x = pad + left_w + scale(32, dpi);
-    let right_w = (client_w - pad - right_x).max(1);
-    let label_w = scale(LABEL_WIDTH_DIP, dpi).min((right_w - gap - 1).max(1));
-    let edit_x = right_x + label_w + gap;
-    let edit_w = (right_x + right_w - edit_x).max(1);
-    let left = |index: i32, h: i32| -> Rect {
-        let top = scale(HEADER_DIP, dpi) + index * (check_row + scale(8, dpi));
-        Rect::new(pad, top, pad + left_w, top + h)
-    };
-    let mut field_index = 0;
-    let mut field = || -> (Rect, Rect) {
-        let top = scale(HEADER_DIP, dpi) + field_index * row;
-        field_index += 1;
+    let px = |v| scale(v, dpi);
+    let x = px(238);
+    let right = client_w - px(48);
+    let y = |n| px(108 + 48 * n);
+    let left = |n| Rect::new(x, y(n), right, y(n) + px(34));
+    let field = |n| {
+        let l = right - px(188);
         (
-            Rect::new(right_x, top, right_x + label_w, top + row - gap),
-            Rect::new(edit_x, top, edit_x + edit_w, top + row - gap),
+            Rect::new(x, y(n) + px(7), l - px(16), y(n) + px(31)),
+            Rect::new(l, y(n) + px(7), right - px(8), y(n) + px(29)),
         )
     };
-    let (refresh_label, refresh_edit) = field();
-    let (warning_label, warning_edit) = field();
-    let (emergency_label, emergency_edit) = field();
-    let (cooldown_label, cooldown_edit) = field();
-    let (retention_label, retention_edit) = field();
-    let (quiet_start_label, quiet_start_edit) = field();
-    let (quiet_end_label, quiet_end_edit) = field();
-    let (mode_label, mode_combo) = field();
-    let (fixed_label, fixed_edit) = field();
-    let (carousel_label, carousel_edit) = field();
-    let (active_label, active_edit) = field();
-    let notes_top = scale(HEADER_DIP, dpi) + 11 * row + gap;
-    let notes_w = (client_w - pad * 2).max(1);
-    let skin_note = left(9, scale(40, dpi));
-    let mode_note = Rect::new(
-        pad,
-        notes_top + gap,
-        pad + notes_w,
-        notes_top + gap + scale(56, dpi),
-    );
-    let buttons_top = (client_h - pad - button_h).max(pad);
-    let notice = Rect::new(
-        pad,
-        mode_note.bottom + gap,
-        pad + notes_w,
-        (buttons_top - gap).max(mode_note.bottom + gap + 1),
-    );
+    let (refresh_label, refresh_edit) = field(3);
+    let (retention_label, retention_edit) = field(4);
+    let (warning_label, warning_edit) = field(1);
+    let (emergency_label, emergency_edit) = field(2);
+    let (cooldown_label, cooldown_edit) = field(3);
+    let (quiet_start_label, quiet_start_edit) = field(5);
+    let (quiet_end_label, quiet_end_edit) = field(6);
+    let (mode_label, mut mode_combo) = field(0);
+    mode_combo.bottom += px(192);
+    let (fixed_label, fixed_edit) = field(3);
+    let (carousel_label, carousel_edit) = field(5);
+    let (active_label, active_edit) = field(6);
+    let skin_note = left(5);
+    let mode_note = Rect::new(px(220), px(451), client_w - px(24), px(503));
+    let bottom = client_h - px(20);
     let save = Rect::new(
-        (client_w - pad - button_w * 2 - gap).max(pad),
-        buttons_top,
-        (client_w - pad - button_w - gap).max(pad + button_w),
-        buttons_top + button_h,
+        client_w - px(134),
+        bottom - px(36),
+        client_w - px(30),
+        bottom,
     );
-    let close = Rect::new(
-        save.right + gap,
-        buttons_top,
-        (save.right + gap + button_w).min(client_w - pad),
-        buttons_top + button_h,
+    let close = Rect::new(save.left - px(108), save.top, save.left - px(10), bottom);
+    let notice = Rect::new(
+        px(220),
+        save.top - px(6),
+        close.left - px(10),
+        bottom + px(10),
     );
     Controls {
-        english: left(0, check_row),
-        autostart: left(1, check_row),
-        visible: left(2, check_row),
-        slots3: left(3, check_row),
-        urgent: left(4, check_row),
-        toast: left(5, check_row),
-        character: left(6, check_row),
-        quiet_enabled: left(7, check_row),
-        carousel_all: left(8, check_row),
+        english: left(0),
+        autostart: left(1),
+        visible: left(2),
+        slots3: left(1),
+        urgent: left(2),
+        toast: left(0),
+        character: left(4),
+        quiet_enabled: left(4),
+        carousel_all: left(4),
         refresh_label,
         refresh_edit,
         warning_label,
@@ -448,6 +442,7 @@ struct Shared {
     handles: Handles,
     font: HFONT,
     dpi: Cell<u32>,
+    page: Cell<i32>,
     centered: Cell<bool>,
 }
 
@@ -462,7 +457,12 @@ impl SettingsWindow {
         if module.is_null() {
             return None;
         }
-        let dpi = normalize_dpi(unsafe { GetDpiForSystem() });
+        let mut dpi = normalize_dpi(unsafe { GetDpiForSystem() });
+        if let Some(m) = primary_monitor() {
+            dpi = dpi
+                .min(((m.work.height() - 12) * 96 / HEIGHT_DIP).max(60) as u32)
+                .min(((m.work.width() - 12) * 96 / WIDTH_DIP).max(60) as u32);
+        }
         let class_name = wide(CLASS_NAME);
         let title = wide(WINDOW_TITLE_ZH);
         let class = WNDCLASSEXW {
@@ -485,7 +485,10 @@ impl SettingsWindow {
                 WS_EX_TOOLWINDOW,
                 class_name.as_ptr(),
                 title.as_ptr(),
-                WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                WS_POPUP
+                    | WS_CAPTION
+                    | WS_SYSMENU
+                    | windows_sys::Win32::UI::WindowsAndMessaging::WS_CLIPCHILDREN,
                 0,
                 0,
                 scale(WIDTH_DIP, dpi),
@@ -499,6 +502,7 @@ impl SettingsWindow {
         if hwnd.is_null() {
             return None;
         }
+        style::dark_title(hwnd);
         let labels = labels(Language::ZhCn);
         let mut client: RECT = unsafe { std::mem::zeroed() };
         if unsafe { GetClientRect(hwnd, &mut client) } == 0 {
@@ -531,7 +535,7 @@ impl SettingsWindow {
                 handle
             };
         let check = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX;
-        let edit = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32;
+        let edit = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32;
         let label = WS_CHILD | WS_VISIBLE | SS_NOPREFIX;
         let button = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32;
         let _ = make(
@@ -781,7 +785,18 @@ impl SettingsWindow {
         let _ = make("EDIT", "", ID_NOTICE, notice_style, controls.notice, 0);
         let _ = make("BUTTON", labels.save, ID_SAVE, button, controls.save, 0);
         let _ = make("BUTTON", labels.close, ID_CLOSE, button, controls.close, 0);
-        if handles.len() != 36 || handles.iter().any(|handle| handle.is_null()) {
+        for n in 0..4 {
+            let y = scale(100 + n * 50, dpi);
+            make(
+                "BUTTON",
+                "",
+                NAV + n,
+                button,
+                Rect::new(scale(14, dpi), y, scale(176, dpi), y + scale(42, dpi)),
+                0,
+            );
+        }
+        if handles.len() != 40 || handles.iter().any(|handle| handle.is_null()) {
             unsafe { DestroyWindow(hwnd) };
             return None;
         }
@@ -826,6 +841,7 @@ impl SettingsWindow {
             save: handles[34],
             close: handles[35],
         };
+        style::switch(handles.mode_combo, dpi);
         let font = unsafe { create_font(scale(FONT_DIP, dpi), 400) };
         if !font.is_null() {
             for control in handles.all() {
@@ -846,6 +862,7 @@ impl SettingsWindow {
             handles,
             font,
             dpi: Cell::new(dpi),
+            page: Cell::new(0),
             centered: Cell::new(false),
         });
         let window = Rc::new(Self {
@@ -875,6 +892,7 @@ impl SettingsWindow {
             state.dirty = false;
             state.notice = notice.to_owned();
         }
+        style::select_page(self.hwnd, &self.shared, 0);
         apply_labels(self.hwnd, &self.shared);
         populate(self.hwnd, &self.shared);
         if !self.shared.centered.replace(true) {
@@ -968,6 +986,14 @@ fn apply_labels(hwnd: HWND, shared: &Shared) {
         let state = shared.state.borrow();
         (state.language, state.preferences.mode)
     };
+    for (i, (zh, en, _, _)) in PAGES.iter().enumerate() {
+        set_text(
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem(hwnd, NAV + i as i32)
+            },
+            if language.is_en() { en } else { zh },
+        );
+    }
     let text = labels(language);
     let handles = &shared.handles;
     for (control, value) in [
@@ -1283,6 +1309,7 @@ unsafe extern "system" fn wnd_proc(
             let code = ((wparam >> 16) & 0xFFFF) as u32;
             if code == BN_CLICKED {
                 match id {
+                    NAV..=53 => style::select_page(hwnd, &shared, id - NAV),
                     ID_SKIN_NOTE => {
                         let en = shared.state.borrow().language == Language::EnUs;
                         skin_menu::show(hwnd, en);
@@ -1333,6 +1360,18 @@ mod tests {
         let window = SettingsWindow::create(null_mut(), queue.clone()).unwrap();
         window.show(&Settings::default(), &Preferences::default(), 300, "");
         let h = &window.shared.handles;
+        for (page, control) in [
+            (0, h.refresh_edit),
+            (1, h.mode_combo),
+            (2, h.quiet_start_edit),
+            (3, h.skin_note),
+        ] {
+            unsafe {
+                SendMessageW(window.hwnd, WM_COMMAND, (NAV + page) as usize, 0);
+                assert_ne!(IsWindowVisible(control), 0);
+                assert_eq!(IsWindowVisible(h.english) != 0, page == 0);
+            }
+        }
         assert_eq!(get_text(h.refresh_edit), "300");
         set_checked(h.english, true);
         unsafe {
@@ -1419,10 +1458,10 @@ mod tests {
                 assert!(client.contains(rect), "dpi {dpi}: {rect:?}");
                 assert!(!rect.is_empty(), "dpi {dpi}: {rect:?}");
             }
-            assert!(c.save.right <= c.close.left);
+            assert!(c.close.right <= c.save.left);
             assert!(c.skin_note.bottom <= c.mode_note.top);
             assert!(c.mode_note.bottom <= c.notice.top);
-            assert!(c.notice.bottom <= c.save.top);
+            assert!(c.notice.right <= c.close.left);
         }
     }
 
@@ -1431,16 +1470,13 @@ mod tests {
         let zh = labels(Language::ZhCn);
         let en = labels(Language::EnUs);
         assert_ne!(zh.title, en.title);
-        assert!(zh.skin_note.contains("AI 娘"));
+        assert!(zh.skin_note.contains("精灵"));
         assert!(zh.skin_note.contains("skin.json"));
-        assert!(en.skin_note.contains("AI-girl"));
+        assert!(en.skin_note.contains("Sprite"));
         assert!(en.skin_note.contains("skin.json"));
-        assert!(zh.mode_note.contains("智能、安静、固定、点阵、轮播、活跃"));
+
         assert!(zh.mode_note.contains("activity authorize"));
-        assert!(
-            en.mode_note
-                .contains("smart, quiet, fixed, dot matrix, carousel, active")
-        );
+
         assert!(en.mode_note.contains("activity authorize"));
         for mode in SummaryMode::ALL {
             assert!(!mode_label(Language::ZhCn, mode).is_empty());

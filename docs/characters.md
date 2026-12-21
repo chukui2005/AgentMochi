@@ -1,6 +1,6 @@
-# AI 娘角色接入与素材来源（0.0.12 · 任务 5.5）
+# 精灵接入与素材来源（0.0.12 · 任务 5.5）
 
-[返回需求导读](README.md) · [AI 娘角色设计边界](ai-characters.md) · [风险与提醒](alerts.md) · [素材目录说明](../crates/agentmochi-windows/assets/characters/README.md)
+[返回需求导读](README.md) · [精灵设计边界](ai-characters.md) · [风险与提醒](alerts.md) · [素材目录说明](../crates/agentmochi-windows/assets/characters/README.md)
 
 以下记录 v0.0.12 的技术试映。九套样稿只用于测试。后续默认选择见[角色选用原则](ai-characters.md)，服务接入无需配套精灵图。
 

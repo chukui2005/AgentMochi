@@ -125,6 +125,7 @@ pub enum Action {
     #[default]
     None,
     Close,
+    Settings,
     Details(u64),
 }
 #[derive(Default)]
@@ -263,7 +264,7 @@ fn draw(ui: &mut Ui, board: Option<&Board>, sel: &mut Selection, en: bool, at: i
     );
     if button(
         ui,
-        rect(212., 14., 156., 31.),
+        rect(202., 14., 124., 31.),
         if sel.timeline {
             tr("‹  返回额度", "‹  Overview")
         } else {
@@ -273,6 +274,9 @@ fn draw(ui: &mut Ui, board: Option<&Board>, sel: &mut Selection, en: bool, at: i
     ) {
         sel.timeline = !sel.timeline;
         sel.page = 0;
+    }
+    if button(ui, rect(331., 14., 56., 31.), tr("设置", "Setup"), false) {
+        return Action::Settings;
     }
     if button(ui, rect(389., 12., 36., 35.), "×", false) {
         return Action::Close;
@@ -389,14 +393,61 @@ fn draw(ui: &mut Ui, board: Option<&Board>, sel: &mut Selection, en: bool, at: i
     }
     let n = board.entries.len();
     if n == 0 {
+        let center = pos2(220., 142.);
+        p.circle_filled(center, 54., C::from_rgb(26, 49, 55));
+        p.circle_stroke(center, 44., egui::Stroke::new(2_f32, ACCENT));
+        p.circle_filled(center, 21., ACCENT);
+        p.rect_filled(rect(199., 142., 42., 18.), 8., ACCENT);
+        for x in [211., 224.] {
+            p.rect_filled(rect(x, 138., 5., 10.), 2.5, BG);
+        }
         text(
             &p,
-            rect(20., 180., 400., 60.),
+            rect(12., 212., 416., 40.),
             A::CENTER_CENTER,
-            tr("暂无启用账号，请在设置中添加", "No enabled accounts"),
-            16.,
+            tr("还没有启用的账号", "No active accounts"),
+            21.,
+            WHITE,
+        );
+        text(
+            &p,
+            rect(12., 257., 416., 30.),
+            A::CENTER_CENTER,
+            tr(
+                "在程序目录打开 PowerShell，添加第一个账号",
+                "In PowerShell, from the app folder, run",
+            ),
+            14.,
             MUTED,
         );
+        p.rect_filled(rect(16., 302., 408., 50.), 10., C::from_rgb(30, 42, 55));
+        text(
+            &p,
+            rect(16., 302., 408., 50.),
+            A::CENTER_CENTER,
+            r".\agentmochi account add deepseek Work --enabled",
+            14.,
+            ACCENT,
+        );
+        text(
+            &p,
+            rect(10., 362., 420., 30.),
+            A::CENTER_CENTER,
+            tr(
+                "示例仅创建本地账号，监控需另行授权",
+                "Creates a local account only. Monitoring needs consent.",
+            ),
+            13.,
+            MUTED,
+        );
+        if button(
+            ui,
+            rect(138., 438., 164., 40.),
+            tr("偏好设置", "Preferences"),
+            true,
+        ) {
+            return Action::Settings;
+        }
         return Action::None;
     }
     let mut index = board

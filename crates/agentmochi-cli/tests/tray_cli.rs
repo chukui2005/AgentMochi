@@ -3,7 +3,7 @@
 use std::process::Command;
 
 #[test]
-fn no_args_and_help_keep_existing_usage_behavior() {
+fn no_args_without_appdata_falls_back_to_help() {
     let binary = env!("CARGO_BIN_EXE_agentmochi");
     let no_args = Command::new(binary).env_remove("APPDATA").output().unwrap();
     let help = Command::new(binary)

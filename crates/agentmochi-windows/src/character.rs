@@ -1,7 +1,7 @@
-//! 按服务绑定的 AI 娘角色资源加载与损坏回退。
+//! 按服务绑定的 精灵资源加载与损坏回退。
 //!
 //! v0.0.12 临时占位素材仅用于测试，不作为默认
-//! 角色美术；状态、服务绑定与窗口渲染独立于资源，后续可直接替换为定稿素材。
+//! 精灵美术；状态、服务绑定与窗口渲染独立于资源，后续可直接替换为定稿素材。
 //! `.mchi` 格式：`MCHI` + version/width/height/delay_ms/frame_count/reserved（u16 LE）
 //! + 逐帧 64×64 预乘 Alpha BGRA。解码严格校验长度、尺寸与预乘范围，损坏时回退。
 
@@ -43,7 +43,7 @@ pub struct FrameSet {
     pub delay_ms: u16,
     /// 每帧为预乘 Alpha 的 BGRA 像素（宽 × 高 × 4）。
     pub frames: Vec<Vec<u8>>,
-    /// 资源损坏时是否已回退到默认角色。
+    /// 资源损坏时是否已回退到默认精灵。
     pub fallback: bool,
 }
 
@@ -67,12 +67,12 @@ pub enum AssetError {
 impl std::fmt::Display for AssetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::TooShort => "角色素材过短",
-            Self::Magic => "角色素材魔数无效",
-            Self::Version => "角色素材版本不受支持",
-            Self::Bounds => "角色素材尺寸或帧数超出范围",
-            Self::Length => "角色素材长度与头信息不符",
-            Self::Premultiplied => "角色素材预乘 Alpha 数据无效",
+            Self::TooShort => "精灵素材过短",
+            Self::Magic => "精灵素材魔数无效",
+            Self::Version => "精灵素材版本不受支持",
+            Self::Bounds => "精灵素材尺寸或帧数超出范围",
+            Self::Length => "精灵素材长度与头信息不符",
+            Self::Premultiplied => "精灵素材预乘 Alpha 数据无效",
         })
     }
 }
@@ -177,7 +177,7 @@ fn provider_sets(provider: Provider) -> [&'static [u8]; 6] {
     }
 }
 
-/// 按服务与状态加载内置角色；损坏时先回退该服务的 `idle`，再回退程序化占位。
+/// 按服务与状态加载内置精灵；损坏时先回退该服务的 `idle`，再回退程序化占位。
 #[cfg(test)]
 pub fn load_character(provider: Provider, state: CharacterState) -> FrameSet {
     let sets = provider_sets(provider);

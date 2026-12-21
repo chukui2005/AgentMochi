@@ -310,7 +310,7 @@ fn format_settings_text(view: &SettingsView) -> String {
         localized(
             lang,
             &format!(
-                "通知渠道：Toast {}，AI 娘角色 {}",
+                "通知渠道：Toast {}，精灵 {}",
                 if view.alerts.toast_enabled {
                     "开"
                 } else {
@@ -323,7 +323,7 @@ fn format_settings_text(view: &SettingsView) -> String {
                 }
             ),
             &format!(
-                "Channels: Toast {}, AI-girl character {}",
+                "Channels: Toast {}, Sprite {}",
                 if view.alerts.toast_enabled {
                     "on"
                 } else {
@@ -338,9 +338,9 @@ fn format_settings_text(view: &SettingsView) -> String {
         ),
         localized(
             lang,
-            &format!("角色皮肤：{}（默认值，可按服务单独换肤）", view.skin.code()),
+            &format!("精灵皮肤：{}（默认值，可按服务单独换肤）", view.skin.code()),
             &format!(
-                "Character skin: {} (default, can be overridden per service)",
+                "Sprite skin: {} (default, can be overridden per service)",
                 view.skin.code()
             )
         ),
@@ -501,14 +501,14 @@ fn set_value(
         }
         "character" => {
             let on =
-                parse_bool(value).ok_or(SettingsCommandError::Invalid("角色开关应为 on 或 off"))?;
+                parse_bool(value).ok_or(SettingsCommandError::Invalid("精灵开关应为 on 或 off"))?;
             settings_store
                 .update(|s| s.alerts.character_enabled = on)
                 .map_err(|_| SettingsCommandError::Io)?;
-            Ok(format!("角色已{}", if on { "开启" } else { "关闭" }))
+            Ok(format!("精灵已{}", if on { "开启" } else { "关闭" }))
         }
         "resident" => Err(SettingsCommandError::Invalid(
-            "新版 5.5 已取消角色常驻静帧；旧配置字段保留兼容但始终忽略",
+            "新版 5.5 已取消精灵常驻静帧；旧配置字段保留兼容但始终忽略",
         )),
         "cooldown" => {
             let minutes = value
@@ -526,7 +526,7 @@ fn set_value(
             settings_store
                 .update(|s| s.skin = skin)
                 .map_err(|_| SettingsCommandError::Io)?;
-            Ok("已选择默认角色映射。单独安装的皮肤请用 skin reset <服务> 恢复".to_owned())
+            Ok("已选择默认精灵映射。单独安装的皮肤请用 skin reset <服务> 恢复".to_owned())
         }
         "history-retention" => {
             let days = value

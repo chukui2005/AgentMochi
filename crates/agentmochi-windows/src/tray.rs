@@ -93,13 +93,38 @@ pub(crate) fn post_request(
     }
 }
 
-pub fn run(background: Option<Box<dyn TrayBackground>>) -> Result<(), TrayError> {
+const ACTIVATE: u32 = WM_APP + 3;
+pub fn run(
+    background: Option<Box<dyn TrayBackground>>,
+    interactive: bool,
+) -> Result<(), TrayError> {
     // 每屏 DPI 感知让摘要窗按主屏缩放定位和绘制；清单已设置时忽略失败。
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let Some(_instance) = InstanceLock::acquire(INSTANCE_MUTEX)? else {
-        // 重复启动不添加第二个入口，也不打扰已有实例。
+        if interactive {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId,
+            };
+            for _ in 0..40 {
+                unsafe {
+                    let host = FindWindowW(wide(CLASS_NAME).as_ptr(), wide(WINDOW_TITLE).as_ptr());
+                    if !host.is_null() && GetWindowLongPtrW(host, GWLP_USERDATA) != 0 {
+                        let mut pid = 0;
+                        GetWindowThreadProcessId(host, &mut pid);
+                        if pid != 0 {
+                            AllowSetForegroundWindow(pid);
+                        }
+                        if PostMessageW(host, ACTIVATE, 0, 0) != 0 {
+                            return Ok(());
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            return Err(TrayError::Window(0));
+        }
         return Ok(());
     };
     let exe = std::env::current_exe().map_err(|_| TrayError::Executable)?;
@@ -214,6 +239,11 @@ pub fn run(background: Option<Box<dyn TrayBackground>>) -> Result<(), TrayError>
         EnsureOutcome::Updated | EnsureOutcome::Noop => start_background(&runtime),
     }
 
+    if interactive && runtime.exit_code.get() == 0 {
+        unsafe {
+            PostMessageW(hwnd, ACTIVATE, 0, 0);
+        }
+    }
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     let exit_code = loop {
         let result = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
@@ -224,6 +254,26 @@ pub fn run(background: Option<Box<dyn TrayBackground>>) -> Result<(), TrayError>
             break msg.wParam as i32;
         }
         unsafe {
+            if msg.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
+                && msg.wParam == 9
+            {
+                use windows_sys::Win32::UI::{
+                    Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_SHIFT},
+                    WindowsAndMessaging::{GetNextDlgTabItem, GetParent},
+                };
+                let parent = GetParent(msg.hwnd);
+                if !parent.is_null() {
+                    let next = GetNextDlgTabItem(
+                        parent,
+                        msg.hwnd,
+                        (GetKeyState(VK_SHIFT as i32) < 0) as i32,
+                    );
+                    if !next.is_null() {
+                        SetFocus(next);
+                        continue;
+                    }
+                }
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -973,6 +1023,18 @@ unsafe extern "system" fn wnd_proc(
     }
     let runtime = unsafe { &*ptr };
     match msg {
+        ACTIVATE => {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GW_OWNER, GetWindow};
+            unsafe {
+                let popup = FindWindowW(wide("AgentMochiDashboard").as_ptr(), null());
+                if !popup.is_null() && GetWindow(popup, GW_OWNER) == hwnd {
+                    SetForegroundWindow(popup);
+                } else {
+                    open_dashboard(runtime);
+                }
+            }
+            0
+        }
         WM_TIMER => {
             match wparam {
                 SUMMARY_TIMER_ID => {

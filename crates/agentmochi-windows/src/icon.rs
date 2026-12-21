@@ -1,152 +1,125 @@
-//! 原创麻薯托盘图标：32×32 像素画，运行时生成，不依赖外部素材。
-
+//! Tray glyphs, supersampled in premultiplied BGRA.
+use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Graphics::Gdi::*;
 pub const ICON_SIZE: usize = 32;
+const N: usize = 128;
 
-const OUTLINE: [u8; 4] = [42, 44, 74, 255]; // BGRA 深棕描边
-const BODY: [u8; 4] = [214, 227, 251, 255]; // BGRA 麻薯米白
-const SHADOW: [u8; 4] = [188, 198, 232, 255]; // 底部浅阴影
-const EYE: [u8; 4] = [34, 36, 58, 255]; // 眼睛
-const BLUSH: [u8; 4] = [176, 186, 244, 255]; // 腮红
-
-/// 生成自上而下的 32bpp BGRA 像素，透明背景，适合 CreateDIBSection。
-pub fn render_bgra() -> Vec<u8> {
-    let mut pixels = vec![0u8; ICON_SIZE * ICON_SIZE * 4];
-    for y in 0..ICON_SIZE {
-        for x in 0..ICON_SIZE {
-            let color = pixel(x as f32 + 0.5, y as f32 + 0.5);
-            if let Some(color) = color {
-                let index = (y * ICON_SIZE + x) * 4;
-                pixels[index..index + 4].copy_from_slice(&color);
-            }
+// Render the system typeface on black and use its coverage as an alpha mask.
+fn digits(n: u8) -> Vec<u8> {
+    let mut mask = vec![0; N * N];
+    unsafe {
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        if dc.is_null() {
+            return mask;
         }
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = N as i32;
+        info.bmiHeader.biHeight = -(N as i32);
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut ptr = std::ptr::null_mut();
+        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, std::ptr::null_mut(), 0);
+        let font = CreateFontW(
+            if n == 100 { -51 } else { -73 },
+            0,
+            0,
+            0,
+            700,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            ANTIALIASED_QUALITY as u32,
+            0,
+            windows_sys::core::w!("Segoe UI"),
+        );
+        if !bmp.is_null() && !font.is_null() {
+            let prev = SelectObject(dc, bmp);
+            let old = SelectObject(dc, font);
+            PatBlt(dc, 0, 0, 128, 128, BLACKNESS);
+            SetTextColor(dc, 0xffffff);
+            SetBkColor(dc, 0);
+            let mut r = RECT {
+                left: 0,
+                top: -4,
+                right: 128,
+                bottom: 124,
+            };
+            let chars: Vec<_> = n.to_string().encode_utf16().collect();
+            DrawTextW(
+                dc,
+                chars.as_ptr(),
+                chars.len() as i32,
+                &mut r,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+            );
+            GdiFlush();
+            for (i, a) in mask.iter_mut().enumerate() {
+                *a = *ptr.cast::<u8>().add(4 * i + 1);
+            }
+            SelectObject(dc, old);
+            SelectObject(dc, prev);
+        }
+        DeleteObject(font);
+        DeleteObject(bmp);
+        DeleteDC(dc);
     }
-    pixels
+    mask
 }
 
-fn pixel(x: f32, y: f32) -> Option<[u8; 4]> {
-    let outer = ellipse(x, y, 15.5, 18.0, 13.0, 11.0);
-    if !outer {
-        return None;
-    }
-    let inner = ellipse(x, y, 15.5, 18.0, 11.0, 9.0);
-    if !inner {
-        return Some(OUTLINE);
-    }
-    // 两只眼睛保持高对比，小尺寸下仍可辨认。
-    if circle(x, y, 11.5, 17.5, 1.7) || circle(x, y, 20.5, 17.5, 1.7) {
-        return Some(EYE);
-    }
-    if circle(x, y, 8.5, 21.0, 1.5) || circle(x, y, 23.5, 21.0, 1.5) {
-        return Some(BLUSH);
-    }
-    if y > 24.5 {
-        return Some(SHADOW);
-    }
-    Some(BODY)
+pub fn render_bgra() -> Vec<u8> {
+    ball(None)
 }
-
-fn ellipse(x: f32, y: f32, cx: f32, cy: f32, rx: f32, ry: f32) -> bool {
-    let dx = (x - cx) / rx;
-    let dy = (y - cy) / ry;
-    dx * dx + dy * dy <= 1.0
-}
-
-fn circle(x: f32, y: f32, cx: f32, cy: f32, r: f32) -> bool {
-    let dx = x - cx;
-    let dy = y - cy;
-    dx * dx + dy * dy <= r * r
-}
-
-fn stamp(pixels: &mut [u8], x: usize, y: usize) {
-    for row in y..y + 2 {
-        let i = 4 * (row * 32 + x);
-        pixels[i..i + 8].fill(255);
-    }
-}
-
-/// Premultiplied BGRA. No scale is implied for a monetary balance.
 pub fn ball(cell: Option<&agentmochi_core::summary::Cell>) -> Vec<u8> {
     use agentmochi_core::summary::Tone;
-    let pct = cell.and_then(|v| v.percent).map(|v| v.min(100));
-    let accent = match cell.map(|v| v.tone) {
-        Some(Tone::Green) => [210, 231, 110],
-        Some(Tone::Red) => [116, 107, 255],
-        Some(Tone::Yellow) => [101, 192, 255],
-        _ => [203, 185, 168],
+    let pct = cell.and_then(|c| c.percent).map(|n| n.min(100));
+    let color = match cell.map(|v| v.tone) {
+        Some(Tone::Red) => [122., 101., 255.],
+        Some(Tone::Yellow) => [95., 194., 255.],
+        Some(Tone::Gray) => [208., 182., 162.],
+        _ => [207., 230., 93.],
     };
-    let mut pixels = vec![0; 32 * 32 * 4];
-    for y in 0..32 {
-        for x in 0..32 {
-            let i = (y * 32 + x) * 4;
-            let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
+    let mask = pct.map(digits);
+    let mut sums = vec![0u16; 32 * 32 * 4];
+    for y in 0..N {
+        for x in 0..N {
+            let dx = x as f32 - 63.5;
+            let dy = y as f32 - 63.5;
             let d = dx.hypot(dy);
-            let alpha = (16. - d).clamp(0., 1.);
-            let angle = dx.atan2(-dy).rem_euclid(std::f32::consts::TAU);
-            let track = if pct.is_none_or(|v| angle < std::f32::consts::TAU * v as f32 / 100.) {
-                accent
+            if d > 63. {
+                continue;
+            }
+            let i = 4 * (y / 4 * 32 + x / 4);
+            let ink = [37., 26., 16.];
+            let rgb = if d >= 51. {
+                if pct.is_none_or(|n| {
+                    dx.atan2(-dy).rem_euclid(std::f32::consts::TAU)
+                        < std::f32::consts::TAU * n as f32 / 100.
+                }) {
+                    color
+                } else {
+                    [112., 93., 77.]
+                }
+            } else if let Some(alpha) = &mask {
+                let a = alpha[y * N + x] as f32 / 255.;
+                ink.map(|v| v * (1. - a) + 255. * a)
+            } else if ((dx.abs() - 10.).powi(2) + (dy.abs() - 4.).max(0.).powi(2)) < 25. {
+                ink
+            } else if d < 31. || (dx.abs() < 31. && (0.0..22.0).contains(&dy)) {
+                color
             } else {
-                [111, 94, 80]
+                ink
             };
-            let mix = (d - 12.).clamp(0., 1.);
             for j in 0..3 {
-                let c = [38., 27., 19.][j] * (1. - mix) + track[j] as f32 * mix;
-                pixels[i + j] = (c * alpha).round() as u8;
+                sums[i + j] += rgb[j] as u16;
             }
-            pixels[i + 3] = (255. * alpha) as u8;
+            sums[i + 3] += 255;
         }
     }
-    // Keep a full pixel of clearance from the ring, including at 100.
-    const DIGITS: [[u8; 7]; 10] = [
-        [6, 9, 9, 9, 9, 9, 6],
-        [2, 6, 2, 2, 2, 2, 7],
-        [6, 9, 1, 2, 4, 8, 15],
-        [14, 1, 1, 6, 1, 1, 14],
-        [2, 6, 10, 10, 15, 2, 2],
-        [15, 8, 8, 14, 1, 1, 14],
-        [6, 8, 8, 14, 9, 9, 6],
-        [15, 1, 1, 2, 4, 4, 4],
-        [6, 9, 9, 6, 9, 9, 6],
-        [6, 9, 9, 7, 1, 1, 6],
-    ];
-    if pct == Some(100) {
-        // A condensed 1 and two rounded zeros.
-        for (x, rows) in [
-            (4, [1, 3, 1, 1, 1, 1]),
-            (12, [2, 5, 5, 5, 5, 2]),
-            (20, [2, 5, 5, 5, 5, 2]),
-        ] {
-            for (y, bits) in rows.into_iter().enumerate() {
-                for col in 0..3 {
-                    if bits & (4 >> col) != 0 {
-                        stamp(&mut pixels, x + col * 2, 10 + y * 2);
-                    }
-                }
-            }
-        }
-    } else if let Some(percent) = pct {
-        let digits = percent.to_string();
-        let left = if digits.len() == 1 { 12 } else { 7 };
-        for (n, ch) in digits.bytes().enumerate() {
-            for (y, bits) in DIGITS[(ch - b'0') as usize].iter().enumerate() {
-                for col in 0..4 {
-                    if bits & (8 >> col) != 0 {
-                        stamp(&mut pixels, left + 10 * n + col * 2, 9 + y * 2);
-                    }
-                }
-            }
-        }
-    }
-    if pct.is_none() {
-        for y in 9..23 {
-            for x in 9..23 {
-                if (x as f32 - 15.5).hypot(y as f32 - 15.5) < 5.5 {
-                    let i = (y * 32 + x) * 4;
-                    pixels[i..i + 3].copy_from_slice(&accent);
-                }
-            }
-        }
-    }
-    pixels
+    sums.into_iter().map(|v| ((v + 8) / 16) as u8).collect()
 }
 
 #[cfg(test)]
@@ -168,10 +141,17 @@ mod tests {
         assert_ne!(draw(Some(100)), draw(Some(0)));
         for n in 0..=100 {
             let pixels = draw(Some(n));
+            assert!(
+                pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|p| p[0] > 235 && p[1] > 235 && p[2] > 235)
+            );
             for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
                 if *pixel == [255; 4] {
                     assert!(
-                        ((i % 32) as f32 - 15.5).hypot((i / 32) as f32 - 15.5) < 12.,
+                        ((i % 32) as f32 - 15.5).hypot((i / 32) as f32 - 15.5) < 13.,
                         "{n}"
                     );
                 }
@@ -199,31 +179,13 @@ mod tests {
             assert_eq!(pixel_at(&pixels, x, y)[3], 0, "corner {x},{y}");
         }
         assert_eq!(pixel_at(&pixels, 15, 18)[3], 255);
-        assert_eq!(pixel_at(&pixels, 15, 18), BODY);
-        let opaque = pixels
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|p| p[3] == 255)
-            .count();
-        assert!(opaque > 400 && opaque < ICON_SIZE * ICON_SIZE);
-    }
-
-    #[test]
-    fn icon_has_outline_eyes_and_blush() {
-        let pixels = render_bgra();
-        let count = |color: [u8; 4]| {
+        assert!(
             pixels
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .filter(|pixel| **pixel == color)
-                .count()
-        };
-        assert!(count(OUTLINE) > 100);
-        assert!(count(EYE) >= 8);
-        assert!(count(BLUSH) > 0);
-        assert_eq!(pixel_at(&pixels, 11, 17), EYE);
-        assert_eq!(pixel_at(&pixels, 20, 17), EYE);
+                .any(|p| (1..255).contains(&p[3]))
+        );
+        assert_ne!(pixel_at(&pixels, 13, 16), pixel_at(&pixels, 16, 16));
     }
 }

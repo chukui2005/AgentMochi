@@ -59,7 +59,7 @@ impl Language {
     }
 }
 
-/// 内置各服务独立的 AI 娘角色（当前为临时占位素材，美术待定稿）；外部皮肤包
+/// 内置各服务独立的 精灵（当前为临时占位素材，美术待定稿）；外部皮肤包
 /// 留待 5.6，不伪造不可用选项。配置值保留 `builtin_mochi` 以兼容既有设置文件。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SkinChoice {
