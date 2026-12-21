@@ -10,8 +10,9 @@ use agentmochi_core::{
     model::{Account, Provider},
     settings::{Settings, SettingsStore},
     summary::{
-        AccountObservation, DataState, MAX_PINS, MAX_SLOTS, MIN_SLOTS, Preferences, Summary,
-        SummaryInput, Value, summarize_with_context,
+        AccountObservation, DataState, MAX_CAROUSEL_SECONDS, MAX_FIXED_SERVICES, MAX_PINS,
+        MIN_CAROUSEL_SECONDS, MIN_FIXED_SERVICES, Preferences, Summary, SummaryInput, SummaryMode,
+        Value, parse_provider_name, summarize_with_context,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -32,7 +33,7 @@ const PREFERENCES_SCHEMA_VERSION: u32 = 1;
 const PREFERENCES_FILE: &str = "summary.json";
 const MAX_PREFERENCES_BYTES: usize = 16 * 1024;
 
-pub const SUMMARY_USAGE: &str = "用法：agentmochi summary show | hide | slots <2|3> | pins [服务名...最多 2 个] | urgent <on|off>";
+pub const SUMMARY_USAGE: &str = "用法：agentmochi summary show | hide | slots <2|3> | pins [服务名...最多 2 个] | urgent <on|off> | mode <smart|quiet|fixed|dots|carousel|active> | fixed [服务名...2–4 个] | carousel <pinned|all|interval 3–60> | active-window <秒> | activity authorize <服务名> <绝对路径> | activity revoke <服务名> | activity status [--json]";
 
 /// 摘要命令错误，只包含固定中文提示，不回显任意输入。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +43,13 @@ pub enum SummaryError {
     TooManyPins,
     DuplicatePin,
     UnknownService,
+    Mode,
+    FixedCount,
+    DuplicateFixed,
+    CarouselScope,
+    CarouselInterval,
+    ActiveWindow,
+    Activity,
     Io,
 }
 
@@ -55,6 +63,16 @@ impl fmt::Display for SummaryError {
             Self::UnknownService => {
                 write!(f, "未知服务名；运行 agentmochi providers 查看可用名称")
             }
+            Self::Mode => write!(
+                f,
+                "显示模式只能是 smart、quiet、fixed、dots（dot_matrix）、carousel 或 active"
+            ),
+            Self::FixedCount => write!(f, "固定模式需要选择 2–4 家服务，留空可清空选择"),
+            Self::DuplicateFixed => write!(f, "固定模式服务不能重复"),
+            Self::CarouselScope => write!(f, "轮播范围只能是 pinned 或 all"),
+            Self::CarouselInterval => write!(f, "轮播间隔只能是 3–60 秒"),
+            Self::ActiveWindow => write!(f, "活跃过期窗口只能是 1–86400 秒"),
+            Self::Activity => write!(f, "活跃检测命令无效；请查看 agentmochi summary 帮助"),
             Self::Io => write!(f, "无法写入本地偏好"),
         }
     }
@@ -70,18 +88,51 @@ struct PreferencesFile {
     slots: u8,
     pins: Vec<Provider>,
     urgent_first: bool,
+    #[serde(default)]
+    mode: SummaryMode,
+    #[serde(default, alias = "fixed_services")]
+    fixed: Vec<Provider>,
+    #[serde(default, alias = "carousel_include_all")]
+    carousel_all: bool,
+    #[serde(
+        default = "default_carousel_seconds",
+        alias = "carousel_interval",
+        alias = "carousel_interval_seconds"
+    )]
+    carousel_seconds: u32,
+    #[serde(
+        default = "default_active_window_seconds",
+        alias = "activity_window_seconds",
+        alias = "active_window"
+    )]
+    active_window_seconds: u32,
+}
+
+fn default_carousel_seconds() -> u32 {
+    agentmochi_core::summary::DEFAULT_CAROUSEL_SECONDS
+}
+
+fn default_active_window_seconds() -> u32 {
+    agentmochi_core::summary::DEFAULT_ACTIVE_WINDOW_SECONDS
 }
 
 impl PreferencesFile {
     fn valid(&self) -> bool {
-        self.schema_version == PREFERENCES_SCHEMA_VERSION
-            && (MIN_SLOTS..=MAX_SLOTS).contains(&self.slots)
-            && self.pins.len() <= MAX_PINS
-            && self
-                .pins
-                .iter()
-                .enumerate()
-                .all(|(index, provider)| !self.pins[..index].contains(provider))
+        self.schema_version == PREFERENCES_SCHEMA_VERSION && self.to_preferences().validate()
+    }
+
+    fn to_preferences(&self) -> Preferences {
+        Preferences {
+            visible: self.visible,
+            slots: self.slots,
+            pins: self.pins.clone(),
+            urgent_first: self.urgent_first,
+            mode: self.mode,
+            fixed: self.fixed.clone(),
+            carousel_all: self.carousel_all,
+            carousel_seconds: self.carousel_seconds,
+            active_window_seconds: self.active_window_seconds,
+        }
     }
 }
 
@@ -112,12 +163,7 @@ pub fn load_preferences(root: &Path) -> Preferences {
     if !stored.valid() {
         return hidden_default();
     }
-    Preferences {
-        visible: stored.visible,
-        slots: stored.slots,
-        pins: stored.pins,
-        urgent_first: stored.urgent_first,
-    }
+    stored.to_preferences()
 }
 
 fn hidden_default() -> Preferences {
@@ -145,6 +191,11 @@ pub fn save_preferences(root: &Path, preferences: &Preferences) -> io::Result<()
         slots: preferences.slots,
         pins: preferences.pins.clone(),
         urgent_first: preferences.urgent_first,
+        mode: preferences.mode,
+        fixed: preferences.fixed.clone(),
+        carousel_all: preferences.carousel_all,
+        carousel_seconds: preferences.carousel_seconds,
+        active_window_seconds: preferences.active_window_seconds,
     };
     if !stored.valid() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "preferences"));
@@ -156,24 +207,13 @@ pub fn save_preferences(root: &Path, preferences: &Preferences) -> io::Result<()
 
 /// 解析 `providers` 列出的服务名。
 pub fn parse_service(name: &str) -> Option<Provider> {
-    [
-        Provider::ClaudeCode,
-        Provider::Codex,
-        Provider::Cursor,
-        Provider::GithubCopilot,
-        Provider::Deepseek,
-        Provider::Kimi,
-        Provider::Glm,
-        Provider::Siliconflow,
-        Provider::Openrouter,
-    ]
-    .into_iter()
-    .find(|provider| provider_segment(*provider) == name)
+    parse_provider_name(name)
 }
 
 /// 执行 `summary` 子命令并返回提示文本。
 pub fn run_command(root: &Path, args: &[&str]) -> Result<String, SummaryError> {
     let mut preferences = load_preferences(root);
+    let mut save = true;
     let message = match args {
         ["show"] => {
             preferences.visible = true;
@@ -224,10 +264,126 @@ pub fn run_command(root: &Path, args: &[&str]) -> Result<String, SummaryError> {
             preferences.urgent_first = false;
             "告急优先已关闭".to_owned()
         }
+        ["mode", value] => {
+            let mode = SummaryMode::parse(value).ok_or(SummaryError::Mode)?;
+            preferences.mode = mode;
+            format!("任务栏显示模式已设为 {}", mode.code())
+        }
+        ["fixed", names @ ..] => {
+            if names.is_empty() {
+                preferences.fixed.clear();
+                "已清空固定模式选择".to_owned()
+            } else {
+                if !(MIN_FIXED_SERVICES..=MAX_FIXED_SERVICES).contains(&names.len()) {
+                    return Err(SummaryError::FixedCount);
+                }
+                let mut fixed: Vec<Provider> = Vec::new();
+                for name in names {
+                    let provider = parse_service(name).ok_or(SummaryError::UnknownService)?;
+                    if fixed.contains(&provider) {
+                        return Err(SummaryError::DuplicateFixed);
+                    }
+                    fixed.push(provider);
+                }
+                let order: Vec<&str> = fixed
+                    .iter()
+                    .map(|provider| provider_segment(*provider))
+                    .collect();
+                preferences.fixed = fixed;
+                format!("固定模式顺序：{}", order.join("、"))
+            }
+        }
+        ["carousel", "pinned"] | ["carousel-scope", "pinned"] => {
+            preferences.carousel_all = false;
+            "轮播范围已设为仅置顶".to_owned()
+        }
+        ["carousel", "all"] | ["carousel-scope", "all"] => {
+            preferences.carousel_all = true;
+            "轮播范围已设为全部正常服务".to_owned()
+        }
+        ["carousel", "interval", value] | ["carousel-interval", value] => {
+            let seconds = value
+                .parse::<u32>()
+                .map_err(|_| SummaryError::CarouselInterval)?;
+            if !(MIN_CAROUSEL_SECONDS..=MAX_CAROUSEL_SECONDS).contains(&seconds) {
+                return Err(SummaryError::CarouselInterval);
+            }
+            preferences.carousel_seconds = seconds;
+            format!("轮播间隔已设为 {seconds} 秒")
+        }
+        ["active-window", value] => {
+            let seconds = value
+                .parse::<u32>()
+                .map_err(|_| SummaryError::ActiveWindow)?;
+            if !(agentmochi_core::summary::MIN_ACTIVE_WINDOW_SECONDS
+                ..=agentmochi_core::summary::MAX_ACTIVE_WINDOW_SECONDS)
+                .contains(&seconds)
+            {
+                return Err(SummaryError::ActiveWindow);
+            }
+            preferences.active_window_seconds = seconds;
+            format!("活跃过期窗口已设为 {seconds} 秒")
+        }
+        ["activity", "authorize" | "enable" | "add", service, path] => {
+            save = false;
+            let provider = parse_service(service).ok_or(SummaryError::UnknownService)?;
+            crate::activity::authorize(root, provider, path).map_err(|_| SummaryError::Activity)?
+        }
+        ["activity", "revoke" | "disable" | "off", service] => {
+            save = false;
+            let provider = parse_service(service).ok_or(SummaryError::UnknownService)?;
+            crate::activity::revoke(root, provider).map_err(|_| SummaryError::Activity)?
+        }
+        ["activity", "status"] => {
+            save = false;
+            format_activity_status(&crate::activity::status(
+                root,
+                &preferences,
+                crate::quota::now_unix(),
+            ))
+        }
+        ["activity", "status", "--json"] => {
+            save = false;
+            serde_json::to_string_pretty(&crate::activity::status(
+                root,
+                &preferences,
+                crate::quota::now_unix(),
+            ))
+            .map_err(|_| SummaryError::Io)?
+        }
         _ => return Err(SummaryError::Usage),
     };
-    save_preferences(root, &preferences).map_err(|_| SummaryError::Io)?;
+    if save {
+        save_preferences(root, &preferences).map_err(|_| SummaryError::Io)?;
+    }
     Ok(message)
+}
+
+fn format_activity_status(status: &crate::activity::ActivityStatus) -> String {
+    let authorized = if status.authorized.is_empty() {
+        "无".to_owned()
+    } else {
+        status
+            .authorized
+            .iter()
+            .map(|provider| provider_segment(*provider))
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+    let active = if status.active.is_empty() {
+        "无".to_owned()
+    } else {
+        status
+            .active
+            .iter()
+            .map(|provider| provider_segment(*provider))
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+    format!(
+        "活跃检测：过期窗口 {} 秒；已授权日志服务：{}；当前活跃服务：{}",
+        status.window_seconds, authorized, active
+    )
 }
 
 /// 读取本地配置、缓存快照与偏好生成摘要；不联网、不读取凭据、不写文件。
@@ -269,14 +425,16 @@ pub fn current_summary(root: &Path) -> Summary {
     build_summary(root, crate::quota::now_unix())
 }
 
-pub(crate) fn summary_input_from_locals(locals: &[LocalAccount]) -> SummaryInput {
+pub(crate) fn summary_input_from_locals_with_active(
+    locals: &[LocalAccount],
+    active: Vec<Provider>,
+) -> SummaryInput {
     SummaryInput {
         accounts: locals
             .iter()
             .map(|local| local.observation.clone())
             .collect(),
-        // 活跃检测属于 4.5，此处预留空列表。
-        active: Vec::new(),
+        active,
     }
 }
 

@@ -4,8 +4,9 @@
 //! 离线测试共用同一份计算。排序先比较原值再格式化，金额按两位有效数字显示，
 //! 未知、过期与首次缺凭据一律灰色且不抢位；可用服务占位后仍有空位时才补未知。
 
-use crate::model::Provider;
+use crate::{model::Provider, settings::Language};
 use rust_decimal::{Decimal, RoundingStrategy};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// 默认可见格数，也是最大格数。
@@ -14,6 +15,19 @@ pub const MIN_SLOTS: u8 = 2;
 pub const MAX_SLOTS: u8 = 3;
 /// 最多置顶两家服务。
 pub const MAX_PINS: usize = 2;
+/// 固定模式独立保存 2–4 家服务，不复用置顶的两家上限。
+pub const MIN_FIXED_SERVICES: usize = 2;
+pub const MAX_FIXED_SERVICES: usize = 4;
+/// 轮播默认 10 秒，允许 3–60 秒。
+pub const DEFAULT_CAROUSEL_SECONDS: u32 = 10;
+pub const MIN_CAROUSEL_SECONDS: u32 = 3;
+pub const MAX_CAROUSEL_SECONDS: u32 = 60;
+/// 活跃默认 180 秒过期，窗口可配置。
+pub const DEFAULT_ACTIVE_WINDOW_SECONDS: u32 = 180;
+pub const MIN_ACTIVE_WINDOW_SECONDS: u32 = 1;
+pub const MAX_ACTIVE_WINDOW_SECONDS: u32 = 86_400;
+/// 活跃模式最多显示两家服务。
+pub const MAX_ACTIVE_SERVICES: usize = 2;
 /// 剩余比例默认阈值：≤20% 警告、≤5% 紧急、≤0 耗尽。
 pub const URGENT_BELOW_OR_EQUAL_PERCENT: u32 = 20;
 pub const EMERGENCY_BELOW_OR_EQUAL_PERCENT: u32 = 5;
@@ -23,6 +37,92 @@ pub const GREEN_ABOVE_PERCENT: u32 = 50;
 pub const URGENT_MARK: &str = "!";
 /// 曾成功后授权失效的固定文案；不把旧读数当作当前值。
 pub const AUTH_REQUIRED_TEXT: &str = "!授权失效";
+/// 安静模式的可点击圆点标记；不绘制为普通服务格。
+pub const QUIET_DOT_MARK: &str = "dot";
+/// 固定/轮播模式的空状态引导格标记。
+pub const GUIDE_MARK: &str = "guide";
+
+/// 任务栏摘要显示模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SummaryMode {
+    #[default]
+    #[serde(alias = "smart_mode")]
+    Smart,
+    #[serde(alias = "quiet_mode")]
+    Quiet,
+    #[serde(alias = "fixed_mode")]
+    Fixed,
+    #[serde(
+        rename = "dot_matrix",
+        alias = "dots",
+        alias = "dot",
+        alias = "matrix",
+        alias = "dot_matrix_mode",
+        alias = "dots_mode"
+    )]
+    DotMatrix,
+    #[serde(alias = "carousel_mode")]
+    Carousel,
+    #[serde(alias = "active_mode")]
+    Active,
+}
+
+impl SummaryMode {
+    pub const ALL: [SummaryMode; 6] = [
+        Self::Smart,
+        Self::Quiet,
+        Self::Fixed,
+        Self::DotMatrix,
+        Self::Carousel,
+        Self::Active,
+    ];
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "smart" | "smart_mode" | "intelligent" | "智能" => Some(Self::Smart),
+            "quiet" | "quiet_mode" | "silent" | "dot_only" | "安静" => Some(Self::Quiet),
+            "fixed" | "fixed_mode" | "固定" => Some(Self::Fixed),
+            "dot_matrix" | "dot-matrix" | "dot_matrix_mode" | "dots_mode" | "dots" | "dot"
+            | "matrix" | "点阵" => Some(Self::DotMatrix),
+            "carousel" | "carousel_mode" | "rotate" | "轮播" => Some(Self::Carousel),
+            "active" | "active_mode" | "activity" | "活跃" => Some(Self::Active),
+            _ => None,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Smart => "smart",
+            Self::Quiet => "quiet",
+            Self::Fixed => "fixed",
+            Self::DotMatrix => "dot_matrix",
+            Self::Carousel => "carousel",
+            Self::Active => "active",
+        }
+    }
+}
+
+/// 解析 CLI、设置窗口与服务标记使用的服务名。
+pub fn parse_provider_name(raw: &str) -> Option<Provider> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "claude_code" | "claude-code" | "claude" | "cl" | "cc" | "claude code" => {
+            Some(Provider::ClaudeCode)
+        }
+        "codex" | "cx" => Some(Provider::Codex),
+        "cursor" | "cu" => Some(Provider::Cursor),
+        "github_copilot" | "github-copilot" | "copilot" | "gh" | "github copilot" => {
+            Some(Provider::GithubCopilot)
+        }
+        "deepseek" | "ds" | "深度求索" => Some(Provider::Deepseek),
+        "kimi" | "km" | "moonshot" => Some(Provider::Kimi),
+        "glm" | "gl" | "zhipu" | "智谱" => Some(Provider::Glm),
+        "siliconflow" | "sf" | "硅基流动" => Some(Provider::Siliconflow),
+        "openrouter" | "or" => Some(Provider::Openrouter),
+        _ => None,
+    }
+}
 
 /// 状态色；`Gray` 表示未知、过期或首次缺凭据。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,13 +215,20 @@ pub struct RiskCellOverride {
     pub predicted_panic: bool,
 }
 
-/// 任务栏偏好；默认可见、三格抢位、告急优先、无置顶。
+/// 任务栏偏好；默认可见、智能模式、三格抢位、告急优先、无置顶。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preferences {
     pub visible: bool,
     pub slots: u8,
     pub pins: Vec<Provider>,
     pub urgent_first: bool,
+    pub mode: SummaryMode,
+    /// 固定模式独立保存的 2–4 家服务及顺序。
+    pub fixed: Vec<Provider>,
+    /// 轮播默认只选置顶；开启后包含全部状态正常的启用服务。
+    pub carousel_all: bool,
+    pub carousel_seconds: u32,
+    pub active_window_seconds: u32,
 }
 
 impl Default for Preferences {
@@ -131,7 +238,95 @@ impl Default for Preferences {
             slots: DEFAULT_SLOTS,
             pins: Vec::new(),
             urgent_first: true,
+            mode: SummaryMode::Smart,
+            fixed: Vec::new(),
+            carousel_all: false,
+            carousel_seconds: DEFAULT_CAROUSEL_SECONDS,
+            active_window_seconds: DEFAULT_ACTIVE_WINDOW_SECONDS,
         }
+    }
+}
+
+impl Preferences {
+    pub fn validate(&self) -> bool {
+        (MIN_SLOTS..=MAX_SLOTS).contains(&self.slots)
+            && self.pins.len() <= MAX_PINS
+            && unique_providers(&self.pins).len() == self.pins.len()
+            && (self.fixed.is_empty()
+                || (MIN_FIXED_SERVICES..=MAX_FIXED_SERVICES).contains(&self.fixed.len()))
+            && unique_providers(&self.fixed).len() == self.fixed.len()
+            && (MIN_CAROUSEL_SECONDS..=MAX_CAROUSEL_SECONDS).contains(&self.carousel_seconds)
+            && (MIN_ACTIVE_WINDOW_SECONDS..=MAX_ACTIVE_WINDOW_SECONDS)
+                .contains(&self.active_window_seconds)
+    }
+}
+
+fn unique_providers(providers: &[Provider]) -> Vec<Provider> {
+    let mut unique = Vec::new();
+    for provider in providers {
+        if !unique.contains(provider) {
+            unique.push(*provider);
+        }
+    }
+    unique
+}
+
+/// 可注入时间的轮播时钟：首次显示从第一项开始，悬停暂停并保持当前项，
+/// 移开后重新计满一个间隔再前进。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CarouselClock {
+    anchor_unix: Option<i64>,
+    base_page: usize,
+    current_page: usize,
+    paused: bool,
+}
+
+impl CarouselClock {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn pause(&mut self) {
+        self.paused = true;
+    }
+
+    pub fn resume(&mut self, now_unix: i64) {
+        if self.paused {
+            self.paused = false;
+            self.anchor_unix = Some(now_unix);
+            self.base_page = self.current_page;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn current_page(&self) -> usize {
+        self.current_page
+    }
+
+    /// 返回当前轮播页；`pages <= 1` 时始终为 0。
+    pub fn page(&mut self, now_unix: i64, interval_seconds: u32, pages: usize) -> usize {
+        if pages <= 1 {
+            self.current_page = 0;
+            return 0;
+        }
+        if self.paused {
+            self.current_page = self.current_page.min(pages - 1);
+            return self.current_page;
+        }
+        let anchor = *self.anchor_unix.get_or_insert(now_unix);
+        let interval =
+            i64::from(interval_seconds.clamp(MIN_CAROUSEL_SECONDS, MAX_CAROUSEL_SECONDS));
+        let elapsed = now_unix.saturating_sub(anchor).max(0);
+        let steps = (elapsed / interval) as usize;
+        self.current_page = (self.base_page + steps) % pages;
+        self.current_page
     }
 }
 
@@ -292,7 +487,7 @@ fn two_significant_digits(value: Decimal) -> String {
     out
 }
 
-fn provider_rank(provider: Provider) -> u8 {
+pub(crate) fn provider_rank(provider: Provider) -> u8 {
     match provider {
         Provider::ClaudeCode => 0,
         Provider::Codex => 1,
@@ -592,6 +787,169 @@ fn unique_pins(pins: &[Provider]) -> Vec<Provider> {
     unique
 }
 
+/// 拖动置顶服务时交换其位置；只接受现有置顶列表中的服务，保持最多两家。
+pub fn reorder_pins(pins: &[Provider], from: Provider, to: Provider) -> Option<Vec<Provider>> {
+    let from_index = pins.iter().position(|provider| *provider == from)?;
+    let to_index = pins.iter().position(|provider| *provider == to)?;
+    if from_index == to_index {
+        return Some(pins.to_vec());
+    }
+    let mut next = pins.to_vec();
+    let moved = next.remove(from_index);
+    next.insert(to_index, moved);
+    Some(next)
+}
+
+fn cell_from_view(provider: Provider, view: &AccountView) -> Cell {
+    Cell {
+        mark: provider_mark(provider).to_owned(),
+        text: view.text.clone(),
+        percent: view.percent,
+        tone: view.tone,
+    }
+}
+
+fn guide_cell(language: Language, zh: &str, en: &str) -> Cell {
+    Cell {
+        mark: GUIDE_MARK.to_owned(),
+        text: crate::settings::localized(language, zh, en),
+        percent: None,
+        tone: Tone::Gray,
+    }
+}
+
+fn build_urgent_cell(
+    urgent: &[&AccountView],
+    views: &[AccountView],
+    labels: &BTreeMap<u64, String>,
+    language: Language,
+) -> Option<Cell> {
+    if urgent.is_empty() {
+        return None;
+    }
+    let cell = if urgent.len() == 1 {
+        let view = urgent[0];
+        let multiple_accounts = views
+            .iter()
+            .filter(|candidate| candidate.provider == view.provider)
+            .count()
+            > 1;
+        let text = if multiple_accounts {
+            labels
+                .get(&view.account_id)
+                .map(|label| {
+                    let rest = view.text.strip_prefix(URGENT_MARK).unwrap_or(&view.text);
+                    format!("{URGENT_MARK}{label} {rest}")
+                })
+                .unwrap_or_else(|| view.text.clone())
+        } else {
+            view.text.clone()
+        };
+        Cell {
+            mark: provider_mark(view.provider).to_owned(),
+            text,
+            percent: view.percent,
+            tone: view.tone,
+        }
+    } else {
+        Cell {
+            mark: URGENT_MARK.to_owned(),
+            text: match language {
+                Language::ZhCn => format!("{} 个告急", urgent.len()),
+                Language::EnUs => format!("{} alerts", urgent.len()),
+            },
+            percent: None,
+            tone: Tone::Red,
+        }
+    };
+    Some(cell)
+}
+
+fn smart_order(
+    services: &[(Provider, AccountView)],
+    pins: &[Provider],
+    active: &[Provider],
+    urgent_first: bool,
+) -> Vec<Provider> {
+    let mut order: Vec<Provider> = Vec::new();
+    for provider in active {
+        if services
+            .iter()
+            .any(|(candidate, view)| candidate == provider && view.state == DataState::Ok)
+            && !order.contains(provider)
+        {
+            order.push(*provider);
+        }
+    }
+    for provider in pins {
+        if !order.contains(provider) {
+            order.push(*provider);
+        }
+    }
+    let mut available: Vec<&(Provider, AccountView)> = services
+        .iter()
+        .filter(|(_, view)| view.state == DataState::Ok)
+        .collect();
+    if urgent_first {
+        available.sort_by_key(|(provider, view)| {
+            (
+                view.rank,
+                view.last_success_unix.unwrap_or(-1).saturating_neg(),
+                provider_rank(*provider),
+            )
+        });
+    } else {
+        // 关闭抢位后不因告急程度重排，只按最近成功时间与服务稳定顺序。
+        available.sort_by_key(|(provider, view)| {
+            (
+                view.last_success_unix.unwrap_or(-1).saturating_neg(),
+                provider_rank(*provider),
+            )
+        });
+    }
+    for (provider, _) in available {
+        if !order.contains(provider) {
+            order.push(*provider);
+        }
+    }
+    let mut fallback: Vec<&(Provider, AccountView)> = services
+        .iter()
+        .filter(|(_, view)| view.state != DataState::Ok)
+        .collect();
+    fallback.sort_by_key(|(provider, view)| (state_rank(view.state), provider_rank(*provider)));
+    for (provider, _) in fallback {
+        if !order.contains(provider) {
+            order.push(*provider);
+        }
+    }
+    order
+}
+
+fn place_order(
+    cells: &mut Vec<Cell>,
+    placed: &mut Vec<Provider>,
+    order: Vec<Provider>,
+    services: &[(Provider, AccountView)],
+    capacity: usize,
+) {
+    for provider in order {
+        if cells.len() >= capacity {
+            break;
+        }
+        if placed.contains(&provider) {
+            continue;
+        }
+        let Some((_, view)) = services
+            .iter()
+            .find(|(candidate, _)| *candidate == provider)
+        else {
+            continue;
+        };
+        placed.push(provider);
+        cells.push(cell_from_view(provider, view));
+    }
+}
+
 /// 生成任务栏摘要。纯函数：同一输入总是得到同一视图，不读取文件或时间。
 pub fn summarize(input: &SummaryInput, preferences: &Preferences) -> Summary {
     summarize_with_context(input, preferences, &BTreeMap::new(), &BTreeMap::new())
@@ -624,6 +982,53 @@ pub fn summarize_with_risk(
     labels: &BTreeMap<u64, String>,
     risk: &BTreeMap<u64, RiskCellOverride>,
 ) -> Summary {
+    summarize_with_risk_at_page_lang(
+        input,
+        preferences,
+        defaults,
+        labels,
+        risk,
+        0,
+        None,
+        Language::ZhCn,
+    )
+    .0
+}
+
+/// 以注入时间生成摘要；轮播页由时间与间隔推导，便于离线复现。
+pub fn summarize_with_risk_at(
+    input: &SummaryInput,
+    preferences: &Preferences,
+    defaults: &BTreeMap<Provider, u64>,
+    labels: &BTreeMap<u64, String>,
+    risk: &BTreeMap<u64, RiskCellOverride>,
+    now_unix: i64,
+) -> Summary {
+    summarize_with_risk_at_page_lang(
+        input,
+        preferences,
+        defaults,
+        labels,
+        risk,
+        now_unix,
+        None,
+        Language::ZhCn,
+    )
+    .0
+}
+
+/// 生成摘要并指定轮播页；返回摘要与轮播总页数。
+#[allow(clippy::too_many_arguments)]
+pub fn summarize_with_risk_at_page_lang(
+    input: &SummaryInput,
+    preferences: &Preferences,
+    defaults: &BTreeMap<Provider, u64>,
+    labels: &BTreeMap<u64, String>,
+    risk: &BTreeMap<u64, RiskCellOverride>,
+    now_unix: i64,
+    carousel_page: Option<usize>,
+    language: Language,
+) -> (Summary, usize) {
     let slots = preferences.slots.clamp(MIN_SLOTS, MAX_SLOTS) as usize;
     let pins = unique_pins(&preferences.pins);
 
@@ -671,138 +1076,226 @@ pub fn summarize_with_risk(
         })
         .collect();
 
-    let mut represented: Vec<Provider> = Vec::new();
-    let mut cells: Vec<Cell> = Vec::new();
+    let all_urgent: Vec<&AccountView> = views.iter().filter(|view| view.is_urgent()).collect();
+    let urgent_cell = preferences
+        .urgent_first
+        .then(|| build_urgent_cell(&all_urgent, &views, labels, language))
+        .flatten();
+    let urgent_providers: Vec<Provider> = unique_providers(
+        &all_urgent
+            .iter()
+            .map(|view| view.provider)
+            .collect::<Vec<_>>(),
+    );
 
-    // 告急优先：先占告急格，并移除已代表的服务。
-    if preferences.urgent_first {
-        let urgent: Vec<&AccountView> = views.iter().filter(|view| view.is_urgent()).collect();
-        if !urgent.is_empty() {
-            for view in &urgent {
-                if !represented.contains(&view.provider) {
-                    represented.push(view.provider);
+    let mut represented: Vec<Provider> = Vec::new();
+    if urgent_cell.is_some() {
+        represented.extend(urgent_providers.iter().copied());
+    }
+    let mut cells: Vec<Cell> = urgent_cell.iter().cloned().collect();
+    let mut placed: Vec<Provider> = represented.clone();
+    let mut pages = 1usize;
+
+    let folded_count = |placed: &[Provider]| {
+        services
+            .iter()
+            .filter(|(provider, _)| !placed.contains(provider))
+            .count()
+    };
+
+    match preferences.mode {
+        SummaryMode::Smart => {
+            let order = smart_order(&services, &pins, &input.active, preferences.urgent_first);
+            place_order(&mut cells, &mut placed, order, &services, slots);
+        }
+        SummaryMode::Active => {
+            let capacity = slots.min(MAX_ACTIVE_SERVICES);
+            let has_active = input.active.iter().any(|provider| {
+                services
+                    .iter()
+                    .any(|(candidate, view)| candidate == provider && view.state == DataState::Ok)
+            });
+            let active: &[Provider] = if has_active { &input.active } else { &[] };
+            let order = smart_order(&services, &pins, active, preferences.urgent_first);
+            place_order(&mut cells, &mut placed, order, &services, capacity);
+        }
+        SummaryMode::Fixed => {
+            let fixed_valid = (MIN_FIXED_SERVICES..=MAX_FIXED_SERVICES)
+                .contains(&preferences.fixed.len())
+                && unique_providers(&preferences.fixed).len() == preferences.fixed.len();
+            let selected_available = preferences
+                .fixed
+                .iter()
+                .filter(|provider| services.iter().any(|(candidate, _)| candidate == *provider))
+                .count();
+            if !fixed_valid || selected_available < MIN_FIXED_SERVICES {
+                let (zh, en) = if preferences.fixed.is_empty() {
+                    (
+                        "固定模式：请在设置中选择 2–4 家服务",
+                        "Fixed: choose 2–4 services in Settings",
+                    )
+                } else {
+                    (
+                        "固定模式：可用服务不足 2 家，请调整选择",
+                        "Fixed: fewer than 2 selected services are available; adjust the selection",
+                    )
+                };
+                cells.push(guide_cell(language, zh, en));
+            } else {
+                let capacity = preferences.fixed.len();
+                let order: Vec<Provider> = preferences
+                    .fixed
+                    .iter()
+                    .copied()
+                    .filter(|provider| services.iter().any(|(candidate, _)| candidate == provider))
+                    .collect();
+                place_order(&mut cells, &mut placed, order, &services, capacity);
+            }
+        }
+        SummaryMode::Quiet => {
+            cells.clear();
+            placed.clear();
+            if urgent_cell.is_some() {
+                cells.extend(urgent_cell.clone());
+                placed.extend(urgent_providers.iter().copied());
+            } else if !services.is_empty() {
+                cells.push(Cell {
+                    mark: QUIET_DOT_MARK.to_owned(),
+                    text: String::new(),
+                    percent: None,
+                    tone: Tone::Gray,
+                });
+            }
+        }
+        SummaryMode::DotMatrix => {
+            // Multiple urgent accounts share one badge. Each remaining service gets a ring.
+            for (provider, view) in &services {
+                if !placed.contains(provider) {
+                    placed.push(*provider);
+                    cells.push(cell_from_view(*provider, view));
                 }
             }
-            let cell = if urgent.len() == 1 {
-                let view = urgent[0];
-                let multiple_accounts = views
+        }
+        SummaryMode::Carousel => {
+            let capacity = slots.min(2);
+            let remaining_capacity = capacity.saturating_sub(usize::from(urgent_cell.is_some()));
+            let is_eligible = |provider: Provider| {
+                services.iter().any(|(candidate, view)| {
+                    *candidate == provider && view.state == DataState::Ok && !view.is_urgent()
+                })
+            };
+            let mut candidates: Vec<Provider> = Vec::new();
+            for provider in &pins {
+                if is_eligible(*provider) && !candidates.contains(provider) {
+                    candidates.push(*provider);
+                }
+            }
+            if preferences.carousel_all {
+                let mut rest: Vec<&(Provider, AccountView)> = services
                     .iter()
-                    .filter(|candidate| candidate.provider == view.provider)
-                    .count()
-                    > 1;
-                let text = if multiple_accounts {
-                    labels
-                        .get(&view.account_id)
-                        .map(|label| {
-                            let rest = view.text.strip_prefix(URGENT_MARK).unwrap_or(&view.text);
-                            format!("{URGENT_MARK}{label} {rest}")
-                        })
-                        .unwrap_or_else(|| view.text.clone())
+                    .filter(|(provider, view)| {
+                        view.state == DataState::Ok
+                            && !view.is_urgent()
+                            && !candidates.contains(provider)
+                    })
+                    .collect();
+                rest.sort_by_key(|(provider, view)| {
+                    (
+                        view.last_success_unix.unwrap_or(-1).saturating_neg(),
+                        provider_rank(*provider),
+                    )
+                });
+                for (provider, _) in rest {
+                    candidates.push(*provider);
+                }
+            }
+            if candidates.is_empty() {
+                if urgent_cell.is_some() {
+                    // 告急格固定，其他候选全部告急时没有可轮换项，保持稳定。
+                } else if services.is_empty() {
+                    cells.clear();
                 } else {
-                    view.text.clone()
-                };
-                Cell {
-                    mark: provider_mark(view.provider).to_owned(),
-                    text,
-                    percent: view.percent,
-                    tone: view.tone,
+                    let (zh, en) = if !preferences.carousel_all && pins.is_empty() {
+                        ("轮播：请先置顶服务", "Carousel: pin a service first")
+                    } else if !preferences.carousel_all {
+                        (
+                            "轮播：置顶服务暂无正常状态",
+                            "Carousel: pinned services have no normal reading",
+                        )
+                    } else {
+                        (
+                            "轮播：暂无状态正常的服务",
+                            "Carousel: no service with a normal reading",
+                        )
+                    };
+                    cells.clear();
+                    placed.clear();
+                    cells.push(guide_cell(language, zh, en));
                 }
             } else {
-                Cell {
-                    mark: URGENT_MARK.to_owned(),
-                    text: format!("{} 个告急", urgent.len()),
-                    percent: None,
-                    tone: Tone::Red,
+                let total = candidates.len();
+                let page_size = remaining_capacity.max(1).min(total);
+                pages = total.div_ceil(page_size).max(1);
+                let interval = i64::from(
+                    preferences
+                        .carousel_seconds
+                        .clamp(MIN_CAROUSEL_SECONDS, MAX_CAROUSEL_SECONDS),
+                );
+                let page = carousel_page.map(|page| page % pages).unwrap_or_else(|| {
+                    ((now_unix.div_euclid(interval)).rem_euclid(pages as i64)) as usize
+                });
+                let start = page * page_size;
+                for provider in candidates.iter().skip(start).take(page_size) {
+                    if cells.len() >= capacity {
+                        break;
+                    }
+                    if placed.contains(provider) {
+                        continue;
+                    }
+                    if let Some((_, view)) =
+                        services.iter().find(|(candidate, _)| candidate == provider)
+                    {
+                        placed.push(*provider);
+                        cells.push(cell_from_view(*provider, view));
+                    }
                 }
-            };
-            cells.push(cell);
+            }
         }
     }
 
-    // 活跃（4.5 预留）> 置顶 > 可用服务 > 未知/过期/失败补位。
-    let mut order: Vec<Provider> = Vec::new();
-    for provider in &input.active {
-        if services
-            .iter()
-            .any(|(candidate, view)| candidate == provider && view.state == DataState::Ok)
-            && !order.contains(provider)
-        {
-            order.push(*provider);
-        }
-    }
-    for provider in &pins {
-        if !order.contains(provider) {
-            order.push(*provider);
-        }
-    }
-    let mut available: Vec<&(Provider, AccountView)> = services
-        .iter()
-        .filter(|(_, view)| view.state == DataState::Ok)
-        .collect();
-    if preferences.urgent_first {
-        available.sort_by_key(|(provider, view)| {
-            (
-                view.rank,
-                view.last_success_unix.unwrap_or(-1).saturating_neg(),
-                provider_rank(*provider),
-            )
-        });
+    let folded = if matches!(preferences.mode, SummaryMode::Quiet) {
+        0
     } else {
-        // 关闭抢位后不因告急程度重排，只按最近成功时间与服务稳定顺序。
-        available.sort_by_key(|(provider, view)| {
-            (
-                view.last_success_unix.unwrap_or(-1).saturating_neg(),
-                provider_rank(*provider),
-            )
-        });
-    }
-    for (provider, _) in &available {
-        if !order.contains(provider) {
-            order.push(*provider);
-        }
-    }
-    let mut fallback: Vec<&(Provider, AccountView)> = services
-        .iter()
-        .filter(|(_, view)| view.state != DataState::Ok)
-        .collect();
-    fallback.sort_by_key(|(provider, view)| (state_rank(view.state), provider_rank(*provider)));
-    for (provider, _) in fallback {
-        if !order.contains(provider) {
-            order.push(*provider);
-        }
-    }
+        folded_count(&placed)
+    };
 
-    let mut placed: Vec<Provider> = represented.clone();
-    for provider in order {
-        if cells.len() >= slots {
-            break;
-        }
-        if placed.contains(&provider) {
-            continue;
-        }
-        let Some((_, view)) = services
-            .iter()
-            .find(|(candidate, _)| *candidate == provider)
-        else {
-            continue;
-        };
-        placed.push(provider);
-        cells.push(Cell {
-            mark: provider_mark(provider).to_owned(),
-            text: view.text.clone(),
-            percent: view.percent,
-            tone: view.tone,
-        });
-    }
+    (
+        Summary {
+            cells,
+            folded,
+            visible: preferences.visible,
+        },
+        pages,
+    )
+}
 
-    let folded = services
-        .iter()
-        .filter(|(provider, _)| !placed.contains(provider))
-        .count();
-
-    Summary {
-        cells,
-        folded,
-        visible: preferences.visible,
-    }
+/// 当前偏好下轮播的总页数；非轮播或候选不足时为 1。
+pub fn carousel_page_count(
+    input: &SummaryInput,
+    preferences: &Preferences,
+    defaults: &BTreeMap<Provider, u64>,
+    labels: &BTreeMap<u64, String>,
+    risk: &BTreeMap<u64, RiskCellOverride>,
+) -> usize {
+    summarize_with_risk_at_page_lang(
+        input,
+        preferences,
+        defaults,
+        labels,
+        risk,
+        0,
+        Some(0),
+        Language::ZhCn,
+    )
+    .1
 }

@@ -7,7 +7,7 @@ use crate::{Action, Detail, Panel};
 use agentmochi_core::{
     model::Provider,
     settings::{Language, localized},
-    summary::{Summary, URGENT_MARK, provider_mark},
+    summary::{GUIDE_MARK, QUIET_DOT_MARK, Summary, URGENT_MARK, provider_mark},
 };
 
 /// 左键或右键指向的摘要元素。
@@ -74,6 +74,9 @@ pub fn row_matches_mark(row: &Detail, mark: &str) -> bool {
 
 /// 摘要格对应的账号行下标。
 pub fn cell_rows(panel: &Panel, mark: &str) -> Vec<usize> {
+    if mark == GUIDE_MARK || mark == QUIET_DOT_MARK {
+        return (0..panel.rows.len()).collect();
+    }
     panel
         .rows
         .iter()
@@ -87,6 +90,9 @@ pub fn cell_rows(panel: &Panel, mark: &str) -> Vec<usize> {
 pub fn shown_providers(panel: &Panel, summary: &Summary) -> Vec<Provider> {
     let mut providers: Vec<Provider> = Vec::new();
     for cell in &summary.cells {
+        if cell.mark == GUIDE_MARK || cell.mark == QUIET_DOT_MARK {
+            continue;
+        }
         let mut add = |provider: Provider| {
             if !providers.contains(&provider) {
                 providers.push(provider);
@@ -164,6 +170,7 @@ pub fn target_view(panel: &Panel, summary: &Summary, target: &Target) -> Option<
     match target {
         Target::None => None,
         Target::Folded => (!rows.is_empty()).then_some(View::Folded),
+        Target::Cell(mark) if mark == GUIDE_MARK || mark == QUIET_DOT_MARK => Some(View::All),
         Target::Cell(mark) => match rows.as_slice() {
             [] => None,
             [single] => panel
@@ -301,6 +308,7 @@ pub fn tooltip_lines_for(
 /// 悬停提示或明细窗的标题。
 pub fn target_title(_panel: &Panel, summary: &Summary, target: &Target) -> String {
     match target {
+        Target::Cell(mark) if mark == QUIET_DOT_MARK => "任务栏摘要".to_owned(),
         Target::Cell(mark) => match summary.cells.iter().find(|cell| cell.mark == *mark) {
             Some(cell) => format!("{} · {}", cell.mark, cell.text),
             None => mark.clone(),
@@ -394,7 +402,7 @@ mod tests {
     use super::*;
     use agentmochi_core::{
         model::Account,
-        summary::{Cell, Summary},
+        summary::{Cell, GUIDE_MARK, QUIET_DOT_MARK, Summary},
     };
 
     fn detail(id: u64, provider: Provider, alias: &str, urgent: bool, confirm: bool) -> Detail {
@@ -704,5 +712,44 @@ mod tests {
         );
         assert_eq!(target_title(&panel, &summary, &Target::Folded), "+2 折叠");
         assert_eq!(target_title(&panel, &summary, &Target::None), "");
+    }
+
+    #[test]
+    fn quiet_dot_and_guide_are_clickable_and_dot_matrix_maps_services() {
+        let panel = panel();
+        let quiet = mk_summary(&[(QUIET_DOT_MARK, "")], 0);
+        assert_eq!(cell_rows(&panel, QUIET_DOT_MARK), vec![0, 1, 2, 3]);
+        assert_eq!(
+            target_view(&panel, &quiet, &Target::Cell(QUIET_DOT_MARK.to_owned())),
+            Some(View::All)
+        );
+        assert_eq!(
+            target_title(&panel, &quiet, &Target::Cell(QUIET_DOT_MARK.to_owned())),
+            "任务栏摘要"
+        );
+        let guide = mk_summary(&[(GUIDE_MARK, "轮播：请先置顶服务")], 4);
+        assert_eq!(
+            target_view(&panel, &guide, &Target::Cell(GUIDE_MARK.to_owned())),
+            Some(View::All)
+        );
+        assert_eq!(
+            target_title(&panel, &guide, &Target::Cell(GUIDE_MARK.to_owned())),
+            "guide · 轮播：请先置顶服务"
+        );
+        // 点阵每个服务环仍按服务标记定位到该服务的全部账号。
+        let dots = mk_summary(&[("DS", "45%"), ("KM", "12%"), ("OR", "未知")], 0);
+        assert_eq!(cell_rows(&panel, "DS"), vec![0, 1]);
+        assert_eq!(
+            target_view(&panel, &dots, &Target::Cell("OR".to_owned())),
+            Some(View::Account(4))
+        );
+        assert_eq!(
+            target_view(&panel, &dots, &Target::Cell("KM".to_owned())),
+            Some(View::Account(3))
+        );
+        assert_eq!(
+            target_view(&panel, &dots, &Target::Cell("DS".to_owned())),
+            Some(View::Provider(Provider::Deepseek))
+        );
     }
 }

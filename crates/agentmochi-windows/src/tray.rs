@@ -45,8 +45,8 @@ use windows_sys::Win32::{
             AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
             DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos,
             GetMessageW, GetWindowLongPtrW, HICON, HMENU, ICONINFO, KillTimer, MB_ICONINFORMATION,
-            MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
-            PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+            MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+            MSG, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
             SetForegroundWindow, SetTimer, SetWindowLongPtrW, TPM_LEFTALIGN, TPM_RETURNCMD,
             TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE,
             WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP,
@@ -75,6 +75,7 @@ const ID_SHOW: u32 = 4;
 const ID_OVERVIEW: u32 = 5;
 const ID_REFRESH_PICK: u32 = 6;
 const ID_SETTINGS: u32 = 7;
+const ID_MODE_BASE: u32 = 200;
 /// 覆盖窗和明细窗投递请求的自定义消息。
 pub(crate) const REQUEST_MESSAGE: u32 = WM_APP + 2;
 
@@ -1011,6 +1012,32 @@ fn show_menu(runtime: &TrayRuntime) {
         append_menu(hmenu, MF_STRING, ID_REFRESH_PICK, model.refresh);
         append_menu(hmenu, MF_STRING, ID_OVERVIEW, model.overview);
         append_menu(hmenu, MF_STRING, ID_SETTINGS, model.settings);
+        let mode_menu = CreatePopupMenu();
+        if !mode_menu.is_null() {
+            for (index, mode) in agentmochi_core::summary::SummaryMode::ALL
+                .into_iter()
+                .enumerate()
+            {
+                let flags = if model.mode == mode {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                append_menu(
+                    mode_menu,
+                    flags,
+                    ID_MODE_BASE + index as u32,
+                    menu::mode_label(language, mode),
+                );
+            }
+            let title = wide(model.mode_title);
+            AppendMenuW(
+                hmenu,
+                MF_POPUP | MF_STRING,
+                mode_menu as usize,
+                title.as_ptr(),
+            );
+        }
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
         append_menu(hmenu, MF_STRING, ID_ABOUT, model.about);
         let flags = if model.autostart_checked {
@@ -1063,6 +1090,15 @@ fn show_menu(runtime: &TrayRuntime) {
         ID_EXIT => {
             runtime.exit_code.set(0);
             request_destroy(runtime);
+        }
+        command
+            if command >= ID_MODE_BASE
+                && command
+                    < ID_MODE_BASE + agentmochi_core::summary::SummaryMode::ALL.len() as u32 =>
+        {
+            let mode =
+                agentmochi_core::summary::SummaryMode::ALL[(command - ID_MODE_BASE) as usize];
+            post_request(hwnd, &runtime.requests, Request::Action(Action::Mode(mode)));
         }
         _ => {}
     }

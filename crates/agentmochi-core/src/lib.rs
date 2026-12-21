@@ -1,5 +1,6 @@
 //! Local account, quota and settings contracts.
 pub mod accounts;
+pub mod activity;
 pub mod alerts;
 pub mod config;
 #[cfg(windows)]

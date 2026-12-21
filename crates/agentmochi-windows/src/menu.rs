@@ -8,7 +8,7 @@ use crate::{
 use agentmochi_core::{
     model::Provider,
     settings::Language,
-    summary::{MAX_PINS, Summary, URGENT_MARK, provider_mark},
+    summary::{MAX_PINS, Summary, SummaryMode, URGENT_MARK, provider_mark},
 };
 
 pub const ABOUT_LABEL: &str = "关于 AgentMochi";
@@ -22,6 +22,33 @@ pub const SLOTS_TWO_LABEL: &str = "智能模式：2 格";
 pub const SLOTS_THREE_LABEL: &str = "智能模式：3 格";
 pub const URGENT_FIRST_LABEL: &str = "告急优先";
 pub const SETTINGS_LABEL: &str = "设置…";
+pub const MODE_TITLE_ZH: &str = "显示模式";
+pub const MODE_TITLE_EN: &str = "Display mode";
+
+pub fn mode_title(language: Language) -> &'static str {
+    if language.is_en() {
+        MODE_TITLE_EN
+    } else {
+        MODE_TITLE_ZH
+    }
+}
+
+pub fn mode_label(language: Language, mode: SummaryMode) -> &'static str {
+    match (language.is_en(), mode) {
+        (false, SummaryMode::Smart) => "智能",
+        (false, SummaryMode::Quiet) => "安静",
+        (false, SummaryMode::Fixed) => "固定",
+        (false, SummaryMode::DotMatrix) => "点阵",
+        (false, SummaryMode::Carousel) => "轮播",
+        (false, SummaryMode::Active) => "活跃",
+        (true, SummaryMode::Smart) => "Smart",
+        (true, SummaryMode::Quiet) => "Quiet",
+        (true, SummaryMode::Fixed) => "Fixed",
+        (true, SummaryMode::DotMatrix) => "Dot matrix",
+        (true, SummaryMode::Carousel) => "Carousel",
+        (true, SummaryMode::Active) => "Active",
+    }
+}
 
 /// 菜单文本把 `&` 转义为 `&&`，避免账号别名被 Win32 当成加速键前缀。
 pub fn escape_menu_label(text: &str) -> String {
@@ -38,6 +65,8 @@ pub struct TrayMenuModel {
     pub autostart_label: String,
     pub autostart_checked: bool,
     pub settings: &'static str,
+    pub mode: SummaryMode,
+    pub mode_title: &'static str,
     pub exit: &'static str,
 }
 
@@ -122,6 +151,8 @@ pub fn model_for(view: &AutostartView, panel: &Panel, language: Language) -> Tra
         } else {
             SETTINGS_LABEL
         },
+        mode: panel.preferences.mode,
+        mode_title: mode_title(language),
         exit: if english { "Exit" } else { EXIT_LABEL },
     }
 }
@@ -138,6 +169,8 @@ pub struct ContextMenuModel {
     pub pin_enabled: bool,
     pub slots: u8,
     pub urgent_first: bool,
+    pub mode: SummaryMode,
+    pub mode_title: &'static str,
     pub hide: &'static str,
     pub overview: &'static str,
     pub settings: &'static str,
@@ -215,6 +248,8 @@ pub fn context_for(
         pin_enabled: enabled,
         slots: panel.preferences.slots,
         urgent_first: panel.preferences.urgent_first,
+        mode: panel.preferences.mode,
+        mode_title: mode_title(language),
         hide: if english {
             "Hide taskbar summary"
         } else {
@@ -236,6 +271,7 @@ pub enum ContextCommand {
     Pin,
     Slots(u8),
     Urgent(bool),
+    Mode(SummaryMode),
     Hide,
     Overview,
     Settings,
@@ -261,6 +297,9 @@ impl ContextMenuModel {
             ))),
             ContextCommand::Urgent(enabled) => {
                 Some(interact::Request::Action(crate::Action::Urgent(enabled)))
+            }
+            ContextCommand::Mode(mode) => {
+                Some(interact::Request::Action(crate::Action::Mode(mode)))
             }
             ContextCommand::Hide => Some(interact::Request::Action(crate::Action::Visible(false))),
             ContextCommand::Overview => Some(interact::Request::Open(View::All)),
@@ -307,6 +346,7 @@ mod tests {
                 slots,
                 pins,
                 urgent_first: true,
+                ..Preferences::default()
             },
             rows: vec![
                 detail(1, Provider::Deepseek, "个人", false, true),
@@ -562,6 +602,40 @@ mod tests {
         assert_eq!(
             ctx.request(ContextCommand::Settings),
             Some(interact::Request::OpenSettings)
+        );
+        assert_eq!(ctx.mode_title, "Display mode");
+        assert_eq!(mode_label(Language::EnUs, SummaryMode::Quiet), "Quiet");
+        assert_eq!(
+            ctx.request(ContextCommand::Mode(SummaryMode::Carousel)),
+            Some(interact::Request::Action(crate::Action::Mode(
+                SummaryMode::Carousel
+            )))
+        );
+    }
+
+    #[test]
+    fn context_menu_switches_all_six_modes_without_touching_pins() {
+        let mut p = panel(vec![Provider::Deepseek, Provider::Kimi], 3, true);
+        p.preferences.mode = SummaryMode::Carousel;
+        let summary = summary(&[("DS", "45%")], 0);
+        let menu = context(&Target::Cell("DS".to_owned()), &p, &summary);
+        assert_eq!(menu.mode, SummaryMode::Carousel);
+        assert_eq!(menu.mode_title, "显示模式");
+        assert!(menu.pin_checked);
+        for mode in SummaryMode::ALL {
+            assert_eq!(
+                menu.request(ContextCommand::Mode(mode)),
+                Some(interact::Request::Action(crate::Action::Mode(mode)))
+            );
+            assert!(!mode_label(Language::ZhCn, mode).is_empty());
+            assert!(!mode_label(Language::EnUs, mode).is_empty());
+        }
+        // 切换模式请求只带模式，不清空置顶或授权。
+        assert_eq!(
+            menu.request(ContextCommand::Mode(SummaryMode::Quiet)),
+            Some(interact::Request::Action(crate::Action::Mode(
+                SummaryMode::Quiet
+            )))
         );
     }
 }

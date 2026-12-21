@@ -266,3 +266,25 @@ cargo test --workspace --locked --offline
 - `crates/agentmochi-adapters/src/transport.rs`：仅 GLM 原始授权、其他地址 Bearer、敏感头与注入拒绝。
 - `crates/agentmochi-cli/tests/refresh_status.rs`：刷新成功→失败→`status`→恢复、401 `needs_auth`、取消不写、配置变动不误发、锁串行化、缓存严格校验、Codex 不缓存、Claude 实时重读、只读 `status`。
 - `crates/agentmochi-cli/tests/cli_commands.rs`：`providers` 九家、`add-key` 拒绝规则、空/损坏配置、退出码 0/1/2、标准输出单一 JSON 与诊断仅写标准错误。
+
+## 11. 任务栏模式与活跃检测（v0.0.13）
+
+任务栏偏好仍保存在独立的 `%APPDATA%\AgentMochi\summary.json`，不联网、不读取凭据。`summary` 命令在 v0.0.8 的 `show`、`hide`、`slots`、`pins`、`urgent` 基础上增加：
+
+```powershell
+agentmochi summary mode smart|quiet|fixed|dots|carousel|active
+agentmochi summary fixed deepseek kimi glm openrouter   # 2–4 家；不带参数清空
+agentmochi summary carousel pinned|all
+agentmochi summary carousel interval 10                # 3–60 秒，默认 10
+agentmochi summary active-window 180                    # 1–86400 秒，默认 180
+agentmochi summary activity authorize deepseek "C:\fictional\deepseek.log"
+agentmochi summary activity status [--json]
+agentmochi summary activity revoke deepseek
+```
+
+- `fixed` 独立保存 2–4 家服务和顺序，不占用两家置顶上限；`pins` 仍最多两家。切换模式不清空置顶、固定选择或账号授权。
+- 轮播默认仅选置顶的正常服务，`carousel all` 才包含全部正常服务；间隔只接受 3–60 秒，拒绝 2 或 61 等越界值并保留上次设置。
+- 活跃检测日志授权只接受已存在本地文件的绝对路径；只读取文件元数据（修改时间），禁止读取正文、扫描目录或读取命令行/会话。撤销授权或禁用账号会立即清除相应活跃状态。
+- 日志路径与授权保存在 `activity_sources.json`，活跃状态保存在 `activity_state.json`（只含服务/账号/指标键与时间，不含路径），两者均不进入 `settings export`、设置 JSON 或诊断日志。状态损坏时安全降级为无活跃来源，不覆盖损坏文件。
+- `settings set` 同步支持 `summary-mode`、`fixed`、`carousel`/`carousel-scope`、`carousel-interval`、`active-window`；`settings show --json` 与导入导出包含对应摘要偏好字段，旧导出缺字段时按智能模式与默认值导入。
+- 相关离线测试：`crates/agentmochi-core/src/activity.rs`、`crates/agentmochi-core/tests/summary.rs`、`crates/agentmochi-cli/tests/summary_modes_activity.rs`。真实桌面点击、拖动、缩放与日志文件权限仍按[交接报告](agent/handoff-v0.0.13.md)复验。

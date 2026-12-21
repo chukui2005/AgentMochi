@@ -68,7 +68,7 @@ use agentmochi_core::{
     alerts::EventKind,
     model::{Account, Provider},
     settings::{Language, Settings, SettingsForm},
-    summary::{Preferences, Summary},
+    summary::{Preferences, Summary, SummaryMode},
 };
 
 /// An immutable local snapshot shared by hit testing, hover and details.
@@ -115,8 +115,13 @@ pub fn event_shows_character(kind: EventKind) -> bool {
 pub enum Action {
     Refresh(Account),
     Pin(Provider, bool),
+    /// 拖动置顶格后保存新的置顶顺序（只含现有置顶服务）。
+    ReorderPins(Vec<Provider>),
     Slots(u8),
     Urgent(bool),
+    Mode(SummaryMode),
+    /// 悬停轮播暂停/移开后重新计时。
+    CarouselPause(bool),
     Visible(bool),
     SelectViewAccount(Account),
     ApplySettings(Box<SettingsForm>),

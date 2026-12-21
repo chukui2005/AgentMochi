@@ -15,6 +15,20 @@ pub enum Provider {
     Openrouter,
 }
 
+impl Provider {
+    pub const ALL: [Provider; 9] = [
+        Provider::ClaudeCode,
+        Provider::Codex,
+        Provider::Cursor,
+        Provider::GithubCopilot,
+        Provider::Deepseek,
+        Provider::Kimi,
+        Provider::Glm,
+        Provider::Siliconflow,
+        Provider::Openrouter,
+    ];
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Account {

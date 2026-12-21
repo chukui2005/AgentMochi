@@ -12,7 +12,7 @@
 
 - 界面语言：简体中文 / English。菜单、设置窗口、明细标签和明细文本使用所选语言；已打开的设置窗口重新打开后刷新全部标签。
 - 登录自启：设置窗口与托盘菜单都读写当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `AgentMochi` 值；同名外来值不覆盖、不删除。导出/导入不会修改系统登录自启。
-- 显示：任务栏摘要显示/隐藏、2 或 3 格、告急优先。本版只提供智能模式，其他模式不伪装为可用入口。
+- 显示：任务栏摘要显示/隐藏、六种显示模式（智能、安静、固定、点阵、轮播、活跃）、智能模式 2 或 3 格、告急优先、固定模式独立 2–4 家服务及顺序、轮播范围（仅置顶/全部正常服务）与间隔（3–60 秒，默认 10 秒）、活跃过期窗口（默认 180 秒）。切换模式不清空置顶或账号授权。
 - 刷新：`refresh_seconds` 写入 `config.json`，作用于已授权的后台采集与过期判断；不会授予后台监控权限。
 - 提醒：警告/紧急百分比阈值（默认 20%/5%，紧急不得高于警告）、同级冷却（默认 30 分钟）、免打扰时段、Toast 与 AI 娘提醒开关。金额阈值按币种另存。提醒与角色在 0.0.12 接入，本版只持久化并校验。
 - [AI 娘形象](ai-characters.md)按服务分别绑定，账号标签随事件显示；聚合平台不冒充具体模型。只有额度首次进入预警或风险升级（含预测慌张）时才在屏幕右下角工作区短暂显示对应 AI 娘；恢复与普通查询错误更新摘要/明细（Toast 渠道独立开关），不弹角色。首次采样只建基线，连续同级读数不重复；同级默认冷却 30 分钟、升级立即提示，全屏/勿扰/静音/自定义时段禁止弹出且不补发，网络恢复不代表额度恢复。角色播放 5 秒后完全隐藏并释放资源、不抢焦点、不保留静帧或待机循环；旧 `character_resident` 配置仅兼容读取并规范为 `false`，设置窗口与 CLI 不提供常驻入口。v0.0.12 已接入按服务的临时原创占位素材，最终原画与动画待设计阶段定稿，外部皮肤包及编辑能力属于 5.6，见[角色接入实现](characters.md)。
@@ -36,6 +36,11 @@ agentmochi settings set history-retention 30
 agentmochi settings set quiet-hours 22:00-07:00
 agentmochi settings set quiet-hours off
 agentmochi settings set currency-threshold CNY 5 1
+agentmochi settings set summary-mode carousel
+agentmochi settings set fixed deepseek kimi glm
+agentmochi settings set carousel-scope all
+agentmochi settings set carousel-interval 10
+agentmochi settings set active-window 180
 agentmochi settings cleanup
 ```
 
@@ -48,9 +53,11 @@ agentmochi settings export D:\backup\agentmochi-export.json
 agentmochi settings import D:\backup\agentmochi-export.json
 ```
 
-导出使用版本号 `schema_version: 1` 与固定字段白名单，只包含：语言、提醒设置、内置皮肤选择、历史保留期、刷新间隔、摘要显示偏好，以及账号的服务和别名。明确排除密钥、DPAPI 密文、本地路径、请求头、授权信息、账号 ID、默认账号绑定、启用状态与后台监控授权。导入前完整校验版本、格式、字段与数值；坏文件、版本不兼容或校验失败时不修改任何本地数据。
+导出使用版本号 `schema_version: 1` 与固定字段白名单，只包含：语言、提醒设置、内置皮肤选择、历史保留期、刷新间隔、摘要显示偏好（含六模式、固定服务、轮播范围/间隔、活跃窗口），以及账号的服务和别名。明确排除密钥、DPAPI 密文、本地路径、请求头、授权信息（包括活跃检测日志路径与授权）、账号 ID、默认账号绑定、启用状态与后台监控授权。导入前完整校验版本、格式、字段与数值；坏文件、版本不兼容或校验失败时不修改任何本地数据。旧版导出缺少新模式字段时按智能模式与默认轮播/活跃窗口导入。
 
 导入只新增当前不存在的「服务 + 别名」账号，这些账号固定为禁用状态、分配新的本地 ID，不会复制凭据、后台授权、调度、历史或缓存，也不会修改已有账号、默认账号绑定或系统登录自启。导入后的设置与摘要偏好写入失败时会回滚原配置、设置和摘要文件。
+
+活跃检测的日志授权入口在命令行：`agentmochi summary activity authorize <服务> <绝对路径>`、`revoke <服务>`、`status [--json]`。授权只检查文件修改时间，不读取正文、不扫描目录；路径与授权不进入导出包或诊断日志，撤销授权或禁用账号会立即清除相应活跃状态。详见[任务栏摘要](summary.md)。
 
 ## 多账号管理
 
@@ -74,10 +81,10 @@ agentmochi history clear 7
 
 ## 本地文件变化
 
-新增 `settings.json`（及 `settings.json.bak`、`settings.lock`）与 `account_ids.json`（及 `account_ids.lock`）。`summary.json` 保持原格式兼容；`config.json` 仍为 v1。设置与账号文件均使用同目录临时文件原子替换，不保存密钥或凭据。
+新增 `settings.json`（及 `settings.json.bak`、`settings.lock`）与 `account_ids.json`（及 `account_ids.lock`）。v0.0.13 起 `summary.json` 增加模式、固定服务、轮播范围/间隔和活跃窗口字段，旧文件缺字段时保留原设置并使用智能模式；新增 `activity_sources.json`（本地日志授权路径，禁止导出/诊断）、`activity_state.json`（仅服务/账号/指标键与时间，不含路径）与 `activity.lock`。`config.json` 仍为 v1。设置、账号与活跃文件均使用同目录临时文件原子替换，不保存密钥或凭据。
 
 ## 未验证与限制
 
 - 真实账户对账仍见[核验表](providers.md)；本版离线测试使用临时目录与虚构数据。
 - 登录自启仅通过假注册表单元测试和托盘菜单既有路径验证；人工验证应在一次性测试账户进行，不修改真实自启项。
-- 提醒与 AI 娘角色已在 0.0.12 接入（[风险与提醒](alerts.md)）；最终角色美术待定稿，外部皮肤包、其他显示模式与仪表盘留待 5.6 及后续版本。
+- 提醒与 AI 娘角色已在 0.0.12 接入（[风险与提醒](alerts.md)）；最终角色美术待定稿，外部皮肤包与仪表盘留待后续版本。v0.0.13 已提供六种任务栏显示模式与活跃检测；真实桌面点击、缩放和拖动仍需按[交接报告](agent/handoff-v0.0.13.md)在 Windows 实机复验。

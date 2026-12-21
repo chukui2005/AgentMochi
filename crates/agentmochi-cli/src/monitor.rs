@@ -11,7 +11,7 @@ use agentmochi_core::{
     model::{Account, Provider},
     scheduler::{AccountSchedule, AttemptOutcome},
     settings::{Settings, SettingsStore, localized},
-    summary::{MAX_PINS, MAX_SLOTS, MIN_SLOTS, Summary},
+    summary::{CarouselClock, MAX_PINS, MAX_SLOTS, MIN_SLOTS, Summary},
 };
 use agentmochi_windows::{Action, Panel, UiEvent};
 use std::{
@@ -711,6 +711,7 @@ pub struct MonitorService {
     settings: Arc<RwLock<Settings>>,
     refresh_seconds: Arc<RwLock<u32>>,
     events: Arc<Mutex<Vec<UiEvent>>>,
+    carousel: Option<Sender<(bool, i64)>>,
 }
 
 /// 摘要后台只读本地文件，按固定间隔刷新，退出时由通道立即唤醒。
@@ -751,6 +752,7 @@ impl MonitorService {
             settings: Arc::new(RwLock::new(Settings::default())),
             refresh_seconds: Arc::new(RwLock::new(180)),
             events: Arc::new(Mutex::new(Vec::new())),
+            carousel: None,
         }
     }
 
@@ -765,12 +767,15 @@ impl MonitorService {
         let notice = Arc::clone(&self.notice);
         let settings_slot = Arc::clone(&self.settings);
         let refresh_slot = Arc::clone(&self.refresh_seconds);
+        let (pause_tx, pause_rx) = std::sync::mpsc::channel();
+        self.carousel = Some(pause_tx);
         let (wake_tx, wake_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         self.summary_wake = Some(wake_tx);
         self.summary_done = Some(done_rx);
         self.summary_handle = Some(std::thread::spawn(move || {
             let _ = crate::settings::cleanup_history(&root, crate::quota::now_unix());
+            let mut clock = CarouselClock::new();
             loop {
                 let text = match notice.lock() {
                     Ok(guard) => guard.clone(),
@@ -785,12 +790,23 @@ impl MonitorService {
                     Ok(mut slot) => *slot = refresh_seconds,
                     Err(poisoned) => *poisoned.into_inner() = refresh_seconds,
                 }
-                let next = crate::panel::build_panel_with_settings(
-                    &root,
-                    crate::quota::now_unix(),
-                    &text,
-                    &settings,
-                );
+                let next = {
+                    // Keep disk I/O and clock ownership off the window thread.
+                    for (paused, now) in pause_rx.try_iter() {
+                        if paused {
+                            clock.pause();
+                        } else {
+                            clock.resume(now);
+                        }
+                    }
+                    crate::panel::build_panel_with_clock(
+                        &root,
+                        crate::quota::now_unix(),
+                        &text,
+                        &settings,
+                        &mut clock,
+                    )
+                };
                 match settings_slot.write() {
                     Ok(mut slot) => *slot = settings,
                     Err(poisoned) => *poisoned.into_inner() = settings,
@@ -1109,6 +1125,18 @@ fn apply_setting(root: &Path, action: Action) -> String {
                 format!("{segment} 未置顶")
             }
         }
+        Action::ReorderPins(order) => {
+            let unique = order.iter().enumerate().all(|(index, provider)| {
+                preferences.pins.contains(provider) && !order[..index].contains(provider)
+            });
+            if order.len() != preferences.pins.len() || !unique {
+                "置顶顺序无效，未更改".to_owned()
+            } else {
+                changed = preferences.pins != order;
+                preferences.pins = order;
+                "已调整置顶顺序".to_owned()
+            }
+        }
         Action::Slots(slots) => {
             if (MIN_SLOTS..=MAX_SLOTS).contains(&slots) {
                 changed = preferences.slots != slots;
@@ -1135,6 +1163,11 @@ fn apply_setting(root: &Path, action: Action) -> String {
             } else {
                 "任务栏摘要已隐藏".to_owned()
             }
+        }
+        Action::Mode(mode) => {
+            changed = preferences.mode != mode;
+            preferences.mode = mode;
+            format!("任务栏显示模式已切换为 {}", mode.code())
         }
         Action::SelectViewAccount(account) => {
             let store = ConfigStore::new(root);
@@ -1195,6 +1228,7 @@ fn apply_setting(root: &Path, action: Action) -> String {
             }
             return "无法写入本地提醒状态".to_owned();
         }
+        Action::CarouselPause(_) => return String::new(),
         Action::Refresh(_) => return String::new(),
     };
     if changed && crate::summary::save_preferences(root, &preferences).is_err() {
@@ -1243,6 +1277,19 @@ impl agentmochi_windows::TrayBackground for MonitorService {
 
     /// 非阻塞入队；重复刷新与队列满时返回 false 并给出简明提示。
     fn dispatch(&self, action: Action) -> bool {
+        if let Action::CarouselPause(paused) = action {
+            if !self
+                .carousel
+                .as_ref()
+                .is_some_and(|tx| tx.send((paused, crate::quota::now_unix())).is_ok())
+            {
+                return false;
+            }
+            if let Some(wake) = &self.summary_wake {
+                let _ = wake.send(());
+            }
+            return true;
+        }
         if let Action::Refresh(account) = &action {
             let Some(tx) = self.action_tx.as_ref() else {
                 return false;

@@ -64,6 +64,13 @@ const USAGE: &str = "AgentMochi • Windows
   agentmochi summary slots <2|3>
   agentmochi summary pins [服务名...最多 2 个]
   agentmochi summary urgent <on|off>
+  agentmochi summary mode <smart|quiet|fixed|dots|carousel|active>
+  agentmochi summary fixed [服务名...2–4 个]
+  agentmochi summary carousel <pinned|all|interval 3–60>
+  agentmochi summary active-window <1–86400 秒>
+  agentmochi summary activity authorize <服务名> <日志文件绝对路径>
+  agentmochi summary activity revoke <服务名>
+  agentmochi summary activity status [--json]
 providers 列出九家服务及支持范围，不需要本地配置。
 add-key 仅支持 DeepSeek、Kimi、OpenRouter、智谱 GLM 的已启用账号，复用 credential set 的
 DPAPI 保存流程；密钥只在交互终端隐藏输入，不接受命令行或管道传入。
@@ -86,8 +93,11 @@ monitor disable 撤销授权，monitor list 查看授权与调度；未授权账
 已授权账号按配置间隔采集，429 等待按账号持久化且不能由手动刷新绕过。
 tray 启动通知区域托盘入口并在单实例成功后运行已授权账号的后台调度；未授权账号不读取
 凭据、不联网，已授权账号按配置间隔采集。
-summary 独立保存任务栏偏好，默认可见、三格抢位、告急优先；只读写本地 summary.json，
-不读取凭据、不联网，也不展示别名或密钥；pins 不带服务名时清空置顶，服务名见 providers。
+summary 独立保存任务栏偏好，默认可见、智能模式、三格抢位、告急优先；支持智能、安静、固定、
+点阵、轮播和活跃六种模式；只读写本地 summary.json，不读取凭据、不联网，也不展示别名或密钥；
+pins 不带服务名时清空置顶，fixed 独立保存 2–4 家固定服务；服务名见 providers。
+activity authorize 只记录明确授权的本地日志文件路径并仅检查修改时间，不读取正文、不扫描目录；
+撤销授权或禁用账号会立即清除相应活跃状态；授权与路径不进入导出包或诊断日志。
 settings 保存中英文、提醒阈值、皮肤选择、历史保留期等本地偏好，并导入导出无凭据配置；
 导入不会复制凭据、授权、本地路径或登录自启，也不会启用账号。
 account 管理本地账号：添加分配永不复用的新 ID，启用默认不授予后台监控；disable 撤销

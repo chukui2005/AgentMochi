@@ -13,8 +13,8 @@ use agentmochi_core::{
     model::{Account, Provider},
     settings::{Language, Settings, SettingsStore, localized},
     summary::{
-        AccountObservation, DataState, MAX_SLOTS, Preferences, Summary, SummaryInput, URGENT_MARK,
-        summarize, summarize_with_risk,
+        AccountObservation, CarouselClock, DataState, MAX_SLOTS, Preferences, Summary,
+        SummaryInput, SummaryMode, URGENT_MARK, summarize, summarize_with_risk_at_page_lang,
     },
 };
 use agentmochi_windows::{Detail, Panel};
@@ -27,7 +27,8 @@ use crate::{
     query::key_plan,
     report::{CliMetric, SafeMetric},
     summary::{
-        LocalAccount, LocalData, load_preferences, local_accounts, summary_input_from_locals,
+        LocalAccount, LocalData, load_preferences, local_accounts,
+        summary_input_from_locals_with_active,
     },
 };
 
@@ -43,6 +44,39 @@ pub fn build_panel_with_settings(
     notice: &str,
     settings: &Settings,
 ) -> Panel {
+    build_panel_internal(root, now_unix, notice, settings, None, None).0
+}
+
+/// 指定轮播页生成面板；用于测试和可注入时间验证。
+pub fn build_panel_with_settings_and_page(
+    root: &Path,
+    now_unix: i64,
+    notice: &str,
+    settings: &Settings,
+    carousel_page: Option<usize>,
+) -> Panel {
+    build_panel_internal(root, now_unix, notice, settings, carousel_page, None).0
+}
+
+/// 托盘后台使用轮播时钟生成面板：悬停暂停，移开后重新计满间隔。
+pub fn build_panel_with_clock(
+    root: &Path,
+    now_unix: i64,
+    notice: &str,
+    settings: &Settings,
+    clock: &mut CarouselClock,
+) -> Panel {
+    build_panel_internal(root, now_unix, notice, settings, None, Some(clock)).0
+}
+
+fn build_panel_internal(
+    root: &Path,
+    now_unix: i64,
+    notice: &str,
+    settings: &Settings,
+    explicit_page: Option<usize>,
+    clock: Option<&mut CarouselClock>,
+) -> (Panel, usize) {
     let preferences = load_preferences(root);
     let store = ConfigStore::new(root);
     let config = store.load().ok();
@@ -50,28 +84,65 @@ pub fn build_panel_with_settings(
         .as_ref()
         .map(|config| local_accounts(root, config, now_unix))
         .unwrap_or_default();
+    let active = config
+        .as_ref()
+        .map(|config| {
+            crate::activity::update_activity(root, config, &locals, &preferences, now_unix)
+        })
+        .unwrap_or_default();
     let risks = config
         .as_ref()
         .map(|config| risk::assess_locals(root, config, &locals, settings, now_unix))
         .unwrap_or_default();
-    let summary = if preferences.visible {
+    let (summary, pages) = if preferences.visible {
         let overrides = risk::summary_overrides(&risks);
         let labels: std::collections::BTreeMap<u64, String> = locals
             .iter()
             .map(|local| (local.account.id, local.account.alias.clone()))
             .collect();
-        summarize_with_risk(
-            &summary_input_from_locals(&locals),
+        let input = summary_input_from_locals_with_active(&locals, active);
+        let (mut summary, pages) = summarize_with_risk_at_page_lang(
+            &input,
             &preferences,
             &settings.default_map(),
             &labels,
             &overrides,
-        )
-    } else {
-        Summary {
-            visible: false,
-            ..Summary::default()
+            now_unix,
+            explicit_page,
+            settings.language,
+        );
+        if explicit_page.is_none()
+            && let Some(clock) = clock
+        {
+            if preferences.mode == SummaryMode::Carousel && pages > 1 {
+                let page = clock.page(now_unix, preferences.carousel_seconds, pages);
+                summary = summarize_with_risk_at_page_lang(
+                    &input,
+                    &preferences,
+                    &settings.default_map(),
+                    &labels,
+                    &overrides,
+                    now_unix,
+                    Some(page),
+                    settings.language,
+                )
+                .0;
+            } else if preferences.mode != SummaryMode::Carousel || pages <= 1 {
+                clock.reset();
+            }
         }
+        (summary, pages)
+    } else {
+        if let Some(clock) = clock {
+            clock.reset();
+        }
+        (
+            Summary {
+                visible: false,
+                ..Summary::default()
+            },
+            1,
+        )
     };
     let rows = locals
         .iter()
@@ -85,13 +156,16 @@ pub fn build_panel_with_settings(
             )
         })
         .collect();
-    Panel {
-        summary,
-        preferences,
-        rows,
-        notice: notice.to_owned(),
-        language: settings.language,
-    }
+    (
+        Panel {
+            summary,
+            preferences,
+            rows,
+            notice: notice.to_owned(),
+            language: settings.language,
+        },
+        pages,
+    )
 }
 
 /// 复用 core 的单账号告急判断：只看该账号自己的观测与告急标记。
@@ -105,6 +179,7 @@ pub fn is_urgent(observation: &AccountObservation) -> bool {
         slots: MAX_SLOTS,
         pins: Vec::new(),
         urgent_first: false,
+        ..Preferences::default()
     };
     summarize(&input, &preferences)
         .cells

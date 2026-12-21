@@ -11,7 +11,9 @@ use crate::settings::{
     AlertSettings, Language, MAX_REFRESH_SECONDS, MIN_REFRESH_SECONDS, SETTINGS_SCHEMA_VERSION,
     Settings, SkinChoice,
 };
-use crate::summary::{MAX_PINS, MAX_SLOTS, MIN_SLOTS, Preferences};
+use crate::summary::{
+    DEFAULT_ACTIVE_WINDOW_SECONDS, DEFAULT_CAROUSEL_SECONDS, Preferences, SummaryMode,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -38,6 +40,32 @@ pub struct ExportSummary {
     pub slots: u8,
     pub pins: Vec<Provider>,
     pub urgent_first: bool,
+    #[serde(default)]
+    pub mode: SummaryMode,
+    #[serde(default, alias = "fixed_services")]
+    pub fixed: Vec<Provider>,
+    #[serde(default, alias = "carousel_include_all")]
+    pub carousel_all: bool,
+    #[serde(
+        default = "default_carousel_seconds",
+        alias = "carousel_interval",
+        alias = "carousel_interval_seconds"
+    )]
+    pub carousel_seconds: u32,
+    #[serde(
+        default = "default_active_window_seconds",
+        alias = "activity_window_seconds",
+        alias = "active_window"
+    )]
+    pub active_window_seconds: u32,
+}
+
+fn default_carousel_seconds() -> u32 {
+    DEFAULT_CAROUSEL_SECONDS
+}
+
+fn default_active_window_seconds() -> u32 {
+    DEFAULT_ACTIVE_WINDOW_SECONDS
 }
 
 /// 账号只导出服务与别名，不导出 ID、启用状态、凭据或授权。
@@ -81,6 +109,11 @@ impl ExportBundle {
                 slots: preferences.slots,
                 pins: preferences.pins.clone(),
                 urgent_first: preferences.urgent_first,
+                mode: preferences.mode,
+                fixed: preferences.fixed.clone(),
+                carousel_all: preferences.carousel_all,
+                carousel_seconds: preferences.carousel_seconds,
+                active_window_seconds: preferences.active_window_seconds,
             },
             accounts: config
                 .accounts
@@ -181,15 +214,18 @@ fn validate_bundle(bundle: ExportBundle) -> Result<ImportPlan, ImportError> {
     }
     // 旧版 resident 字段兼容读取，但导入后不得使角色常驻。
     settings.alerts.character_resident = false;
-    if !(MIN_SLOTS..=MAX_SLOTS).contains(&bundle.summary.slots)
-        || bundle.summary.pins.len() > MAX_PINS
-        || bundle
-            .summary
-            .pins
-            .iter()
-            .enumerate()
-            .any(|(index, provider)| bundle.summary.pins[..index].contains(provider))
-    {
+    let preferences = Preferences {
+        visible: bundle.summary.visible,
+        slots: bundle.summary.slots,
+        pins: bundle.summary.pins.clone(),
+        urgent_first: bundle.summary.urgent_first,
+        mode: bundle.summary.mode,
+        fixed: bundle.summary.fixed.clone(),
+        carousel_all: bundle.summary.carousel_all,
+        carousel_seconds: bundle.summary.carousel_seconds,
+        active_window_seconds: bundle.summary.active_window_seconds,
+    };
+    if !preferences.validate() {
         return Err(ImportError::InvalidSettings);
     }
     if bundle.accounts.len() > MAX_ACCOUNTS {
@@ -217,12 +253,7 @@ fn validate_bundle(bundle: ExportBundle) -> Result<ImportPlan, ImportError> {
     Ok(ImportPlan {
         refresh_seconds: bundle.settings.refresh_seconds,
         settings,
-        preferences: Preferences {
-            visible: bundle.summary.visible,
-            slots: bundle.summary.slots,
-            pins: bundle.summary.pins,
-            urgent_first: bundle.summary.urgent_first,
-        },
+        preferences,
         accounts,
     })
 }

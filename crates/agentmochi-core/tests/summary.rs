@@ -3,9 +3,10 @@
 use agentmochi_core::{
     model::Provider,
     summary::{
-        AUTH_REQUIRED_TEXT, AccountObservation, Cell, DataState, Preferences, Summary,
-        SummaryInput, Tone, Urgency, Value, format_amount, format_percent, provider_mark,
-        summarize, summarize_with_context, tone_for_percent, urgency_for_percent,
+        AUTH_REQUIRED_TEXT, AccountObservation, CarouselClock, Cell, DataState, GUIDE_MARK,
+        Preferences, QUIET_DOT_MARK, Summary, SummaryInput, SummaryMode, Tone, Urgency, Value,
+        format_amount, format_percent, provider_mark, reorder_pins, summarize,
+        summarize_with_context, summarize_with_risk_at, tone_for_percent, urgency_for_percent,
     },
 };
 use rust_decimal::Decimal;
@@ -42,6 +43,22 @@ fn summarize_accounts(accounts: Vec<AccountObservation>, prefs: &Preferences) ->
             active: Vec::new(),
         },
         prefs,
+    )
+}
+
+fn summarize_at(
+    accounts: Vec<AccountObservation>,
+    prefs: &Preferences,
+    active: Vec<Provider>,
+    now: i64,
+) -> Summary {
+    summarize_with_risk_at(
+        &SummaryInput { accounts, active },
+        prefs,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        now,
     )
 }
 
@@ -694,6 +711,18 @@ fn preferences_default_and_visibility_and_pin_limits() {
     );
     assert_eq!(summary.folded, 0);
     assert_eq!(provider_mark(Provider::GithubCopilot), "GH");
+    assert_eq!(
+        reorder_pins(
+            &[Provider::Deepseek, Provider::Kimi],
+            Provider::Deepseek,
+            Provider::Kimi
+        ),
+        Some(vec![Provider::Kimi, Provider::Deepseek])
+    );
+    assert_eq!(
+        reorder_pins(&[Provider::Deepseek], Provider::Deepseek, Provider::Kimi),
+        None
+    );
 }
 
 #[test]
@@ -734,4 +763,412 @@ fn default_account_controls_normal_summary_but_other_accounts_still_alert() {
     let summary = summarize_with_context(&input, &prefs(3, &[]), &defaults, &labels);
     assert_eq!(summary.cells[0].mark, "!");
     assert_eq!(summary.cells[0].text, "2 个告急");
+}
+
+#[test]
+fn smart_urgent_active_and_pins_restore_across_modes() {
+    let pins = [Provider::Deepseek, Provider::Kimi];
+    let mut prefs = prefs(2, &pins);
+    prefs.mode = SummaryMode::Smart;
+    let normal = || {
+        vec![
+            percent(Provider::Deepseek, 1, "80"),
+            percent(Provider::Kimi, 2, "70"),
+        ]
+    };
+    let urgent = summarize_accounts(
+        vec![
+            percent(Provider::Deepseek, 1, "80"),
+            percent(Provider::Kimi, 2, "70"),
+            percent(Provider::Codex, 3, "10"),
+        ],
+        &prefs,
+    );
+    assert_eq!(
+        urgent
+            .cells
+            .iter()
+            .map(|cell| (cell.mark.as_str(), cell.text.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("CX", "!10%"), ("DS", "80%")]
+    );
+    assert_eq!(urgent.folded, 1);
+
+    let recovered = summarize_accounts(
+        vec![
+            percent(Provider::Deepseek, 1, "80"),
+            percent(Provider::Kimi, 2, "70"),
+            percent(Provider::Codex, 3, "90"),
+        ],
+        &prefs,
+    );
+    assert_eq!(
+        recovered
+            .cells
+            .iter()
+            .map(|cell| cell.mark.as_str())
+            .collect::<Vec<_>>(),
+        vec!["DS", "KM"]
+    );
+
+    // 加入活跃 D：告急 C 与活跃 D 优先于置顶；关闭告急优先后恢复各模式原顺序。
+    let with_active = vec![
+        percent(Provider::Deepseek, 1, "80"),
+        percent(Provider::Kimi, 2, "70"),
+        percent(Provider::Codex, 3, "10"),
+        percent(Provider::Glm, 4, "60"),
+    ];
+    let active = summarize_at(with_active.clone(), &prefs, vec![Provider::Glm], 1_000);
+    assert_eq!(
+        active
+            .cells
+            .iter()
+            .map(|cell| cell.mark.as_str())
+            .collect::<Vec<_>>(),
+        vec!["CX", "GL"]
+    );
+    let mut off = prefs.clone();
+    off.urgent_first = false;
+    let original = summarize_accounts(with_active.clone(), &off);
+    assert_eq!(
+        original
+            .cells
+            .iter()
+            .map(|cell| cell.mark.as_str())
+            .collect::<Vec<_>>(),
+        vec!["DS", "KM"]
+    );
+
+    // 固定模式按独立 2–4 家顺序显示，不受置顶两家限制，并支持四家。
+    let mut fixed = Preferences {
+        mode: SummaryMode::Fixed,
+        fixed: vec![
+            Provider::Deepseek,
+            Provider::Kimi,
+            Provider::Glm,
+            Provider::Openrouter,
+        ],
+        slots: 2,
+        ..Preferences::default()
+    };
+    let four = summarize_accounts(
+        vec![
+            percent(Provider::Deepseek, 1, "80"),
+            percent(Provider::Kimi, 2, "70"),
+            percent(Provider::Glm, 4, "60"),
+            percent(Provider::Openrouter, 5, "50"),
+        ],
+        &fixed,
+    );
+    assert_eq!(
+        four.cells
+            .iter()
+            .map(|cell| cell.mark.as_str())
+            .collect::<Vec<_>>(),
+        vec!["DS", "KM", "GL", "OR"]
+    );
+    assert_eq!(four.folded, 0);
+    // 告急 C 临时替换最后一家固定服务，解除后恢复四家顺序。
+    let fixed_urgent = summarize_accounts(
+        vec![
+            percent(Provider::Deepseek, 1, "80"),
+            percent(Provider::Kimi, 2, "70"),
+            percent(Provider::Glm, 4, "60"),
+            percent(Provider::Openrouter, 5, "50"),
+            percent(Provider::Codex, 3, "10"),
+        ],
+        &fixed,
+    );
+    assert_eq!(
+        fixed_urgent
+            .cells
+            .iter()
+            .map(|cell| cell.mark.as_str())
+            .collect::<Vec<_>>(),
+        vec!["CX", "DS", "KM", "GL"]
+    );
+    assert_eq!(fixed_urgent.folded, 1);
+    fixed.urgent_first = false;
+    let fixed_off = summarize_accounts(
+        vec![
+            percent(Provider::Deepseek, 1, "80"),
+            percent(Provider::Kimi, 2, "70"),
+            percent(Provider::Glm, 4, "60"),
+            percent(Provider::Openrouter, 5, "50"),
+            percent(Provider::Codex, 3, "10"),
+        ],
+        &fixed,
+    );
+    assert_eq!(
+        fixed_off
+            .cells
+            .iter()
+            .map(|cell| cell.mark.as_str())
+            .collect::<Vec<_>>(),
+        vec!["DS", "KM", "GL", "OR"]
+    );
+    let _ = normal();
+}
+
+#[test]
+fn quiet_fixed_dot_matrix_handle_dot_guidance_and_unknown_values() {
+    let mut quiet = Preferences {
+        mode: SummaryMode::Quiet,
+        ..Preferences::default()
+    };
+    let dot = summarize_accounts(vec![percent(Provider::Deepseek, 1, "80")], &quiet);
+    assert_eq!(dot.cells.len(), 1);
+    assert_eq!(dot.cells[0].mark, QUIET_DOT_MARK);
+    assert_eq!(dot.folded, 0);
+
+    let urgent = summarize_accounts(
+        vec![
+            percent(Provider::Deepseek, 1, "80"),
+            percent(Provider::Codex, 2, "10"),
+        ],
+        &quiet,
+    );
+    assert_eq!(urgent.cells[0].mark, "CX");
+    assert_eq!(urgent.cells[0].text, "!10%");
+    assert_eq!(urgent.folded, 0);
+    let recovered = summarize_accounts(
+        vec![
+            percent(Provider::Deepseek, 1, "80"),
+            percent(Provider::Codex, 2, "90"),
+        ],
+        &quiet,
+    );
+    assert_eq!(recovered.cells[0].mark, QUIET_DOT_MARK);
+    quiet.urgent_first = false;
+    let urgent_off = summarize_accounts(
+        vec![
+            percent(Provider::Deepseek, 1, "80"),
+            percent(Provider::Codex, 2, "10"),
+        ],
+        &quiet,
+    );
+    assert_eq!(urgent_off.cells[0].mark, QUIET_DOT_MARK);
+
+    // 固定模式候选不足给出明确引导。
+    let empty_fixed = Preferences {
+        mode: SummaryMode::Fixed,
+        ..Preferences::default()
+    };
+    let guide = summarize_accounts(vec![percent(Provider::Deepseek, 1, "80")], &empty_fixed);
+    assert_eq!(guide.cells[0].mark, GUIDE_MARK);
+    assert!(guide.cells[0].text.contains("2–4"));
+    let one_fixed = Preferences {
+        mode: SummaryMode::Fixed,
+        fixed: vec![Provider::Deepseek, Provider::Kimi],
+        ..Preferences::default()
+    };
+    let one = summarize_accounts(vec![percent(Provider::Deepseek, 1, "80")], &one_fixed);
+    assert_eq!(one.cells[0].mark, GUIDE_MARK);
+    assert!(one.cells[0].text.contains("不足 2 家"));
+
+    // 点阵：每家启用服务一个环，未知值不画比例也不画成耗尽。
+    let dot_matrix = Preferences {
+        mode: SummaryMode::DotMatrix,
+        ..Preferences::default()
+    };
+    let mut stale = percent(Provider::Glm, 3, "40");
+    stale.state = DataState::Stale;
+    let matrix = summarize_accounts(
+        vec![
+            percent(Provider::Deepseek, 1, "80"),
+            percent(Provider::Kimi, 2, "10"),
+            unknown(Provider::Codex, 4),
+            stale,
+        ],
+        &dot_matrix,
+    );
+    let merged = summarize_accounts(
+        vec![
+            percent(Provider::Kimi, 1, "10"),
+            percent(Provider::Kimi, 2, "9"),
+            percent(Provider::Deepseek, 3, "60"),
+        ],
+        &dot_matrix,
+    );
+    assert_eq!(merged.cells[0].mark, "!");
+    assert_eq!(merged.cells[0].text, "2 个告急");
+    assert_eq!(merged.cells.len(), 2);
+    assert_eq!(matrix.cells.len(), 4);
+    assert_eq!(matrix.folded, 0);
+    let codex = matrix.cells.iter().find(|cell| cell.mark == "CX").unwrap();
+    assert_eq!(codex.percent, None);
+    assert_eq!(codex.tone, Tone::Gray);
+    let glm = matrix.cells.iter().find(|cell| cell.mark == "GL").unwrap();
+    assert_eq!(glm.percent, Some(40));
+    assert_eq!(glm.tone, Tone::Gray);
+}
+
+#[test]
+fn carousel_intervals_scope_pause_guidance_and_urgent_changes() {
+    let mut prefs = Preferences {
+        mode: SummaryMode::Carousel,
+        slots: 2,
+        pins: vec![Provider::Deepseek, Provider::Kimi],
+        carousel_all: true,
+        carousel_seconds: 10,
+        ..Preferences::default()
+    };
+    for (seconds, ok) in [(2, false), (3, true), (10, true), (60, true), (61, false)] {
+        prefs.carousel_seconds = seconds;
+        assert_eq!(prefs.validate(), ok, "interval {seconds}");
+    }
+    prefs.carousel_seconds = 10;
+
+    // 四个正常服务：每页两格，10 秒轮换。
+    let accounts = || {
+        vec![
+            percent(Provider::Deepseek, 1, "80"),
+            percent(Provider::Kimi, 2, "70"),
+            percent(Provider::Glm, 3, "60"),
+            percent(Provider::Openrouter, 4, "50"),
+        ]
+    };
+    let first = summarize_at(accounts(), &prefs, Vec::new(), 0);
+    assert_eq!(
+        first
+            .cells
+            .iter()
+            .map(|cell| cell.mark.as_str())
+            .collect::<Vec<_>>(),
+        vec!["DS", "KM"]
+    );
+    let second = summarize_at(accounts(), &prefs, Vec::new(), 10);
+    assert_eq!(
+        second
+            .cells
+            .iter()
+            .map(|cell| cell.mark.as_str())
+            .collect::<Vec<_>>(),
+        vec!["GL", "OR"]
+    );
+    let same_page = summarize_at(accounts(), &prefs, Vec::new(), 19);
+    assert_eq!(same_page.cells, second.cells);
+
+    // 可注入时钟：悬停超过一个周期仍保持当前项，移开后重新计满间隔。
+    let mut clock = CarouselClock::new();
+    assert_eq!(clock.page(1_000, 10, 2), 0);
+    assert_eq!(clock.page(1_010, 10, 2), 1);
+    clock.pause();
+    assert_eq!(clock.page(1_099, 10, 2), 1);
+    clock.resume(1_100);
+    assert_eq!(clock.page(1_109, 10, 2), 1);
+    assert_eq!(clock.page(1_110, 10, 2), 0);
+
+    // 默认仅置顶：无人置顶时给出可点击引导；只有一项时稳定显示。
+    let mut pinned_only = prefs.clone();
+    pinned_only.carousel_all = false;
+    pinned_only.pins.clear();
+    let guide = summarize_accounts(accounts(), &pinned_only);
+    assert_eq!(guide.cells.len(), 1);
+    assert_eq!(guide.cells[0].mark, GUIDE_MARK);
+    assert!(guide.cells[0].text.contains("置顶"));
+
+    pinned_only.pins = vec![Provider::Deepseek];
+    let one = summarize_accounts(accounts(), &pinned_only);
+    assert_eq!(one.cells.len(), 1);
+    assert_eq!(one.cells[0].mark, "DS");
+
+    // 告急期间：告急格固定，候选排除告急项，不重复展示；恢复后恢复轮播。
+    let urgent = summarize_at(
+        {
+            let mut list = accounts();
+            list.push(percent(Provider::Codex, 5, "10"));
+            list
+        },
+        &prefs,
+        Vec::new(),
+        10,
+    );
+    assert_eq!(urgent.cells[0].mark, "CX");
+    assert!(urgent.cells[1..].iter().all(|cell| cell.mark != "CX"));
+    assert_eq!(urgent.cells.len(), 2);
+
+    // 全部告急且关闭告急优先：不崩溃，给出状态引导。
+    let all_urgent = vec![
+        percent(Provider::Deepseek, 1, "10"),
+        percent(Provider::Kimi, 2, "10"),
+    ];
+    let mut off = prefs.clone();
+    off.urgent_first = false;
+    let all_urgent_summary = summarize_accounts(all_urgent, &off);
+    assert_eq!(all_urgent_summary.cells.len(), 1);
+    assert_eq!(all_urgent_summary.cells[0].mark, GUIDE_MARK);
+
+    // 动态增删：候选从 4 变 1 再变 0 不崩溃。
+    let one_left = summarize_at(
+        vec![percent(Provider::Deepseek, 1, "80")],
+        &prefs,
+        Vec::new(),
+        10,
+    );
+    assert_eq!(one_left.cells.len(), 1);
+    let none = summarize_at(Vec::new(), &prefs, Vec::new(), 10);
+    assert!(none.cells.is_empty());
+}
+
+#[test]
+fn active_mode_recent_order_max_two_and_falls_back_to_smart() {
+    let mut prefs = Preferences {
+        mode: SummaryMode::Active,
+        slots: 3,
+        pins: vec![Provider::Deepseek, Provider::Kimi],
+        ..Preferences::default()
+    };
+    let accounts = vec![
+        percent(Provider::Deepseek, 1, "80"),
+        percent(Provider::Kimi, 2, "70"),
+        percent(Provider::Glm, 3, "60"),
+        percent(Provider::Openrouter, 4, "50"),
+    ];
+    // 活跃顺序由核心输入给出（已按最近时间排序并去重），最多两家。
+    let active = summarize_at(
+        accounts.clone(),
+        &prefs,
+        vec![Provider::Glm, Provider::Openrouter, Provider::Deepseek],
+        1_000,
+    );
+    assert_eq!(
+        active
+            .cells
+            .iter()
+            .map(|cell| cell.mark.as_str())
+            .collect::<Vec<_>>(),
+        vec!["GL", "OR"]
+    );
+    // 无有效活动时回落智能排序（置顶优先，最多两家）。
+    let fallback = summarize_at(accounts.clone(), &prefs, Vec::new(), 1_000);
+    assert_eq!(
+        fallback
+            .cells
+            .iter()
+            .map(|cell| cell.mark.as_str())
+            .collect::<Vec<_>>(),
+        vec!["DS", "KM"]
+    );
+    // 告急优先仍预留告急格。
+    let urgent = summarize_at(
+        {
+            let mut list = accounts;
+            list.push(percent(Provider::Codex, 5, "10"));
+            list
+        },
+        &prefs,
+        vec![Provider::Glm],
+        1_000,
+    );
+    assert_eq!(
+        urgent
+            .cells
+            .iter()
+            .map(|cell| cell.mark.as_str())
+            .collect::<Vec<_>>(),
+        vec!["CX", "GL"]
+    );
+    prefs.urgent_first = false;
+    assert!(prefs.validate());
 }

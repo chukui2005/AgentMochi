@@ -302,6 +302,11 @@ pub struct SettingsForm {
     pub summary_visible: bool,
     pub summary_slots: u8,
     pub urgent_first: bool,
+    pub summary_mode: crate::summary::SummaryMode,
+    pub fixed_services: Vec<crate::model::Provider>,
+    pub carousel_all: bool,
+    pub carousel_seconds: u32,
+    pub active_window_seconds: u32,
     pub refresh_seconds: u32,
     pub warning_percent: u32,
     pub emergency_percent: u32,
@@ -327,6 +332,11 @@ impl SettingsForm {
             summary_visible: preferences.visible,
             summary_slots: preferences.slots,
             urgent_first: preferences.urgent_first,
+            summary_mode: preferences.mode,
+            fixed_services: preferences.fixed.clone(),
+            carousel_all: preferences.carousel_all,
+            carousel_seconds: preferences.carousel_seconds,
+            active_window_seconds: preferences.active_window_seconds,
             refresh_seconds,
             warning_percent: settings.alerts.warning_percent,
             emergency_percent: settings.alerts.emergency_percent,
@@ -349,6 +359,18 @@ impl SettingsForm {
             && (MIN_RETENTION_DAYS..=MAX_RETENTION_DAYS).contains(&self.history_retention_days)
             && (MIN_REFRESH_SECONDS..=MAX_REFRESH_SECONDS).contains(&self.refresh_seconds)
             && (crate::summary::MIN_SLOTS..=crate::summary::MAX_SLOTS).contains(&self.summary_slots)
+            && (crate::summary::Preferences {
+                visible: true,
+                slots: self.summary_slots,
+                pins: Vec::new(),
+                urgent_first: true,
+                mode: self.summary_mode,
+                fixed: self.fixed_services.clone(),
+                carousel_all: self.carousel_all,
+                carousel_seconds: self.carousel_seconds,
+                active_window_seconds: self.active_window_seconds,
+            }
+            .validate())
     }
 
     fn quiet_hours_start_end_valid(&self) -> bool {
@@ -384,6 +406,11 @@ impl SettingsForm {
         prefs.visible = self.summary_visible;
         prefs.slots = self.summary_slots;
         prefs.urgent_first = self.urgent_first;
+        prefs.mode = self.summary_mode;
+        prefs.fixed = self.fixed_services.clone();
+        prefs.carousel_all = self.carousel_all;
+        prefs.carousel_seconds = self.carousel_seconds;
+        prefs.active_window_seconds = self.active_window_seconds;
         (next, prefs)
     }
 }
@@ -687,6 +714,41 @@ mod tests {
         assert_eq!(next.default_account(Provider::Deepseek), Some(9));
         assert!(next.alerts.currency_thresholds.contains_key("CNY"));
         assert_eq!(next_prefs, prefs);
+    }
+
+    #[test]
+    fn form_applies_six_mode_preferences_and_preserves_pins() {
+        let settings = Settings::default();
+        let prefs = crate::summary::Preferences {
+            pins: vec![Provider::Deepseek, Provider::Kimi],
+            ..crate::summary::Preferences::default()
+        };
+        let mut form = SettingsForm::from_parts(&settings, &prefs, 180);
+        form.summary_mode = crate::summary::SummaryMode::Fixed;
+        form.fixed_services = vec![
+            Provider::Deepseek,
+            Provider::Kimi,
+            Provider::Glm,
+            Provider::Openrouter,
+        ];
+        form.carousel_all = true;
+        form.carousel_seconds = 60;
+        form.active_window_seconds = 90;
+        assert!(form.validate());
+        let (_, next_prefs) = form.apply_to(&settings, &prefs);
+        assert_eq!(next_prefs.mode, crate::summary::SummaryMode::Fixed);
+        assert_eq!(next_prefs.fixed, form.fixed_services);
+        assert!(next_prefs.carousel_all);
+        assert_eq!(next_prefs.carousel_seconds, 60);
+        assert_eq!(next_prefs.active_window_seconds, 90);
+        assert_eq!(next_prefs.pins, prefs.pins);
+        assert!(next_prefs.validate());
+
+        form.carousel_seconds = 2;
+        assert!(!form.validate());
+        form.carousel_seconds = 10;
+        form.fixed_services = vec![Provider::Deepseek];
+        assert!(!form.validate());
     }
 
     #[test]

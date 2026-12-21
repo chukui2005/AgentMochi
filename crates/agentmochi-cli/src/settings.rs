@@ -89,6 +89,11 @@ pub struct SummaryView {
     pub slots: u8,
     pub pins: Vec<agentmochi_core::model::Provider>,
     pub urgent_first: bool,
+    pub mode: agentmochi_core::summary::SummaryMode,
+    pub fixed: Vec<agentmochi_core::model::Provider>,
+    pub carousel_all: bool,
+    pub carousel_seconds: u32,
+    pub active_window_seconds: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -169,6 +174,11 @@ pub fn settings_view(root: &Path) -> Result<SettingsView, SettingsCommandError> 
             slots: preferences.slots,
             pins: preferences.pins,
             urgent_first: preferences.urgent_first,
+            mode: preferences.mode,
+            fixed: preferences.fixed,
+            carousel_all: preferences.carousel_all,
+            carousel_seconds: preferences.carousel_seconds,
+            active_window_seconds: preferences.active_window_seconds,
         },
         default_accounts: settings
             .default_accounts
@@ -232,7 +242,7 @@ pub fn run_command(
     match args {
         ["show"] => Ok(format_settings_text(&settings_view(root)?)),
         ["show", "--json"] => settings_view_json(root),
-        ["set", key, value] => set_value(root, key, value, now_unix),
+        ["set", key, values @ ..] => set_value(root, key, values, now_unix),
         ["export", path] => {
             let path = Path::new(path);
             export_to_file(root, path)?;
@@ -351,32 +361,68 @@ fn format_settings_text(view: &SettingsView) -> String {
         localized(
             lang,
             &format!(
-                "任务栏摘要：{}，{} 格，告急优先 {}",
+                "任务栏摘要：{}，模式 {}，{} 格，告急优先 {}，固定 {}，轮播 {}（{} 秒），活跃窗口 {} 秒",
                 if view.summary.visible {
                     "显示"
                 } else {
                     "隐藏"
                 },
+                view.summary.mode.code(),
                 view.summary.slots,
                 if view.summary.urgent_first {
                     "开"
                 } else {
                     "关"
-                }
+                },
+                if view.summary.fixed.is_empty() {
+                    "未选择".to_owned()
+                } else {
+                    view.summary
+                        .fixed
+                        .iter()
+                        .map(|provider| provider_segment(*provider))
+                        .collect::<Vec<_>>()
+                        .join("、")
+                },
+                if view.summary.carousel_all {
+                    "全部正常服务"
+                } else {
+                    "仅置顶"
+                },
+                view.summary.carousel_seconds,
+                view.summary.active_window_seconds
             ),
             &format!(
-                "Taskbar summary: {}, {} slots, urgent first {}",
+                "Taskbar summary: {}, mode {}, {} slots, urgent first {}, fixed {}, carousel {} ({} s), active window {} s",
                 if view.summary.visible {
                     "shown"
                 } else {
                     "hidden"
                 },
+                view.summary.mode.code(),
                 view.summary.slots,
                 if view.summary.urgent_first {
                     "on"
                 } else {
                     "off"
-                }
+                },
+                if view.summary.fixed.is_empty() {
+                    "none".to_owned()
+                } else {
+                    view.summary
+                        .fixed
+                        .iter()
+                        .map(|provider| provider_segment(*provider))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+                if view.summary.carousel_all {
+                    "all normal"
+                } else {
+                    "pinned only"
+                },
+                view.summary.carousel_seconds,
+                view.summary.active_window_seconds
             )
         ),
         localized(
@@ -389,8 +435,8 @@ fn format_settings_text(view: &SettingsView) -> String {
         ),
         localized(
             lang,
-            "外部皮肤包、其他显示模式和仪表盘未在本版提供。",
-            "External skin packages, other display modes and the dashboard are not available in this version."
+            "外部皮肤包和仪表盘未在本版提供；活跃检测日志授权请使用 agentmochi summary activity。",
+            "External skin packages and the dashboard are not available in this version; authorize activity logs with agentmochi summary activity."
         )
     )
 }
@@ -398,11 +444,18 @@ fn format_settings_text(view: &SettingsView) -> String {
 fn set_value(
     root: &Path,
     key: &str,
-    value: &str,
+    values: &[&str],
     now_unix: i64,
 ) -> Result<String, SettingsCommandError> {
     let settings_store = SettingsStore::new(root);
     let config_store = ConfigStore::new(root);
+    let joined = values.join(" ");
+    let value = joined.as_str();
+    if values.is_empty() && key != "fixed" {
+        return Err(SettingsCommandError::Usage(
+            "用法：agentmochi settings show [--json] | set <键> <值> | export <文件> | import <文件> | cleanup",
+        ));
+    }
     match key {
         "language" => {
             let language = Language::parse(value)
@@ -530,10 +583,113 @@ fn set_value(
                 .map_err(|_| SettingsCommandError::Invalid("金额阈值无效或倒置，保留上次设置"))?;
             Ok(format!("{currency} 金额阈值已更新"))
         }
+        "summary-mode" | "mode" => {
+            let mode = agentmochi_core::summary::SummaryMode::parse(value).ok_or(
+                SettingsCommandError::Invalid(
+                    "显示模式只能是 smart、quiet、fixed、dots、carousel 或 active",
+                ),
+            )?;
+            update_preferences(root, |preferences| preferences.mode = mode)?;
+            Ok(format!("任务栏显示模式已设为 {}", mode.code()))
+        }
+        "fixed" => {
+            let mut fixed: Vec<agentmochi_core::model::Provider> = Vec::new();
+            for token in values
+                .iter()
+                .flat_map(|value| value.split(|c: char| c.is_whitespace() || c == ',' || c == '，'))
+                .filter(|token| !token.is_empty())
+            {
+                let provider = agentmochi_core::summary::parse_provider_name(token)
+                    .ok_or(SettingsCommandError::Invalid("未知服务名"))?;
+                if fixed.contains(&provider) {
+                    return Err(SettingsCommandError::Invalid("固定模式服务不能重复"));
+                }
+                fixed.push(provider);
+            }
+            if !fixed.is_empty()
+                && !(agentmochi_core::summary::MIN_FIXED_SERVICES
+                    ..=agentmochi_core::summary::MAX_FIXED_SERVICES)
+                    .contains(&fixed.len())
+            {
+                return Err(SettingsCommandError::Invalid(
+                    "固定模式需要选择 2–4 家服务，留空可清空",
+                ));
+            }
+            let order = fixed
+                .iter()
+                .map(|provider| provider_segment(*provider))
+                .collect::<Vec<_>>()
+                .join("、");
+            update_preferences(root, |preferences| preferences.fixed = fixed)?;
+            Ok(if order.is_empty() {
+                "已清空固定模式选择".to_owned()
+            } else {
+                format!("固定模式顺序：{order}")
+            })
+        }
+        "carousel" | "carousel-scope" => {
+            let all = match value {
+                "pinned" | "only" => false,
+                "all" => true,
+                _ => {
+                    return Err(SettingsCommandError::Invalid(
+                        "轮播范围只能是 pinned 或 all",
+                    ));
+                }
+            };
+            update_preferences(root, |preferences| preferences.carousel_all = all)?;
+            Ok(if all {
+                "轮播范围已设为全部正常服务".to_owned()
+            } else {
+                "轮播范围已设为仅置顶".to_owned()
+            })
+        }
+        "carousel-interval" | "carousel-seconds" => {
+            let seconds = value
+                .parse::<u32>()
+                .map_err(|_| SettingsCommandError::Invalid("轮播间隔只能是 3–60 秒"))?;
+            if !(agentmochi_core::summary::MIN_CAROUSEL_SECONDS
+                ..=agentmochi_core::summary::MAX_CAROUSEL_SECONDS)
+                .contains(&seconds)
+            {
+                return Err(SettingsCommandError::Invalid("轮播间隔只能是 3–60 秒"));
+            }
+            update_preferences(root, |preferences| preferences.carousel_seconds = seconds)?;
+            Ok(format!("轮播间隔已设为 {seconds} 秒"))
+        }
+        "active-window" | "activity-window" => {
+            let seconds = value
+                .parse::<u32>()
+                .map_err(|_| SettingsCommandError::Invalid("活跃过期窗口只能是 1–86400 秒"))?;
+            if !(agentmochi_core::summary::MIN_ACTIVE_WINDOW_SECONDS
+                ..=agentmochi_core::summary::MAX_ACTIVE_WINDOW_SECONDS)
+                .contains(&seconds)
+            {
+                return Err(SettingsCommandError::Invalid(
+                    "活跃过期窗口只能是 1–86400 秒",
+                ));
+            }
+            update_preferences(root, |preferences| {
+                preferences.active_window_seconds = seconds
+            })?;
+            Ok(format!("活跃过期窗口已设为 {seconds} 秒"))
+        }
         _ => Err(SettingsCommandError::Usage(
-            "可用键：language、refresh、warning、emergency、toast、character、cooldown、skin、history-retention、quiet-hours、currency-threshold",
+            "可用键：language、refresh、warning、emergency、toast、character、cooldown、skin、history-retention、quiet-hours、currency-threshold、summary-mode、fixed、carousel、carousel-interval、active-window",
         )),
     }
+}
+
+fn update_preferences(
+    root: &Path,
+    edit: impl FnOnce(&mut Preferences),
+) -> Result<(), SettingsCommandError> {
+    let mut preferences = load_preferences(root);
+    edit(&mut preferences);
+    if !preferences.validate() {
+        return Err(SettingsCommandError::Invalid("摘要偏好无效，保留上次设置"));
+    }
+    save_preferences(root, &preferences).map_err(|_| SettingsCommandError::Io)
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, SettingsCommandError> {
@@ -654,9 +810,7 @@ pub fn apply_import(
             return Err(SettingsCommandError::Invalid("导入设置无效，保留原数据"));
         }
         let next_prefs: Preferences = plan.preferences;
-        if next_prefs.slots < agentmochi_core::summary::MIN_SLOTS
-            || next_prefs.slots > agentmochi_core::summary::MAX_SLOTS
-        {
+        if !next_prefs.validate() {
             return Err(SettingsCommandError::Invalid(
                 "导入摘要设置无效，保留原数据",
             ));

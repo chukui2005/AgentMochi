@@ -16,37 +16,44 @@ use crate::{
     tray::post_request,
     wide,
 };
-use agentmochi_core::summary::{Summary, Tone};
+use agentmochi_core::{
+    model::Provider,
+    summary::{GUIDE_MARK, QUIET_DOT_MARK, Summary, SummaryMode, Tone, URGENT_MARK, provider_mark},
+};
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
+use std::time::Instant;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
-        BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET,
-        DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject,
-        DrawTextW, EndPaint, FW_BOLD, FW_SEMIBOLD, FillRect, GetMonitorInfoW, HDC, HFONT,
-        InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, PAINTSTRUCT,
-        PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+        Arc, BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreatePen, CreateSolidBrush,
+        DEFAULT_CHARSET, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+        DT_VCENTER, DeleteObject, DrawTextW, Ellipse, EndPaint, FW_BOLD, FW_SEMIBOLD, FillRect,
+        GetMonitorInfoW, GetStockObject, HDC, HFONT, InvalidateRect, MONITOR_DEFAULTTOPRIMARY,
+        MONITORINFO, MonitorFromPoint, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject,
+        SetBkMode, SetTextColor, TRANSPARENT,
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         HiDpi::GetDpiForWindow,
-        Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+        Input::KeyboardAndMouse::{
+            ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+        },
         WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
             DestroyWindow, FindWindowW, GWLP_USERDATA, GetClassNameW, GetClientRect,
             GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, HMENU, HWND_TOPMOST, IDYES,
-            IsZoomed, LWA_COLORKEY, MA_NOACTIVATE, MB_DEFBUTTON2, MB_ICONQUESTION,
-            MB_SETFOREGROUND, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+            IsZoomed, KillTimer, LWA_COLORKEY, MA_NOACTIVATE, MB_DEFBUTTON2, MB_ICONQUESTION,
+            MB_SETFOREGROUND, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
             MessageBoxW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
             SWP_NOACTIVATE, SWP_NOOWNERZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
-            SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD,
+            SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD,
             TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-            WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP,
-            WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-            WS_EX_TRANSPARENT, WS_POPUP,
+            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NULL, WM_PAINT,
+            WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
         },
     },
 };
@@ -72,6 +79,15 @@ const CARD_RADIUS_DIP: i32 = 8;
 const BADGE_RADIUS_DIP: i32 = 6;
 const TEXT_FONT_DIP: i32 = 12;
 const MARK_FONT_DIP: i32 = 10;
+/// 点阵小环：视觉直径约 16 DIP，命中区 24 DIP，便于鼠标定位。
+const DOT_RING_DIP: i32 = 16;
+const DOT_HIT_DIP: i32 = 24;
+const QUIET_DOT_DIP: i32 = 14;
+const QUIET_HIT_DIP: i32 = 24;
+/// 轮播切换短暂淡入；定时器只在该短暂过渡期间运行。
+const FADE_TIMER_ID: usize = 1;
+const FADE_STEP_MS: u32 = 30;
+const FADE_DURATION_MS: u64 = 160;
 
 // 悬停提示尺寸，同样以 96 DPI 逻辑像素给出。
 const TIP_PAD_DIP: i32 = 8;
@@ -91,6 +107,7 @@ const ID_HIDE: u32 = 106;
 const ID_OVERVIEW: u32 = 107;
 const ID_EXIT: u32 = 108;
 const ID_SETTINGS: u32 = 109;
+const ID_MODE_BASE: u32 = 200;
 
 // GDI 使用 0x00BBGGRR。
 const fn rgb(r: u32, g: u32, b: u32) -> u32 {
@@ -244,8 +261,31 @@ pub fn taskbar_thickness(taskbar: Rect, edge: Edge) -> i32 {
 /// 摘要窗贴靠工作区在任务栏一侧的边缘，但始终留在任务栏展开带之外：
 /// 自动隐藏时按完整厚度在屏幕边缘预留空间，避免遮挡唤起条和系统按钮。
 /// 放不下或没有安全位置时返回 `None`，由调用方退回托盘提示。
+#[cfg(test)]
 pub fn layout(
     summary: &Summary,
+    dpi: u32,
+    monitor: Rect,
+    work: Rect,
+    edge: Edge,
+    thickness: i32,
+) -> Option<Layout> {
+    layout_for_mode(
+        summary,
+        SummaryMode::Smart,
+        dpi,
+        monitor,
+        work,
+        edge,
+        thickness,
+    )
+}
+
+/// 按显示模式计算布局：安静圆点、点阵小环与普通卡片使用不同命中区，
+/// 但都贴靠任务栏工作区边缘并留在安全可见范围内。
+pub fn layout_for_mode(
+    summary: &Summary,
+    mode: SummaryMode,
     dpi: u32,
     monitor: Rect,
     work: Rect,
@@ -256,17 +296,30 @@ pub fn layout(
         return None;
     }
     let dpi = normalize_dpi(dpi);
-    let card_h = scale(CARD_HEIGHT_DIP, dpi);
-    let folded_text = format!("+{}", summary.folded);
-    let folded = (summary.folded > 0).then(|| {
-        let needed = PAD_DIP * 2 + estimate_text_width_dip(&folded_text);
-        scale(needed.max(FOLDED_WIDTH_DIP), dpi)
-    });
-    let widths: Vec<i32> = summary
-        .cells
-        .iter()
-        .map(|cell| scale(cell_width_dip(&cell.text), dpi))
-        .collect();
+    let quiet_dot = mode == SummaryMode::Quiet
+        && summary.cells.len() == 1
+        && summary.cells[0].mark == QUIET_DOT_MARK;
+    let dot_matrix = mode == SummaryMode::DotMatrix;
+    let (card_h, widths, folded_width) = if quiet_dot {
+        let hit = scale(QUIET_HIT_DIP, dpi);
+        (hit, vec![hit], None)
+    } else if dot_matrix {
+        let hit = scale(DOT_HIT_DIP, dpi);
+        (hit, vec![hit; summary.cells.len()], None)
+    } else {
+        let folded_text = format!("+{}", summary.folded);
+        let folded = (summary.folded > 0).then(|| {
+            let needed = PAD_DIP * 2 + estimate_text_width_dip(&folded_text);
+            scale(needed.max(FOLDED_WIDTH_DIP), dpi)
+        });
+        let widths: Vec<i32> = summary
+            .cells
+            .iter()
+            .map(|cell| scale(cell_width_dip(&cell.text), dpi))
+            .collect();
+        (scale(CARD_HEIGHT_DIP, dpi), widths, folded)
+    };
+    let folded = folded_width;
     let margin = scale(MARGIN_DIP, dpi);
     let gap = scale(GAP_DIP, dpi);
     let vertical = edge.is_vertical();
@@ -365,6 +418,26 @@ pub fn layout(
             )
         };
         cursor += if vertical { card_h } else { width } + gap;
+        if quiet_dot || dot_matrix {
+            let visual = scale(
+                if quiet_dot {
+                    QUIET_DOT_DIP
+                } else {
+                    DOT_RING_DIP
+                },
+                dpi,
+            );
+            let left = card.left + (card.width() - visual) / 2;
+            let top = card.top + (card.height() - visual) / 2;
+            let visual_rect = Rect::new(left, top, left + visual, top + visual);
+            cells.push(CellBox {
+                card,
+                mark: visual_rect,
+                text: card,
+                bar: None,
+            });
+            continue;
+        }
         let mark_top = card.top + (card.height() - mark_size) / 2;
         let mark = Rect::new(
             card.left + pad,
@@ -577,6 +650,26 @@ pub fn mark_color(mark: &str) -> u32 {
     MARK_PALETTE[(hash as usize) % MARK_PALETTE.len()]
 }
 
+/// 轮播淡入进度：0 为起始、1 为完全显示；非法或零时长立即完成。
+pub fn fade_progress(elapsed_ms: u64, duration_ms: u64) -> f32 {
+    if duration_ms == 0 {
+        return 1.0;
+    }
+    (elapsed_ms.min(duration_ms) as f32 / duration_ms as f32).clamp(0.0, 1.0)
+}
+
+/// 在两个 0x00BBGGRR 颜色之间按进度线性混合。
+pub fn blend_color(from: u32, to: u32, progress: f32) -> u32 {
+    let progress = progress.clamp(0.0, 1.0);
+    let mix = |shift: u32| -> u32 {
+        let a = (from >> shift) & 0xFF;
+        let b = (to >> shift) & 0xFF;
+        let value = (a as f32 + (b as f32 - a as f32) * progress).round() as u32;
+        value.min(0xFF) << shift
+    };
+    mix(0) | mix(8) | mix(16)
+}
+
 fn text_color(tone: Tone) -> u32 {
     match tone {
         Tone::Green => TEXT_BRIGHT,
@@ -599,7 +692,7 @@ enum Placement {
     Unavailable,
 }
 
-fn place(summary: &Summary, dpi: u32) -> Placement {
+fn place(summary: &Summary, mode: SummaryMode, dpi: u32) -> Placement {
     if !summary_visible(summary) {
         return Placement::Hide;
     }
@@ -616,7 +709,15 @@ fn place(summary: &Summary, dpi: u32) -> Placement {
         return Placement::Unavailable;
     };
     let thickness = taskbar_thickness(taskbar, edge);
-    match layout(summary, dpi, monitor.monitor, monitor.work, edge, thickness) {
+    match layout_for_mode(
+        summary,
+        mode,
+        dpi,
+        monitor.monitor,
+        monitor.work,
+        edge,
+        thickness,
+    ) {
         Some(layout) => Placement::Show(layout, monitor.monitor),
         None => Placement::Unavailable,
     }
@@ -708,11 +809,26 @@ struct State {
     dpi: u32,
     shown: bool,
     panel: Panel,
+    mode: SummaryMode,
     /// 光标在窗口内；悬停期间冻结位置与目标，避免卡片在光标下位移。
     inside: bool,
     hover: Option<Target>,
     /// 摘要窗所在屏幕矩形，用于把悬停提示夹在可见范围内。
     screen: Rect,
+    /// 轮播淡出和淡入各自的起点，未变化的告急格保持可见。
+    fade_start: Option<Instant>,
+    fade_other: Summary,
+    fading_out: bool,
+    /// 置顶格拖动状态：记录按下位置与服务，移出阈值后才算拖动。
+    drag: Option<DragState>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DragState {
+    start_x: i32,
+    start_y: i32,
+    provider: Provider,
+    moved: bool,
 }
 
 struct Shared {
@@ -785,9 +901,14 @@ impl Overlay {
                 dpi: 96,
                 shown: false,
                 panel: Panel::default(),
+                mode: SummaryMode::Smart,
                 inside: false,
                 hover: None,
                 screen: Rect::default(),
+                fade_start: None,
+                fade_other: Summary::default(),
+                fading_out: false,
+                drag: None,
             }),
             tray_hwnd,
             requests,
@@ -806,42 +927,105 @@ impl Overlay {
     /// 按最新摘要与系统状态刷新；返回是否需要托盘提示（定位或设置窗口失败）。
     pub fn refresh(&self, summary: &Summary, panel: &Panel) -> bool {
         let dpi = self.dpi();
-        let placement = place(summary, dpi);
+        let mode = panel.preferences.mode;
+        let placement = place(summary, mode, dpi);
+        let mode_changed = self.shared.state.borrow().mode != mode;
         // 悬停期间冻结整份快照与位置：不换格也不换账号，避免与原布局和提示错位。
         // 隐藏、全屏或找不到安全位置优先，仍按常规路径清空悬停并隐藏。
-        if matches!(placement, Placement::Show(..)) && self.frozen() {
+        if matches!(placement, Placement::Show(..)) && self.frozen() && !mode_changed {
             return false;
         }
         let hint = matches!(placement, Placement::Unavailable);
-        let (repaint, reposition, visibility_changed) = {
+        let (repaint, reposition, visibility_changed, start_fade, stop_fade, mode_changed) = {
             let mut state = self.shared.state.borrow_mut();
             let visible = matches!(placement, Placement::Show(..));
             let new_layout = match &placement {
                 Placement::Show(layout, _) => Some(layout.clone()),
                 _ => None,
             };
+            let mode_changed = state.mode != mode;
             // 摘要格内容或位置变化才重排重绘；面板里的倒计时等读数只更新内存。
             let repaint = state.summary != *summary;
             let reposition = state.layout != new_layout;
             let visibility_changed = state.shown != visible;
-            if repaint || reposition || visibility_changed {
+            let cells_changed = state.summary.cells != summary.cells;
+            // Keep the old layout and hit targets until the old page has faded.
+            // A timer requests a second refresh at the swap point.
+            if visible
+                && state.shown
+                && !mode_changed
+                && mode == SummaryMode::Carousel
+                && cells_changed
+            {
+                if !state.fading_out {
+                    if unsafe { SetTimer(self.hwnd, FADE_TIMER_ID, FADE_STEP_MS, None) } != 0 {
+                        state.fade_other = summary.clone();
+                        state.fading_out = true;
+                        state.fade_start = Some(Instant::now());
+                        return false;
+                    }
+                } else if state.fade_start.is_some() {
+                    return false;
+                }
+            }
+            if state.fading_out {
+                state.fading_out = false;
+                state.fade_start = None;
+            }
+            if repaint || reposition || visibility_changed || mode_changed {
+                if cells_changed && mode == SummaryMode::Carousel {
+                    state.fade_other = state.summary.clone();
+                }
                 state.summary = summary.clone();
                 state.layout = new_layout;
                 state.shown = visible;
                 state.dpi = dpi;
+                state.mode = mode;
                 if let Placement::Show(_, screen) = &placement {
                     state.screen = *screen;
                 }
-                if !visible {
+                if mode_changed {
                     state.inside = false;
                     state.hover = None;
                 }
             }
+            let start_fade = visible
+                && mode == SummaryMode::Carousel
+                && cells_changed
+                && !summary.cells.is_empty();
+            if start_fade {
+                state.fade_start = Some(Instant::now());
+            } else if mode != SummaryMode::Carousel || !visible {
+                state.fade_start = None;
+            }
+            let stop_fade = !start_fade
+                && (state.fade_start.is_none() || mode != SummaryMode::Carousel || !visible);
             if state.panel != *panel {
                 state.panel = panel.clone();
             }
-            (repaint, reposition, visibility_changed)
+            (
+                repaint,
+                reposition,
+                visibility_changed,
+                start_fade,
+                stop_fade,
+                mode_changed,
+            )
         };
+        if mode_changed {
+            self.hide_tooltip();
+        }
+        if start_fade {
+            unsafe {
+                if SetTimer(self.hwnd, FADE_TIMER_ID, FADE_STEP_MS, None) == 0 {
+                    self.shared.state.borrow_mut().fade_start = None;
+                }
+            }
+        } else if stop_fade {
+            unsafe {
+                KillTimer(self.hwnd, FADE_TIMER_ID);
+            }
+        }
         match placement {
             Placement::Show(layout, _) => {
                 if reposition || visibility_changed {
@@ -892,12 +1076,34 @@ impl Overlay {
     }
 
     fn hide(&self) {
+        let (was_inside, mode, was_dragging) = {
+            let state = self.shared.state.borrow();
+            (state.inside, state.mode, state.drag.is_some())
+        };
+        if was_dragging {
+            unsafe {
+                ReleaseCapture();
+            }
+        }
+        if was_inside && mode == SummaryMode::Carousel {
+            post_request(
+                self.shared.tray_hwnd,
+                &self.shared.requests,
+                Request::Action(crate::Action::CarouselPause(false)),
+            );
+        }
         {
             let mut state = self.shared.state.borrow_mut();
             state.shown = false;
             state.layout = None;
             state.inside = false;
             state.hover = None;
+            state.fade_start = None;
+            state.fading_out = false;
+            state.drag = None;
+        }
+        unsafe {
+            KillTimer(self.hwnd, FADE_TIMER_ID);
         }
         self.hide_tooltip();
         unsafe { ShowWindow(self.hwnd, SW_HIDE) };
@@ -905,6 +1111,9 @@ impl Overlay {
 
     /// 先清除 userdata 再销毁窗口，随后由调用方释放本结构。
     pub fn destroy(&self) {
+        unsafe {
+            KillTimer(self.hwnd, FADE_TIMER_ID);
+        }
         // WM_DESTROY 里释放窗口持有的强引用并清空 userdata。
         unsafe { DestroyWindow(self.hwnd) };
         if let Some(tooltip) = &self.shared.tooltip {
@@ -1180,6 +1389,25 @@ fn target_at(state: &State, layout: &Layout, x: i32, y: i32) -> Target {
     }
 }
 
+fn pinned_provider_at(state: &State, layout: &Layout, x: i32, y: i32) -> Option<Provider> {
+    let Hit::Cell(index) = hit_test(layout, x, y) else {
+        return None;
+    };
+    let mark = state.summary.cells.get(index)?.mark.as_str();
+    let provider = state
+        .panel
+        .rows
+        .iter()
+        .find(|row| provider_mark(row.account.provider) == mark)
+        .map(|row| row.account.provider)?;
+    state
+        .panel
+        .preferences
+        .pins
+        .contains(&provider)
+        .then_some(provider)
+}
+
 /// 悬停提示的锚点：布局矩形本身就是屏幕坐标。
 fn anchor_rect(state: &State, target: &Target) -> Rect {
     let Some(layout) = state.layout.as_ref() else {
@@ -1226,10 +1454,26 @@ unsafe fn handle_mouse_move(hwnd: HWND, shared: &Shared, lparam: LPARAM) {
             state.screen,
         )
     };
-    {
+    let (was_inside, mode) = {
         let mut state = shared.state.borrow_mut();
+        let was_inside = state.inside;
         state.inside = true;
+        if state.fading_out {
+            state.fading_out = false;
+            state.fade_start = None;
+            unsafe {
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
         state.hover = (target != Target::None).then(|| target.clone());
+        (was_inside, state.mode)
+    };
+    if !was_inside && mode == SummaryMode::Carousel {
+        post_request(
+            shared.tray_hwnd,
+            &shared.requests,
+            Request::Action(crate::Action::CarouselPause(true)),
+        );
     }
     let Some(tooltip) = shared.tooltip.as_ref() else {
         return;
@@ -1246,13 +1490,21 @@ unsafe fn handle_mouse_move(hwnd: HWND, shared: &Shared, lparam: LPARAM) {
 
 /// 光标离开摘要窗：提示消失，并让托盘按最新摘要重新定位（悬停期间位置是冻结的）。
 fn clear_hover(shared: &Shared) {
-    {
+    let mode = {
         let mut state = shared.state.borrow_mut();
         state.inside = false;
         state.hover = None;
-    }
+        state.mode
+    };
     if let Some(tooltip) = shared.tooltip.as_ref() {
         tooltip.hide();
+    }
+    if mode == SummaryMode::Carousel {
+        post_request(
+            shared.tray_hwnd,
+            &shared.requests,
+            Request::Action(crate::Action::CarouselPause(false)),
+        );
     }
     post_request(shared.tray_hwnd, &shared.requests, Request::Relayout);
 }
@@ -1270,6 +1522,66 @@ unsafe fn handle_left_click(shared: &Shared, lparam: LPARAM) {
     if let Some(request) = request {
         post_request(shared.tray_hwnd, &shared.requests, request);
     }
+}
+
+unsafe fn handle_left_down(hwnd: HWND, shared: &Shared, lparam: LPARAM) {
+    let (x, y) = point_from(lparam);
+    let mut state = shared.state.borrow_mut();
+    let Some(layout) = state.layout.as_ref() else {
+        return;
+    };
+    if let Some(provider) = pinned_provider_at(&state, layout, x, y) {
+        state.drag = Some(DragState {
+            start_x: x,
+            start_y: y,
+            provider,
+            moved: false,
+        });
+        unsafe {
+            SetCapture(hwnd);
+        }
+    }
+}
+
+unsafe fn handle_left_up(shared: &Shared, lparam: LPARAM) {
+    let (x, y) = point_from(lparam);
+    let (drag, target_provider, pins) = {
+        let mut state = shared.state.borrow_mut();
+        let drag = state.drag.take();
+        let target_provider = drag.and_then(|drag| {
+            if drag.moved {
+                state
+                    .layout
+                    .as_ref()
+                    .and_then(|layout| pinned_provider_at(&state, layout, x, y))
+            } else {
+                None
+            }
+        });
+        (drag, target_provider, state.panel.preferences.pins.clone())
+    };
+    if drag.is_some() {
+        unsafe {
+            ReleaseCapture();
+        }
+    }
+    if let Some(drag) = drag
+        && drag.moved
+    {
+        if let Some(target) = target_provider
+            && target != drag.provider
+            && let Some(order) =
+                agentmochi_core::summary::reorder_pins(&pins, drag.provider, target)
+        {
+            post_request(
+                shared.tray_hwnd,
+                &shared.requests,
+                Request::Action(crate::Action::ReorderPins(order)),
+            );
+        }
+        return;
+    }
+    unsafe { handle_left_click(shared, lparam) };
 }
 
 unsafe fn append_menu(menu: HMENU, flags: u32, id: u32, label: &str) {
@@ -1365,6 +1677,24 @@ unsafe fn handle_right_click(hwnd: HWND, shared: &Shared, lparam: LPARAM) {
             append_menu(hmenu, flags, ID_PIN, label);
         }
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+        let mode_menu = CreatePopupMenu();
+        if !mode_menu.is_null() {
+            for (index, mode) in SummaryMode::ALL.into_iter().enumerate() {
+                append_menu(
+                    mode_menu,
+                    checked(model.mode == mode),
+                    ID_MODE_BASE + index as u32,
+                    menu::mode_label(panel.language, mode),
+                );
+            }
+            let title = wide(model.mode_title);
+            AppendMenuW(
+                hmenu,
+                MF_POPUP | MF_STRING,
+                mode_menu as usize,
+                title.as_ptr(),
+            );
+        }
         append_menu(
             hmenu,
             checked(model.slots == 2),
@@ -1417,6 +1747,10 @@ unsafe fn handle_right_click(hwnd: HWND, shared: &Shared, lparam: LPARAM) {
         ID_OVERVIEW => single_request(model.request(menu::ContextCommand::Overview)),
         ID_SETTINGS => single_request(model.request(menu::ContextCommand::Settings)),
         ID_EXIT => single_request(model.request(menu::ContextCommand::Exit)),
+        command if (ID_MODE_BASE..ID_MODE_BASE + 6).contains(&command) => {
+            let mode = SummaryMode::ALL[(command - ID_MODE_BASE) as usize];
+            single_request(model.request(menu::ContextCommand::Mode(mode)))
+        }
         _ => Vec::new(),
     };
     for request in requests {
@@ -1443,19 +1777,64 @@ unsafe extern "system" fn wnd_proc(
         WM_ERASEBKGND => 1,
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_MOUSEMOVE => {
-            unsafe { handle_mouse_move(hwnd, &shared, lparam) };
+            let (x, y) = point_from(lparam);
+            let dragging = {
+                let mut state = shared.state.borrow_mut();
+                let threshold = scale(4, state.dpi);
+                if let Some(drag) = state.drag.as_mut() {
+                    if (x - drag.start_x).abs() > threshold || (y - drag.start_y).abs() > threshold
+                    {
+                        drag.moved = true;
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if !dragging {
+                unsafe { handle_mouse_move(hwnd, &shared, lparam) };
+            }
             0
         }
         WM_MOUSELEAVE_MSG => {
             clear_hover(&shared);
             0
         }
+        WM_LBUTTONDOWN => {
+            unsafe { handle_left_down(hwnd, &shared, lparam) };
+            0
+        }
         WM_LBUTTONUP => {
-            unsafe { handle_left_click(&shared, lparam) };
+            unsafe { handle_left_up(&shared, lparam) };
             0
         }
         WM_RBUTTONUP => {
             unsafe { handle_right_click(hwnd, &shared, lparam) };
+            0
+        }
+        WM_TIMER if wparam == FADE_TIMER_ID => {
+            let done = {
+                let mut state = shared.state.borrow_mut();
+                let done = state
+                    .fade_start
+                    .map(|start| start.elapsed().as_millis() as u64 >= FADE_DURATION_MS)
+                    .unwrap_or(true);
+                if done {
+                    state.fade_start = None;
+                }
+                done
+            };
+            if done {
+                unsafe {
+                    KillTimer(hwnd, FADE_TIMER_ID);
+                }
+                if shared.state.borrow().fading_out {
+                    post_request(shared.tray_hwnd, &shared.requests, Request::Relayout);
+                }
+            }
+            unsafe {
+                InvalidateRect(hwnd, null(), 0);
+            }
             0
         }
         // 忽略关闭请求，避免摘要窗被外部关闭后永久消失。
@@ -1483,23 +1862,100 @@ unsafe fn paint(hwnd: HWND, state: &State) {
     let dpi = state.dpi;
     let radius = scale(CARD_RADIUS_DIP, dpi);
     let badge_radius = scale(BADGE_RADIUS_DIP, dpi);
+    let progress = state
+        .fade_start
+        .map(|start| fade_progress(start.elapsed().as_millis() as u64, FADE_DURATION_MS))
+        .unwrap_or(1.0);
+    let progress = if state.fading_out && !state.inside {
+        1.0 - progress
+    } else {
+        progress
+    };
+    let mix = |target: u32| blend_color(CARD_BG, target, progress);
     unsafe {
         fill_solid(hdc, client, KEY_COLOR);
         let text_font = create_font(scale(TEXT_FONT_DIP, dpi), FW_SEMIBOLD);
         let mark_font = create_font(scale(MARK_FONT_DIP, dpi), FW_BOLD);
-        for (cell, cell_box) in state.summary.cells.iter().zip(layout.cells.iter()) {
+        for (i, (cell, cell_box)) in state
+            .summary
+            .cells
+            .iter()
+            .zip(layout.cells.iter())
+            .enumerate()
+        {
+            let unchanged = state.fade_other.cells.get(i) == Some(cell);
+            let mix = |target: u32| {
+                if unchanged {
+                    target
+                } else {
+                    blend_color(CARD_BG, target, progress)
+                }
+            };
             let card = cell_box.card.offset(origin.left, origin.top);
-            fill_round(hdc, card, radius, CARD_BG, CARD_BORDER);
+            if state.mode == SummaryMode::Quiet && cell.mark == QUIET_DOT_MARK {
+                let dot = cell_box.mark.offset(origin.left, origin.top);
+                let color = mix(tone_color(cell.tone));
+                fill_round(hdc, dot, dot.width().max(1), color, color);
+                continue;
+            }
+            if state.mode == SummaryMode::DotMatrix {
+                let ring = cell_box.mark.offset(origin.left, origin.top);
+                if cell.mark == URGENT_MARK {
+                    fill_round(
+                        hdc,
+                        card,
+                        card.width(),
+                        tone_color(cell.tone),
+                        tone_color(cell.tone),
+                    );
+                    if !mark_font.is_null() {
+                        let count = cell.text.split_whitespace().next().unwrap_or("!");
+                        draw_text(
+                            hdc,
+                            mark_font,
+                            card,
+                            count,
+                            BADGE_TEXT,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                    }
+                    continue;
+                }
+                draw_ring(
+                    hdc,
+                    ring,
+                    cell.percent,
+                    mix(BAR_TRACK),
+                    mix(tone_color(cell.tone)),
+                    dpi,
+                );
+                // A balance has no denominator. Show its state without inventing a percentage.
+                if (cell.percent.is_none() && cell.tone != Tone::Gray) || cell.percent == Some(0) {
+                    let d = scale(6, dpi);
+                    let x = ring.left + (ring.width() - d) / 2;
+                    let y = ring.top + (ring.height() - d) / 2;
+                    let color = tone_color(cell.tone);
+                    fill_round(hdc, Rect::new(x, y, x + d, y + d), d, color, color);
+                }
+                continue;
+            }
+            fill_round(hdc, card, radius, CARD_BG, mix(CARD_BORDER));
             let mark = cell_box.mark.offset(origin.left, origin.top);
-            let badge = mark_color(&cell.mark);
+            let guide = cell.mark == GUIDE_MARK;
+            let badge = if guide {
+                mix(FOLDED_BG)
+            } else {
+                mix(mark_color(&cell.mark))
+            };
             fill_round(hdc, mark, badge_radius, badge, badge);
             if !mark_font.is_null() {
+                let mark_text = if guide { "?" } else { cell.mark.as_str() };
                 draw_text(
                     hdc,
                     mark_font,
                     mark,
-                    &cell.mark,
-                    BADGE_TEXT,
+                    mark_text,
+                    mix(if guide { FOLDED_TEXT } else { BADGE_TEXT }),
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                 );
             }
@@ -1510,30 +1966,30 @@ unsafe fn paint(hwnd: HWND, state: &State) {
                     text_font,
                     text,
                     &cell.text,
-                    text_color(cell.tone),
+                    mix(text_color(cell.tone)),
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                 );
             }
             if let (Some(bar), Some(percent)) = (cell_box.bar, cell.percent) {
                 let bar = bar.offset(origin.left, origin.top);
-                fill_solid(hdc, bar, BAR_TRACK);
+                fill_solid(hdc, bar, mix(BAR_TRACK));
                 let fill = bar_fill_width(bar.width(), percent);
                 if fill > 0 {
                     let filled = Rect::new(bar.left, bar.top, bar.left + fill, bar.bottom);
-                    fill_solid(hdc, filled, tone_color(cell.tone));
+                    fill_solid(hdc, filled, mix(tone_color(cell.tone)));
                 }
             }
         }
         if let Some(folded) = layout.folded {
             let rect = folded.offset(origin.left, origin.top);
-            fill_round(hdc, rect, radius, FOLDED_BG, CARD_BORDER);
+            fill_round(hdc, rect, radius, mix(FOLDED_BG), mix(CARD_BORDER));
             if !text_font.is_null() {
                 draw_text(
                     hdc,
                     text_font,
                     rect,
                     &format!("+{}", state.summary.folded),
-                    FOLDED_TEXT,
+                    mix(FOLDED_TEXT),
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             }
@@ -1610,6 +2066,64 @@ unsafe fn fill_round(hdc: HDC, rect: Rect, radius: i32, fill: u32, border: u32) 
         SelectObject(hdc, old_pen);
         DeleteObject(brush);
         DeleteObject(pen);
+    }
+}
+
+/// 点阵小环：未知值只画灰色轨道，有分母时才按比例画彩色弧；
+/// 0% 仅画轨道，由调用方加风险色圆心。
+unsafe fn draw_ring(hdc: HDC, rect: Rect, percent: Option<u8>, track: u32, active: u32, dpi: u32) {
+    if rect.is_empty() {
+        return;
+    }
+    let width = scale(2, dpi).max(1);
+    unsafe {
+        let brush = GetStockObject(NULL_BRUSH);
+        let track_pen = CreatePen(PS_SOLID, width, track);
+        if !track_pen.is_null() {
+            let old_pen = SelectObject(hdc, track_pen);
+            let old_brush = SelectObject(hdc, brush);
+            Ellipse(hdc, rect.left, rect.top, rect.right, rect.bottom);
+            SelectObject(hdc, old_pen);
+            SelectObject(hdc, old_brush);
+            DeleteObject(track_pen);
+        }
+        let Some(percent) = percent.filter(|p| *p > 0) else {
+            return;
+        };
+        let active_pen = CreatePen(PS_SOLID, width, active);
+        if active_pen.is_null() {
+            return;
+        }
+        let old_pen = SelectObject(hdc, active_pen);
+        let old_brush = SelectObject(hdc, brush);
+        let percent = percent.min(100);
+        if percent >= 100 {
+            Ellipse(hdc, rect.left, rect.top, rect.right, rect.bottom);
+        } else {
+            let cx = (rect.left + rect.right) / 2;
+            let cy = (rect.top + rect.bottom) / 2;
+            // Arc uses radial rays. Large radii keep 1% and 99% distinct from 0%.
+            let rx = 1024.0;
+            let ry = 1024.0;
+            let angle = (90.0 - 360.0 * f64::from(percent) / 100.0).to_radians();
+            let end_x = (cx as f64 + rx * angle.cos()).round() as i32;
+            let end_y = (cy as f64 - ry * angle.sin()).round() as i32;
+            Arc(
+                hdc,
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom,
+                // GDI traverses counterclockwise. Reverse endpoints for clockwise fill.
+                end_x,
+                end_y,
+                cx,
+                rect.top,
+            );
+        }
+        SelectObject(hdc, old_pen);
+        SelectObject(hdc, old_brush);
+        DeleteObject(active_pen);
     }
 }
 
@@ -2193,5 +2707,154 @@ mod tests {
         let clamped = tooltip_position(edge, size, screen);
         assert!(screen.contains(clamped));
         assert_eq!(clamped.right, screen.right);
+    }
+
+    #[test]
+    fn quiet_dot_and_dot_matrix_layouts_are_scaled_and_clickable() {
+        let quiet_summary = summary(vec![cell(QUIET_DOT_MARK, "", None, Tone::Gray)], 0);
+        for dpi in [96, 120, 144, 168] {
+            let quiet = layout_for_mode(
+                &quiet_summary,
+                SummaryMode::Quiet,
+                dpi,
+                monitor(),
+                work(),
+                Edge::Bottom,
+                TASKBAR,
+            )
+            .unwrap();
+            assert_eq!(
+                quiet.window.width(),
+                scale(QUIET_HIT_DIP + MARGIN_DIP * 2, dpi)
+            );
+            assert_eq!(
+                quiet.window.height(),
+                scale(QUIET_HIT_DIP + MARGIN_DIP * 2, dpi)
+            );
+            assert_eq!(quiet.cells.len(), 1);
+            assert_eq!(quiet.cells[0].mark.width(), scale(QUIET_DOT_DIP, dpi));
+            assert!(quiet.cells[0].card.contains(quiet.cells[0].mark));
+            let origin = quiet.window;
+            assert_eq!(
+                hit_test(
+                    &quiet,
+                    quiet.cells[0].card.left - origin.left + 1,
+                    quiet.cells[0].card.top - origin.top + 1
+                ),
+                Hit::Cell(0)
+            );
+        }
+
+        let dots = summary(
+            vec![
+                cell("DS", "45%", Some(45), Tone::Green),
+                cell("KM", "12%", Some(12), Tone::Yellow),
+                cell("CX", "未知", None, Tone::Gray),
+                cell("GL", "40%?", Some(40), Tone::Gray),
+            ],
+            0,
+        );
+        for dpi in [96, 120, 144, 168] {
+            let layout = layout_for_mode(
+                &dots,
+                SummaryMode::DotMatrix,
+                dpi,
+                monitor(),
+                work(),
+                Edge::Bottom,
+                TASKBAR,
+            )
+            .unwrap();
+            assert_eq!(layout.cells.len(), 4);
+            assert!(layout.folded.is_none());
+            for cell_box in &layout.cells {
+                assert_eq!(cell_box.card.width(), scale(DOT_HIT_DIP, dpi));
+                assert_eq!(cell_box.card.height(), scale(DOT_HIT_DIP, dpi));
+                assert_eq!(cell_box.mark.width(), scale(DOT_RING_DIP, dpi));
+                assert!(cell_box.card.contains(cell_box.mark));
+                assert!(cell_box.bar.is_none());
+            }
+            let origin = layout.window;
+            let second = layout.cells[1].card;
+            assert_eq!(
+                hit_test(
+                    &layout,
+                    second.left - origin.left + second.width() / 2,
+                    second.top - origin.top + second.height() / 2
+                ),
+                Hit::Cell(1)
+            );
+        }
+        // 点阵纵向任务栏也可用。
+        let vertical = layout_for_mode(
+            &dots,
+            SummaryMode::DotMatrix,
+            96,
+            monitor(),
+            work(),
+            Edge::Left,
+            TASKBAR,
+        )
+        .unwrap();
+        assert!(vertical.cells[0].card.top < vertical.cells[1].card.top);
+        assert_eq!(vertical.cells[0].card.left, vertical.cells[1].card.left);
+    }
+
+    #[test]
+    fn ring_ink_tracks_remaining_percentage() {
+        use windows_sys::Win32::Graphics::Gdi::{
+            CreateBitmap, CreateCompatibleDC, DeleteDC, GetPixel,
+        };
+        // A monochrome memory bitmap lets us test the actual GDI arc direction.
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            let bitmap = CreateBitmap(48, 48, 1, 1, std::ptr::null());
+            assert!(!dc.is_null() && !bitmap.is_null());
+            let previous = SelectObject(dc, bitmap);
+            let mut counts = Vec::new();
+            for percent in [0, 1, 25, 50, 75, 99, 100] {
+                let rect = Rect::new(4, 4, 44, 44);
+                fill_solid(dc, Rect::new(0, 0, 48, 48), 0);
+                draw_ring(dc, rect, Some(percent), 0, 0xffffff, 96);
+                let mut count = 0;
+                for x in 0..48 {
+                    for y in 0..48 {
+                        if GetPixel(dc, x, y) == 0xffffff {
+                            count += 1;
+                        }
+                    }
+                }
+                counts.push(count);
+            }
+            SelectObject(dc, previous);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            assert_eq!(counts[0], 0);
+            assert!(
+                counts[1] < counts[2]
+                    && counts[2] < counts[3]
+                    && counts[3] < counts[4]
+                    && counts[4] < counts[5]
+                    && counts[6] > counts[4],
+                "{counts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn carousel_fade_progress_and_blend_stay_in_range() {
+        assert_eq!(fade_progress(0, 160), 0.0);
+        assert_eq!(fade_progress(80, 160), 0.5);
+        assert_eq!(fade_progress(200, 160), 1.0);
+        assert_eq!(fade_progress(100, 0), 1.0);
+        let from = rgb(31, 33, 48);
+        let to = rgb(70, 212, 138);
+        assert_eq!(blend_color(from, to, 0.0), from);
+        assert_eq!(blend_color(from, to, 1.0), to);
+        let mid = blend_color(from, to, 0.5);
+        assert_ne!(mid, from);
+        assert_ne!(mid, to);
+        assert_eq!(blend_color(from, to, -1.0), from);
+        assert_eq!(blend_color(from, to, 2.0), to);
     }
 }

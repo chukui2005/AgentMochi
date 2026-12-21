@@ -1408,13 +1408,18 @@ pub(crate) fn summary_with_risk(
         .iter()
         .map(|local| (local.account.id, local.account.alias.clone()))
         .collect();
-    let input = crate::summary::summary_input_from_locals(locals);
-    let summary = agentmochi_core::summary::summarize_with_risk(
+    let active = crate::activity::update_activity(root, config, locals, preferences, now_unix);
+    let input = crate::summary::summary_input_from_locals_with_active(locals, active);
+    let summary = agentmochi_core::summary::summarize_with_risk_at_page_lang(
         &input,
         preferences,
         &settings.default_map(),
         &labels,
         &overrides,
-    );
+        now_unix,
+        None,
+        settings.language,
+    )
+    .0;
     (summary, risks)
 }

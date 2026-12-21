@@ -160,6 +160,16 @@ pub fn set_enabled(
     })?;
     let revoked = monitor::disable(root, store, id).is_ok();
     coordination::remove_marker(root, account.provider, id);
+    let keep_log = store
+        .load()
+        .map(|config| {
+            config
+                .accounts
+                .iter()
+                .any(|candidate| candidate.enabled && candidate.provider == account.provider)
+        })
+        .unwrap_or(false);
+    crate::activity::clear_account(root, account.provider, id, keep_log);
     Ok(format!(
         "账号 #{}（{}）已禁用，{}；后续不会发起新请求或提醒",
         id,
@@ -250,6 +260,16 @@ pub fn delete(
         .remove_account(account.provider, id)
         .map_err(|_| AccountCommandError::Io)?;
     store.update(|config| config.accounts.retain(|a| a.id != id))?;
+    let keep_log = store
+        .load()
+        .map(|config| {
+            config
+                .accounts
+                .iter()
+                .any(|candidate| candidate.enabled && candidate.provider == account.provider)
+        })
+        .unwrap_or(false);
+    crate::activity::clear_account(root, account.provider, id, keep_log);
     let settings_store = SettingsStore::new(root);
     let default_view_cleared = match settings_store.load() {
         Ok(mut settings) if settings.default_account(account.provider) == Some(id) => {

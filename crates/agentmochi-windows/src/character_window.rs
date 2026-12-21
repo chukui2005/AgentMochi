@@ -874,7 +874,6 @@ mod tests {
     fn desktop_alert_smoke() {
         use agentmochi_core::{alerts::EventKind, model::Provider, settings::Language};
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
-        let foreground = unsafe { GetForegroundWindow() };
         let window = CharacterWindow::create(null_mut(), Rc::new(RefCell::new(vec![]))).unwrap();
         let mut event = UiEvent {
             account_id: 1,
@@ -891,7 +890,13 @@ mod tests {
             let start = std::time::Instant::now();
             window.play(event.clone());
             assert_ne!(unsafe { IsWindowVisible(window.hwnd) }, 0);
-            assert_eq!(foreground, unsafe { GetForegroundWindow() });
+            // The user can switch apps while this 15-second test runs.
+            // Only activation of the alert window is a focus regression.
+            assert_ne!(window.hwnd, unsafe { GetForegroundWindow() });
+            assert_ne!(
+                unsafe { GetWindowLongPtrW(window.hwnd, GWL_EXSTYLE) } as u32 & WS_EX_NOACTIVATE,
+                0
+            );
             let work = primary_monitor().unwrap().work;
             let mut rect = RECT::default();
             unsafe { GetWindowRect(window.hwnd, &mut rect) };
@@ -919,6 +924,7 @@ mod tests {
             );
             let mut msg = MSG::default();
             while unsafe { IsWindowVisible(window.hwnd) } != 0 {
+                assert_ne!(window.hwnd, unsafe { GetForegroundWindow() });
                 assert!(start.elapsed().as_millis() < 5500);
                 while unsafe { PeekMessageW(&mut msg, window.hwnd, 0, 0, PM_REMOVE) } != 0 {
                     unsafe { DispatchMessageW(&msg) };

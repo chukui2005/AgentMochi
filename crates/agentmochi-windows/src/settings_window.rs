@@ -11,8 +11,9 @@ use crate::{
     wide,
 };
 use agentmochi_core::{
+    accounts::provider_key,
     settings::{Language, Settings, SettingsForm},
-    summary::Preferences,
+    summary::{Preferences, SummaryMode, parse_provider_name},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -43,16 +44,16 @@ const CLASS_NAME: &str = "AgentMochiSettings";
 const WINDOW_TITLE_ZH: &str = "AgentMochi 设置";
 const WINDOW_TITLE_EN: &str = "AgentMochi Settings";
 const FONT_DIP: i32 = 13;
-const WIDTH_DIP: i32 = 720;
-const HEIGHT_DIP: i32 = 600;
+const WIDTH_DIP: i32 = 860;
+const HEIGHT_DIP: i32 = 720;
 const PAD_DIP: i32 = 12;
 const GAP_DIP: i32 = 8;
 const ROW_DIP: i32 = 34;
 const CHECK_ROW_DIP: i32 = 28;
 const BUTTON_HEIGHT_DIP: i32 = 28;
 const BUTTON_WIDTH_DIP: i32 = 112;
-const LEFT_WIDTH_DIP: i32 = 320;
-const LABEL_WIDTH_DIP: i32 = 180;
+const LEFT_WIDTH_DIP: i32 = 360;
+const LABEL_WIDTH_DIP: i32 = 220;
 
 const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
 const BM_GETCHECK: u32 = 0x00F0;
@@ -61,6 +62,11 @@ const BST_CHECKED: usize = 1;
 const SS_NOPREFIX: u32 = 0x0080;
 const ES_READONLY: u32 = 0x0800;
 const ES_MULTILINE: u32 = 0x0004;
+const CBS_DROPDOWNLIST: u32 = 0x0003;
+const CB_GETCURSEL: u32 = 0x0147;
+const CB_SETCURSEL: u32 = 0x014E;
+const CB_ADDSTRING: u32 = 0x0143;
+const CB_RESETCONTENT: u32 = 0x014B;
 
 const ID_ENGLISH: i32 = 1;
 const ID_AUTOSTART: i32 = 2;
@@ -89,6 +95,15 @@ const ID_QUIET_END_LABEL: i32 = 25;
 const ID_SKIN_NOTE: i32 = 26;
 const ID_MODE_NOTE: i32 = 27;
 const ID_NOTICE: i32 = 28;
+const ID_CAROUSEL_ALL: i32 = 29;
+const ID_MODE_LABEL: i32 = 30;
+const ID_MODE_COMBO: i32 = 31;
+const ID_FIXED_LABEL: i32 = 32;
+const ID_FIXED_EDIT: i32 = 33;
+const ID_CAROUSEL_LABEL: i32 = 34;
+const ID_CAROUSEL_EDIT: i32 = 35;
+const ID_ACTIVE_LABEL: i32 = 36;
+const ID_ACTIVE_EDIT: i32 = 37;
 
 /// 设置窗口所有可见文案；切换语言时更新控件文本。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,6 +124,11 @@ pub struct Labels {
     pub retention: &'static str,
     pub quiet_start: &'static str,
     pub quiet_end: &'static str,
+    pub mode: &'static str,
+    pub fixed: &'static str,
+    pub carousel_all: &'static str,
+    pub carousel_interval: &'static str,
+    pub active_window: &'static str,
     pub skin_note: &'static str,
     pub mode_note: &'static str,
     pub save: &'static str,
@@ -136,8 +156,13 @@ pub fn labels(language: Language) -> Labels {
             retention: "History retention (days)",
             quiet_start: "Quiet start (HH:MM)",
             quiet_end: "Quiet end (HH:MM)",
+            mode: "Taskbar display mode",
+            fixed: "Fixed services (2–4, in order)",
+            carousel_all: "Carousel includes all normal services (unchecked = pinned only)",
+            carousel_interval: "Carousel interval (3–60 s)",
+            active_window: "Activity expiry window (s)",
             skin_note: "Character/skin: built-in per-service AI-girl placeholders (original temporary art; final artwork pending). External skin packages are not implemented yet (5.6).",
-            mode_note: "Display: smart mode only in this version. Other modes are not shown as available.",
+            mode_note: "Modes: smart, quiet, fixed, dot matrix, carousel, active. Fixed uses 2–4 services (separate from the 2 pins); carousel defaults to pinned only. Activity log authorization is explicit per service via: agentmochi summary activity authorize <service> <absolute path>; revoke with activity revoke. Only file metadata is read.",
             save: "Save",
             close: "Close",
             invalid: "Invalid settings (check thresholds, ranges and HH:MM). Nothing was saved.",
@@ -161,8 +186,13 @@ pub fn labels(language: Language) -> Labels {
             retention: "历史保留期（天）",
             quiet_start: "免打扰开始（HH:MM）",
             quiet_end: "免打扰结束（HH:MM）",
+            mode: "任务栏显示模式",
+            fixed: "固定模式服务（2–4 个，按顺序）",
+            carousel_all: "轮播包含全部正常服务（取消仅置顶）",
+            carousel_interval: "轮播间隔（3–60 秒）",
+            active_window: "活跃过期窗口（秒）",
             skin_note: "角色/皮肤：按服务绑定的内置 AI 娘临时占位素材（原创临时图，最终原画与动画待定稿）；外部皮肤包尚未实现（留待 5.6）。",
-            mode_note: "显示：本版仅提供智能模式；未实现的其他模式不伪装成可用功能。",
+            mode_note: "显示模式：智能、安静、固定、点阵、轮播、活跃。固定模式独立选择 2–4 家服务（不占两家置顶上限）；轮播默认仅置顶。活跃日志需按服务显式授权：agentmochi summary activity authorize <服务> <绝对路径>，revoke 撤销；仅检查文件修改时间。",
             save: "保存",
             close: "关闭",
             invalid: "设置无效（请检查阈值倒置、范围或 HH:MM），未保存任何更改。",
@@ -195,6 +225,15 @@ pub struct Controls {
     pub quiet_start_edit: Rect,
     pub quiet_end_label: Rect,
     pub quiet_end_edit: Rect,
+    pub mode_label: Rect,
+    pub mode_combo: Rect,
+    pub fixed_label: Rect,
+    pub fixed_edit: Rect,
+    pub carousel_all: Rect,
+    pub carousel_label: Rect,
+    pub carousel_edit: Rect,
+    pub active_label: Rect,
+    pub active_edit: Rect,
     pub skin_note: Rect,
     pub mode_note: Rect,
     pub notice: Rect,
@@ -235,14 +274,18 @@ pub fn layout(client_w: i32, client_h: i32, dpi: u32) -> Controls {
     let (retention_label, retention_edit) = field();
     let (quiet_start_label, quiet_start_edit) = field();
     let (quiet_end_label, quiet_end_edit) = field();
-    let notes_top = pad + 7 * row + gap;
+    let (mode_label, mode_combo) = field();
+    let (fixed_label, fixed_edit) = field();
+    let (carousel_label, carousel_edit) = field();
+    let (active_label, active_edit) = field();
+    let notes_top = pad + 11 * row + gap;
     let notes_w = (client_w - pad * 2).max(1);
     let skin_note = Rect::new(pad, notes_top, pad + notes_w, notes_top + scale(46, dpi));
     let mode_note = Rect::new(
         pad,
         skin_note.bottom + gap,
         pad + notes_w,
-        skin_note.bottom + gap + scale(34, dpi),
+        skin_note.bottom + gap + scale(46, dpi),
     );
     let buttons_top = (client_h - pad - button_h).max(pad);
     let notice = Rect::new(
@@ -272,6 +315,7 @@ pub fn layout(client_w: i32, client_h: i32, dpi: u32) -> Controls {
         toast: left(5, check_row),
         character: left(6, check_row),
         quiet_enabled: left(7, check_row),
+        carousel_all: left(8, check_row),
         refresh_label,
         refresh_edit,
         warning_label,
@@ -286,6 +330,14 @@ pub fn layout(client_w: i32, client_h: i32, dpi: u32) -> Controls {
         quiet_start_edit,
         quiet_end_label,
         quiet_end_edit,
+        mode_label,
+        mode_combo,
+        fixed_label,
+        fixed_edit,
+        carousel_label,
+        carousel_edit,
+        active_label,
+        active_edit,
         skin_note,
         mode_note,
         notice,
@@ -303,6 +355,7 @@ struct Handles {
     toast: HWND,
     character: HWND,
     quiet_enabled: HWND,
+    carousel_all: HWND,
     refresh_label: HWND,
     refresh_edit: HWND,
     warning_label: HWND,
@@ -317,6 +370,14 @@ struct Handles {
     quiet_start_edit: HWND,
     quiet_end_label: HWND,
     quiet_end_edit: HWND,
+    mode_label: HWND,
+    mode_combo: HWND,
+    fixed_label: HWND,
+    fixed_edit: HWND,
+    carousel_label: HWND,
+    carousel_edit: HWND,
+    active_label: HWND,
+    active_edit: HWND,
     skin_note: HWND,
     mode_note: HWND,
     notice: HWND,
@@ -325,7 +386,7 @@ struct Handles {
 }
 
 impl Handles {
-    fn all(&self) -> [HWND; 27] {
+    fn all(&self) -> [HWND; 36] {
         [
             self.english,
             self.autostart,
@@ -335,6 +396,7 @@ impl Handles {
             self.toast,
             self.character,
             self.quiet_enabled,
+            self.carousel_all,
             self.refresh_label,
             self.refresh_edit,
             self.warning_label,
@@ -349,6 +411,14 @@ impl Handles {
             self.quiet_start_edit,
             self.quiet_end_label,
             self.quiet_end_edit,
+            self.mode_label,
+            self.mode_combo,
+            self.fixed_label,
+            self.fixed_edit,
+            self.carousel_label,
+            self.carousel_edit,
+            self.active_label,
+            self.active_edit,
             self.skin_note,
             self.mode_note,
             self.notice,
@@ -518,6 +588,14 @@ impl SettingsWindow {
             0,
         );
         let _ = make(
+            "BUTTON",
+            labels.carousel_all,
+            ID_CAROUSEL_ALL,
+            check,
+            controls.carousel_all,
+            0,
+        );
+        let _ = make(
             "STATIC",
             labels.refresh,
             ID_REFRESH_LABEL,
@@ -631,6 +709,56 @@ impl SettingsWindow {
         );
         let _ = make(
             "STATIC",
+            labels.mode,
+            ID_MODE_LABEL,
+            label,
+            controls.mode_label,
+            0,
+        );
+        let _ = make(
+            "COMBOBOX",
+            "",
+            ID_MODE_COMBO,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+            controls.mode_combo,
+            0,
+        );
+        let _ = make(
+            "STATIC",
+            labels.fixed,
+            ID_FIXED_LABEL,
+            label,
+            controls.fixed_label,
+            0,
+        );
+        let _ = make("EDIT", "", ID_FIXED_EDIT, edit, controls.fixed_edit, 0);
+        let _ = make(
+            "STATIC",
+            labels.carousel_interval,
+            ID_CAROUSEL_LABEL,
+            label,
+            controls.carousel_label,
+            0,
+        );
+        let _ = make(
+            "EDIT",
+            "10",
+            ID_CAROUSEL_EDIT,
+            edit,
+            controls.carousel_edit,
+            0,
+        );
+        let _ = make(
+            "STATIC",
+            labels.active_window,
+            ID_ACTIVE_LABEL,
+            label,
+            controls.active_label,
+            0,
+        );
+        let _ = make("EDIT", "180", ID_ACTIVE_EDIT, edit, controls.active_edit, 0);
+        let _ = make(
+            "STATIC",
             labels.skin_note,
             ID_SKIN_NOTE,
             label,
@@ -649,7 +777,7 @@ impl SettingsWindow {
         let _ = make("EDIT", "", ID_NOTICE, notice_style, controls.notice, 0);
         let _ = make("BUTTON", labels.save, ID_SAVE, button, controls.save, 0);
         let _ = make("BUTTON", labels.close, ID_CLOSE, button, controls.close, 0);
-        if handles.len() != 27 || handles.iter().any(|handle| handle.is_null()) {
+        if handles.len() != 36 || handles.iter().any(|handle| handle.is_null()) {
             unsafe { DestroyWindow(hwnd) };
             return None;
         }
@@ -662,25 +790,34 @@ impl SettingsWindow {
             toast: handles[5],
             character: handles[6],
             quiet_enabled: handles[7],
-            refresh_label: handles[8],
-            refresh_edit: handles[9],
-            warning_label: handles[10],
-            warning_edit: handles[11],
-            emergency_label: handles[12],
-            emergency_edit: handles[13],
-            cooldown_label: handles[14],
-            cooldown_edit: handles[15],
-            retention_label: handles[16],
-            retention_edit: handles[17],
-            quiet_start_label: handles[18],
-            quiet_start_edit: handles[19],
-            quiet_end_label: handles[20],
-            quiet_end_edit: handles[21],
-            skin_note: handles[22],
-            mode_note: handles[23],
-            notice: handles[24],
-            save: handles[25],
-            close: handles[26],
+            carousel_all: handles[8],
+            refresh_label: handles[9],
+            refresh_edit: handles[10],
+            warning_label: handles[11],
+            warning_edit: handles[12],
+            emergency_label: handles[13],
+            emergency_edit: handles[14],
+            cooldown_label: handles[15],
+            cooldown_edit: handles[16],
+            retention_label: handles[17],
+            retention_edit: handles[18],
+            quiet_start_label: handles[19],
+            quiet_start_edit: handles[20],
+            quiet_end_label: handles[21],
+            quiet_end_edit: handles[22],
+            mode_label: handles[23],
+            mode_combo: handles[24],
+            fixed_label: handles[25],
+            fixed_edit: handles[26],
+            carousel_label: handles[27],
+            carousel_edit: handles[28],
+            active_label: handles[29],
+            active_edit: handles[30],
+            skin_note: handles[31],
+            mode_note: handles[32],
+            notice: handles[33],
+            save: handles[34],
+            close: handles[35],
         };
         let font = unsafe { create_font(scale(FONT_DIP, dpi), 400) };
         if !font.is_null() {
@@ -820,7 +957,10 @@ fn set_checked(hwnd: HWND, on: bool) {
 }
 
 fn apply_labels(hwnd: HWND, shared: &Shared) {
-    let language = shared.state.borrow().language;
+    let (language, preferences_mode) = {
+        let state = shared.state.borrow();
+        (state.language, state.preferences.mode)
+    };
     let text = labels(language);
     let handles = &shared.handles;
     for (control, value) in [
@@ -839,6 +979,11 @@ fn apply_labels(hwnd: HWND, shared: &Shared) {
         (handles.retention_label, text.retention),
         (handles.quiet_start_label, text.quiet_start),
         (handles.quiet_end_label, text.quiet_end),
+        (handles.mode_label, text.mode),
+        (handles.fixed_label, text.fixed),
+        (handles.carousel_all, text.carousel_all),
+        (handles.carousel_label, text.carousel_interval),
+        (handles.active_label, text.active_window),
         (handles.skin_note, text.skin_note),
         (handles.mode_note, text.mode_note),
         (handles.save, text.save),
@@ -846,8 +991,48 @@ fn apply_labels(hwnd: HWND, shared: &Shared) {
     ] {
         set_text(control, value);
     }
+    let previous = unsafe { SendMessageW(handles.mode_combo, CB_GETCURSEL, 0, 0) } as isize;
+    unsafe {
+        SendMessageW(handles.mode_combo, CB_RESETCONTENT, 0, 0);
+        for mode in SummaryMode::ALL {
+            let item = wide(mode_label(language, mode));
+            SendMessageW(handles.mode_combo, CB_ADDSTRING, 0, item.as_ptr() as isize);
+        }
+    }
+    let selected = if previous >= 0 && (previous as usize) < SummaryMode::ALL.len() {
+        previous as usize
+    } else {
+        mode_index(preferences_mode)
+    };
+    unsafe {
+        SendMessageW(handles.mode_combo, CB_SETCURSEL, selected, 0);
+    }
     let title = wide(text.title);
     unsafe { SetWindowTextW(hwnd, title.as_ptr()) };
+}
+
+fn mode_index(mode: SummaryMode) -> usize {
+    SummaryMode::ALL
+        .iter()
+        .position(|candidate| *candidate == mode)
+        .unwrap_or(0)
+}
+
+fn mode_label(language: Language, mode: SummaryMode) -> &'static str {
+    match (language.is_en(), mode) {
+        (false, SummaryMode::Smart) => "智能",
+        (false, SummaryMode::Quiet) => "安静",
+        (false, SummaryMode::Fixed) => "固定",
+        (false, SummaryMode::DotMatrix) => "点阵",
+        (false, SummaryMode::Carousel) => "轮播",
+        (false, SummaryMode::Active) => "活跃",
+        (true, SummaryMode::Smart) => "Smart",
+        (true, SummaryMode::Quiet) => "Quiet",
+        (true, SummaryMode::Fixed) => "Fixed",
+        (true, SummaryMode::DotMatrix) => "Dot matrix",
+        (true, SummaryMode::Carousel) => "Carousel",
+        (true, SummaryMode::Active) => "Active",
+    }
 }
 
 fn minutes_text(minute: u16) -> String {
@@ -859,6 +1044,28 @@ fn parse_minutes(raw: &str) -> Option<u16> {
     let hour = hour.parse::<u16>().ok()?;
     let minute = minute.parse::<u16>().ok()?;
     (hour < 24 && minute < 60).then_some(hour * 60 + minute)
+}
+
+fn parse_fixed_services(raw: &str) -> Option<Vec<agentmochi_core::model::Provider>> {
+    let mut fixed = Vec::new();
+    for token in raw
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '，')
+        .filter(|token| !token.is_empty())
+    {
+        let provider = parse_provider_name(token)?;
+        if fixed.contains(&provider) {
+            return None;
+        }
+        fixed.push(provider);
+    }
+    if !fixed.is_empty()
+        && !(agentmochi_core::summary::MIN_FIXED_SERVICES
+            ..=agentmochi_core::summary::MAX_FIXED_SERVICES)
+            .contains(&fixed.len())
+    {
+        return None;
+    }
+    Some(fixed)
 }
 
 fn populate(hwnd: HWND, shared: &Shared) {
@@ -874,6 +1081,31 @@ fn populate(hwnd: HWND, shared: &Shared) {
     set_checked(
         handles.quiet_enabled,
         state.settings.alerts.quiet_hours.enabled,
+    );
+    set_checked(handles.carousel_all, state.preferences.carousel_all);
+    unsafe {
+        SendMessageW(
+            handles.mode_combo,
+            CB_SETCURSEL,
+            mode_index(state.preferences.mode),
+            0,
+        );
+    }
+    let fixed_text = state
+        .preferences
+        .fixed
+        .iter()
+        .map(|provider| provider_key(*provider))
+        .collect::<Vec<_>>()
+        .join(" ");
+    set_text(handles.fixed_edit, &fixed_text);
+    set_text(
+        handles.carousel_edit,
+        &state.preferences.carousel_seconds.to_string(),
+    );
+    set_text(
+        handles.active_edit,
+        &state.preferences.active_window_seconds.to_string(),
     );
     set_text(handles.refresh_edit, &state.refresh_seconds.to_string());
     set_text(
@@ -926,6 +1158,21 @@ fn handle_save(shared: &Shared) {
     form.summary_visible = checked(handles.visible);
     form.summary_slots = if checked(handles.slots3) { 3 } else { 2 };
     form.urgent_first = checked(handles.urgent);
+    let mode_selection = unsafe { SendMessageW(handles.mode_combo, CB_GETCURSEL, 0, 0) } as isize;
+    let Some(mode) = (mode_selection >= 0)
+        .then(|| SummaryMode::ALL.get(mode_selection as usize).copied())
+        .flatten()
+    else {
+        set_text(handles.notice, text.invalid);
+        return;
+    };
+    form.summary_mode = mode;
+    form.carousel_all = checked(handles.carousel_all);
+    let Some(fixed_services) = parse_fixed_services(&get_text(handles.fixed_edit)) else {
+        set_text(handles.notice, text.invalid);
+        return;
+    };
+    form.fixed_services = fixed_services;
     form.toast_enabled = checked(handles.toast);
     form.character_enabled = checked(handles.character);
     form.quiet_hours_enabled = checked(handles.quiet_enabled);
@@ -957,6 +1204,14 @@ fn handle_save(shared: &Shared) {
         set_text(handles.notice, text.invalid);
         return;
     };
+    let Some(carousel_seconds) = get_text(handles.carousel_edit).parse::<u32>().ok() else {
+        set_text(handles.notice, text.invalid);
+        return;
+    };
+    let Some(active_window_seconds) = get_text(handles.active_edit).parse::<u32>().ok() else {
+        set_text(handles.notice, text.invalid);
+        return;
+    };
     form.refresh_seconds = refresh;
     form.warning_percent = warning;
     form.emergency_percent = emergency;
@@ -964,6 +1219,8 @@ fn handle_save(shared: &Shared) {
     form.history_retention_days = retention;
     form.quiet_start_minute = quiet_start;
     form.quiet_end_minute = quiet_end;
+    form.carousel_seconds = carousel_seconds;
+    form.active_window_seconds = active_window_seconds;
     if !form.validate() {
         set_text(handles.notice, text.invalid);
         return;
@@ -1069,9 +1326,29 @@ mod tests {
         set_text(h.warning_edit, "40");
         set_text(h.emergency_edit, "10");
         set_text(h.retention_edit, "30");
+        for mode in SummaryMode::ALL {
+            let index = mode_index(mode);
+            assert_eq!(
+                unsafe { SendMessageW(h.mode_combo, CB_SETCURSEL, index, 0) },
+                index as isize
+            );
+        }
+        unsafe {
+            SendMessageW(
+                h.mode_combo,
+                CB_SETCURSEL,
+                mode_index(SummaryMode::Carousel),
+                0,
+            );
+        }
+        set_text(h.active_edit, "240");
+        set_text(h.carousel_edit, "2");
+        handle_save(&window.shared);
+        assert!(queue.borrow().is_empty());
+        set_text(h.carousel_edit, "3");
         handle_save(&window.shared);
         assert!(
-            matches!(queue.borrow().as_slice(),[Request::SaveSettings(form)] if form.language==Language::EnUs && form.warning_percent==40 && form.history_retention_days==30)
+            matches!(queue.borrow().as_slice(),[Request::SaveSettings(form)] if form.language==Language::EnUs && form.warning_percent==40 && form.history_retention_days==30 && form.summary_mode==SummaryMode::Carousel && form.carousel_seconds==3 && form.active_window_seconds==240)
         );
         window.destroy();
     }
@@ -1091,6 +1368,7 @@ mod tests {
                 c.toast,
                 c.character,
                 c.quiet_enabled,
+                c.carousel_all,
                 c.refresh_label,
                 c.refresh_edit,
                 c.warning_label,
@@ -1105,6 +1383,14 @@ mod tests {
                 c.quiet_start_edit,
                 c.quiet_end_label,
                 c.quiet_end_edit,
+                c.mode_label,
+                c.mode_combo,
+                c.fixed_label,
+                c.fixed_edit,
+                c.carousel_label,
+                c.carousel_edit,
+                c.active_label,
+                c.active_edit,
                 c.skin_note,
                 c.mode_note,
                 c.notice,
@@ -1130,11 +1416,42 @@ mod tests {
         assert!(zh.skin_note.contains("外部皮肤包尚未实现"));
         assert!(en.skin_note.contains("AI-girl"));
         assert!(en.skin_note.contains("not implemented"));
-        assert!(zh.mode_note.contains("仅提供智能模式"));
-        assert!(en.mode_note.contains("smart mode only"));
+        assert!(zh.mode_note.contains("智能、安静、固定、点阵、轮播、活跃"));
+        assert!(zh.mode_note.contains("activity authorize"));
+        assert!(
+            en.mode_note
+                .contains("smart, quiet, fixed, dot matrix, carousel, active")
+        );
+        assert!(en.mode_note.contains("activity authorize"));
+        for mode in SummaryMode::ALL {
+            assert!(!mode_label(Language::ZhCn, mode).is_empty());
+            assert!(!mode_label(Language::EnUs, mode).is_empty());
+            assert_ne!(
+                mode_label(Language::ZhCn, mode),
+                mode_label(Language::EnUs, mode)
+            );
+        }
+        assert_eq!(mode_label(Language::ZhCn, SummaryMode::DotMatrix), "点阵");
+        assert_eq!(
+            mode_label(Language::EnUs, SummaryMode::Carousel),
+            "Carousel"
+        );
         assert_eq!(parse_minutes("22:00"), Some(1320));
         assert_eq!(parse_minutes("7:5"), Some(425));
         assert_eq!(parse_minutes("24:00"), None);
         assert_eq!(minutes_text(1320), "22:00");
+        assert_eq!(
+            parse_fixed_services("deepseek, kimi glm openrouter"),
+            Some(vec![
+                agentmochi_core::model::Provider::Deepseek,
+                agentmochi_core::model::Provider::Kimi,
+                agentmochi_core::model::Provider::Glm,
+                agentmochi_core::model::Provider::Openrouter,
+            ])
+        );
+        assert_eq!(parse_fixed_services(""), Some(Vec::new()));
+        assert_eq!(parse_fixed_services("deepseek"), None);
+        assert_eq!(parse_fixed_services("deepseek deepseek"), None);
+        assert_eq!(parse_fixed_services("unknown kimi"), None);
     }
 }
