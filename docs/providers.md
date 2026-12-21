@@ -2,18 +2,18 @@
 
 [返回需求导读](README.md) · [官网与开源实现对照](provider-research.md) · [原始简报 §4.1](agentmochi-requirements.md)
 
-截至 2026-12-17，已核对公开资料，真实账号通过数为 0/9。下表的待验证指运行及对账尚未进行。7 家实测可发覆盖预览版，9 家实测方可发布稳定版。开发任务中的 SiliconFlow 先核验替代来源，旧路径停止使用。
+截至 2026-12-18，已核对公开资料，真实账号通过数为 0/9。下表的待验证指运行及对账尚未进行。7 家实测可发覆盖预览版，9 家实测方可发布稳定版。v0.0.11 复核后：GitHub Copilot 接入官方 SDK 路径但待真实账号对账；Cursor 与 SiliconFlow 中国站缺少可信的个人来源或替代接口，保持明确不可用与原因。
 
 | 服务 | 用户要看到的主指标 | 待核对的数据与异常样例 | 状态 |
 |---|---|---|---|
 | Claude Code | 短周期、周剩余与重置时间 | statusLine 的 used_percentage 为已用比例，首次响应前与窗口缺失分别测试 | 待验证 |
 | Codex | 各窗口剩余，积分单列 | 按实际窗口时长标记，检查账号归属。离线样本不可覆盖更新的在线结果 | 待验证 |
-| Cursor | 套餐剩余，按需消费另列 | 团队 Admin API 不能证明个人剩余，需核验个人来源 | 来源待确认 |
-| GitHub Copilot | 账号权益剩余及周期 | 先测 SDK account.getQuota，区分剩余比例、无限量、字段缺失与零次 | 待验证 |
+| Cursor | 套餐剩余，按需消费另列 | 团队 Admin API 不能证明个人剩余，需核验个人来源 | 来源待确认（已记录阻塞） |
+| GitHub Copilot | 账号权益剩余及周期 | 已接入官方 SDK account.getQuota；区分剩余比例、无限量、字段缺失与零次；待真实账号对账 | 待验证（离线实现完成） |
 | DeepSeek | 各币种可用总额 | 核对赠金、充值金和总额，同一笔钱不重复加总 | 待验证 |
 | Kimi（Moonshot） | API 可用余额 | 区分现金、代金券与可用余额，不能套用 Kimi Code 订阅窗口 | 待验证 |
 | 智谱 GLM | Coding Plan 剩余或 API 余额 | 先测个人版官方插件，确认百分比方向、计量单位和重置周期 | 待验证 |
-| SiliconFlow 中国站 | 账户可用总额 | [旧接口已停服](provider-research.md)，先确认新来源，控制台跳转不算通过 | 接入受阻 |
+| SiliconFlow 中国站 | 账户可用总额 | [旧接口已停服](provider-research.md)，2026-12-18 复核仍无公开替代接口；控制台跳转不算通过 | 接入受阻（明确不可用） |
 | OpenRouter | 账户余额与单 Key 限额分列 | 仅有 Key 数据时明确标记作用范围，无限额不能当作余额无限 | 待验证 |
 
 ## 0.0.5 实现记录
@@ -32,6 +32,16 @@
 ## 0.0.3 实现记录
 
 DeepSeek、Kimi 和 OpenRouter 已通过[离线实现验收](reviews/v0.0.3.md)。未使用授权真实账号，三家待按下列步骤对账。该版本其余六家尚未接入。
+
+## 0.0.11 实现与核验记录（2026-12-18）
+
+| 任务 | 服务 | 已实现范围 | 证据与测试 | 阻塞 / 下一步 |
+| --- | --- | --- | --- | --- |
+| 2.10 | GitHub Copilot | `refresh <ID> --copilot-runtime <绝对 copilot-runtime.exe>`：交互确认别名/登录归属/路径后，经官方 `copilot-sdk 2.0.16-preview.5` 的 `account.getQuota` 查询，解析 `quotaSnapshots`，保留无限量、零次、缺值与 `resetDate`；保存按账号隔离快照，供 `status --json`、摘要、明细与历史读取；不保存 runtime 路径、不读取/保存 GitHub 凭据、不回显上游正文 | [调研复核](provider-research.md#github-copilot任务-210)、`crates/agentmochi-adapters/src/copilot.rs`、`crates/agentmochi-cli/src/copilot.rs`、`tests/copilot_quota.rs`（无限量/零次/缺值/重置周期、超时、鉴权失败、429 等待与恢复、路径校验、非交互拒绝、无路径泄漏）。模拟通过，不计真实对账 | 未用真实 Copilot 账号与 IDE/账户页核对；`account.getQuota`/`resetDate` 为实验性线协议，需要用官方 runtime 版本与脱敏样例对账（记录套餐、runtime 版本、时区、剩余比例、used/entitlement、重置时间）。不启用后台常驻监控（不持久化路径） |
+| 2.9 | Cursor | 无个人剩余查询路径：保持 `unsupported`，在 `providers`、`status --json` 的 `reason` 与面板明细写明“官方仅提供团队 Admin API，团队数据不作为个人剩余”；不发起请求 | [调研复核](provider-research.md#cursor任务-29)、`tests/unavailable_providers.rs` 验证 Cursor/SiliconFlow 零请求与明确原因 | 阻塞原因：Cursor 无官方公开个人额度/剩余 API（论坛官方回复确认），团队 Admin API 仅团队管理数据，第三方内部接口不作为可信来源。下一步：等待官方个人 API 或独立评审团队用量范围；真实账号对照需 Pro 个人页与 Admin API 分开记录 |
+| 2.4 | SiliconFlow 中国站 | 停止轮询旧 `/v1/user/info`；保持 `unsupported`，在 `providers`、`status --json` 的 `reason` 与面板明细写明旧接口 2026-08-14 停服及暂无公开替代接口；不抓取浏览器会话、不以控制台跳转冒充接入 | [调研复核](provider-research.md#siliconflow-中国站任务-24)、官方停服公告与更新日志、`tests/unavailable_providers.rs` 验证零请求与明确原因 | 阻塞原因：官方仅公告后续适时提供账户替代 API，截至 2026-12-18 尚未发布；国际站不能替代中国站。下一步：跟踪官方公告，新增替代接口后补解析与真实账号对账 |
+
+依赖记录：新增 `copilot-sdk = 2.0.16-preview.5`（MIT，Rust 1.94+），通过 `default-features = false, features = ["runtime"]` 使用，避免 SDK 默认构建期下载/内嵌原生 Runtime；`.cargo/config.toml` 设置 `COPILOT_SKIP_CLI_DOWNLOAD=1`；`Cargo.lock` 新增 80 个传递包（含 `ureq 3.4.2`、`native-tls 0.2.18`、`openssl 0.10.82`、`tar 0.4.47`、`zip 9.10.0` 等），不升级既有依赖版本。构建影响：首次编译增加约 1 分钟量级，离线锁定构建通过（需先预取这些 crate）；运行时不下载 Runtime，用户需显式提供官方 `copilot-runtime.exe`。
 
 ## 如何判定一家通过
 

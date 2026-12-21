@@ -2,6 +2,7 @@
 //!
 //! 传输与解析分离，便于离线模拟；请求地址固定在 [`endpoint`] 内，不接受外部输入。
 
+pub mod copilot;
 pub mod endpoint;
 pub mod error;
 pub mod fetch;
@@ -10,6 +11,10 @@ pub mod parse;
 pub mod quota;
 pub mod transport;
 
+pub use copilot::{
+    CopilotMetricKind, CopilotQuotaLimit, CopilotQuotaReport, parse_copilot_quota,
+    parse_iso8601_unix, valid_quota_type,
+};
 pub use endpoint::{BalanceTarget, Scope};
 pub use error::{BalanceError, TransportError};
 pub use fetch::{fetch_balance, fetch_glm_quota};

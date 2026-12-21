@@ -38,6 +38,8 @@ pub const MIN_RETENTION_DAYS: u32 = 1;
 pub const MAX_RETENTION_DAYS: u32 = 3650;
 /// 单次查询返回条数上限。
 pub const MAX_QUERY_LIMIT: usize = 500;
+/// 预测内部回放允许读取更多样本（七天按 3 分钟刷新约 3360 条）。
+pub const MAX_RANGE_SAMPLES: usize = 12_000;
 /// 单条指标 JSON 的最大字节数。
 pub const MAX_METRICS_BYTES: usize = 64 * 1024;
 /// 单条样本允许的最大指标数量。
@@ -284,6 +286,64 @@ impl HistoryStore {
         let account = account_id.to_string();
         let mut rows = statement
             .query(params![key, account, cutoff, now_unix])
+            .map_err(map_sqlite_error)?;
+        let mut samples = Vec::new();
+        while samples.len() < limit {
+            let Some(row) = rows.next().map_err(map_sqlite_error)? else {
+                break;
+            };
+            if let Some(sample) = read_sample(row, provider, account_id) {
+                samples.push(sample);
+            }
+        }
+        Ok(samples)
+    }
+
+    /// 按账号读取 `[since_unix, until_unix]` 内保留期的有效样本，按时间升序。
+    /// 用于风险预测回放；缺库或尚未初始化时返回空且不创建文件。
+    pub fn range_samples(
+        &self,
+        provider: Provider,
+        account_id: u64,
+        since_unix: i64,
+        until_unix: i64,
+        now_unix: i64,
+        limit: usize,
+    ) -> Result<Vec<Sample>, HistoryError> {
+        validate_account(account_id)?;
+        validate_time(since_unix)?;
+        validate_time(until_unix)?;
+        validate_time(now_unix)?;
+        if since_unix > until_unix || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(mut conn) = self.open_read()? else {
+            return Ok(Vec::new());
+        };
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(map_sqlite_error)?;
+        if matches!(inspect_schema(&tx)?, SchemaState::Empty) {
+            return Ok(Vec::new());
+        }
+        let limit = limit.min(MAX_RANGE_SAMPLES);
+        let cutoff = retention_cutoff(now_unix, self.options.history_retention_days());
+        let start = since_unix.max(cutoff);
+        let end = until_unix.min(now_unix);
+        if start > end {
+            return Ok(Vec::new());
+        }
+        let mut statement = tx
+            .prepare(
+                "SELECT provider, account_id, sampled_unix, metrics_json FROM samples \
+                 WHERE provider = ?1 AND account_id = ?2 AND sampled_unix >= ?3 AND sampled_unix <= ?4 \
+                 ORDER BY sampled_unix ASC, id ASC",
+            )
+            .map_err(map_sqlite_error)?;
+        let key = provider_key(provider);
+        let account = account_id.to_string();
+        let mut rows = statement
+            .query(params![key, account, start, end])
             .map_err(map_sqlite_error)?;
         let mut samples = Vec::new();
         while samples.len() < limit {

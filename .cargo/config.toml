@@ -1,0 +1,4 @@
+[env]
+# 不让 copilot-sdk 的构建脚本在编译时下载自带运行时；使用时由用户显式提供
+# 兼容的 copilot-runtime.exe，与现有 --codex-exe 的本地可执行文件边界一致。
+COPILOT_SKIP_CLI_DOWNLOAD = "1"

@@ -1,0 +1,1420 @@
+//! CLI 风险与告警接线：从本地快照/Claude 样本与 SQLite 历史构造预测，
+//! 用统一风险引擎生成摘要覆盖、明细行和提醒事件。
+//!
+//! 预测按账号、指标、单位与周期隔离；告警状态存入 `alerts.json`，首次样本只建基线。
+//! 所有预测与风险计算沿用 core 的纯函数，窗口层只接收已经格式化好的安全文本。
+
+use agentmochi_adapters::{
+    BalanceMetric, CopilotQuotaLimit, Decimal, KeyLimitInfo, parse_iso8601_unix,
+};
+use agentmochi_core::{
+    alerts::{
+        AlertEvent, AlertMemory, AlertObservation, AlertPolicy, AlertStore, EventKind,
+        ObservationError, Suppression, ValidObservation,
+    },
+    config::{Config, ConfigStore},
+    forecast::{
+        BalanceEstimate, BalanceForecast, BalancePoint, ForecastBlocker, QuotaEstimate,
+        QuotaForecast, QuotaPoint, forecast_balance, forecast_quota,
+    },
+    history::MAX_RANGE_SAMPLES,
+    model::{Account, Provider},
+    risk::{
+        AccountRiskInput, MetricRiskInput, PredictionInput, RiskAssessment, RiskLevel, RiskReason,
+        RiskValue, assess_account,
+    },
+    settings::{Language, RiskThresholds, Settings, SettingsStore, local_minute_of_day, localized},
+    summary::{DataState, RiskCellOverride, Summary, Value as SummaryValue},
+};
+use agentmochi_windows::UiEvent;
+use std::collections::BTreeMap;
+
+use crate::{
+    cache,
+    report::{CliMetric, SafeMetric},
+    settings::{history_store, load_settings},
+    summary::{LocalAccount, LocalData, local_accounts},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ForecastView {
+    Quota(QuotaEstimate),
+    Balance(BalanceEstimate),
+    Unavailable(ForecastBlocker),
+    NotApplicable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetricRiskView {
+    pub metric_key: String,
+    pub period_key: String,
+    pub label_zh: String,
+    pub label_en: String,
+    pub value: RiskValue,
+    pub reset_at_unix: Option<i64>,
+    pub reset_text: Option<String>,
+    pub forecast: ForecastView,
+    pub risk: RiskLevel,
+    pub predicted_panic: bool,
+    pub reasons: Vec<RiskReason>,
+}
+
+impl MetricRiskView {
+    pub fn label(&self, language: Language) -> &str {
+        if language.is_en() {
+            &self.label_en
+        } else {
+            &self.label_zh
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountRiskView {
+    pub account_id: u64,
+    pub provider: Provider,
+    pub assessment: RiskAssessment,
+    pub metrics: Vec<MetricRiskView>,
+}
+
+struct HistoryPoint {
+    sampled: i64,
+    metrics: Vec<SafeMetric>,
+}
+
+fn history_points(root: &std::path::Path, account: &Account, now_unix: i64) -> Vec<HistoryPoint> {
+    let since = now_unix.saturating_sub(8 * 86_400).max(0);
+    let Ok(raw) = history_store(root).range_samples(
+        account.provider,
+        account.id,
+        since,
+        now_unix,
+        now_unix,
+        MAX_RANGE_SAMPLES,
+    ) else {
+        return Vec::new();
+    };
+    let mut points = Vec::with_capacity(raw.len());
+    for sample in raw {
+        let Ok(metrics) = serde_json::from_str::<Vec<SafeMetric>>(&sample.metrics_json) else {
+            continue;
+        };
+        points.push(HistoryPoint {
+            sampled: sample.sampled_unix,
+            metrics,
+        });
+    }
+    points
+}
+
+fn upsert_quota(points: &mut Vec<QuotaPoint>, sampled: i64, remaining: Decimal, reset: i64) {
+    if let Some(existing) = points
+        .iter_mut()
+        .find(|point| point.sampled_unix == sampled)
+    {
+        existing.remaining_percent = remaining;
+        existing.reset_at_unix = reset;
+    } else {
+        points.push(QuotaPoint {
+            sampled_unix: sampled,
+            remaining_percent: remaining,
+            reset_at_unix: reset,
+        });
+    }
+}
+
+fn upsert_balance(points: &mut Vec<BalancePoint>, sampled: i64, available: Decimal) {
+    if let Some(existing) = points
+        .iter_mut()
+        .find(|point| point.sampled_unix == sampled)
+    {
+        existing.available = available;
+    } else {
+        points.push(BalancePoint {
+            sampled_unix: sampled,
+            available,
+        });
+    }
+}
+
+fn window_label(limit_id: &str, duration: Option<u32>) -> (String, String) {
+    match (limit_id, duration) {
+        ("five_hour", _) => ("5 小时窗口".to_owned(), "5-hour window".to_owned()),
+        ("seven_day", _) => ("7 天窗口".to_owned(), "7-day window".to_owned()),
+        _ => (format!("窗口 {limit_id}"), format!("Window {limit_id}")),
+    }
+}
+
+fn quota_metric_from_safe(
+    metric: &SafeMetric,
+    limit_id: &str,
+    duration: Option<u32>,
+    now_unix: i64,
+) -> Option<(Decimal, Option<i64>, bool)> {
+    match metric {
+        SafeMetric::Cli(CliMetric::Quota {
+            limit_id: id,
+            duration_minutes,
+            reset_at_unix,
+            used_percent,
+            remaining_percent,
+            expired,
+        }) if id == limit_id && (*duration_minutes == duration || duration.is_none()) => {
+            let reset_passed = reset_at_unix.is_some_and(|reset| reset <= now_unix);
+            if *expired == Some(true) || reset_passed {
+                return None;
+            }
+            let remaining = remaining_percent
+                .or_else(|| used_percent.and_then(|used| Decimal::ONE_HUNDRED.checked_sub(used)))?;
+            Some((
+                remaining.clamp(Decimal::ZERO, Decimal::ONE_HUNDRED),
+                *reset_at_unix,
+                false,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn copilot_series(history: &[HistoryPoint], quota_type: &str) -> Vec<QuotaPoint> {
+    let mut points = Vec::new();
+    for hp in history {
+        for metric in &hp.metrics {
+            if let SafeMetric::Copilot(CopilotQuotaLimit {
+                quota_type: kind,
+                remaining_percentage: Some(remaining),
+                reset_at_unix: Some(reset),
+                unlimited: false,
+                ..
+            }) = metric
+                && kind == quota_type
+                && *reset > 0
+            {
+                upsert_quota(
+                    &mut points,
+                    hp.sampled,
+                    (*remaining).clamp(Decimal::ZERO, Decimal::ONE_HUNDRED),
+                    *reset,
+                );
+            }
+        }
+    }
+    points
+}
+
+fn quota_series_from_history(
+    history: &[HistoryPoint],
+    limit_id: &str,
+    duration: Option<u32>,
+    now_unix: i64,
+) -> Vec<QuotaPoint> {
+    let mut points = Vec::new();
+    for hp in history {
+        for metric in &hp.metrics {
+            if let Some((remaining, Some(reset), _)) =
+                quota_metric_from_safe(metric, limit_id, duration, now_unix)
+            {
+                upsert_quota(&mut points, hp.sampled, remaining, reset);
+            }
+        }
+    }
+    points
+}
+
+fn balance_series(history: &[HistoryPoint], currency: &str) -> Vec<BalancePoint> {
+    let mut points = Vec::new();
+    for hp in history {
+        for metric in &hp.metrics {
+            if let SafeMetric::Balance(BalanceMetric::Balance(amount)) = metric
+                && amount.currency.code() == currency
+                && let Some(available) = amount.available
+            {
+                upsert_balance(&mut points, hp.sampled, available);
+            }
+        }
+    }
+    points
+}
+
+fn quota_forecast_view(
+    points: &[QuotaPoint],
+    reset_at_unix: Option<i64>,
+    now_unix: i64,
+    max_gap: i64,
+) -> ForecastView {
+    let Some(reset) = reset_at_unix else {
+        return ForecastView::NotApplicable;
+    };
+    if reset <= now_unix {
+        return ForecastView::Unavailable(ForecastBlocker::ResetPassed);
+    }
+    match forecast_quota(points, now_unix, max_gap) {
+        QuotaForecast::Estimate(estimate) => ForecastView::Quota(estimate),
+        QuotaForecast::Unavailable(blocker) => ForecastView::Unavailable(blocker),
+    }
+}
+
+fn balance_forecast_view(points: &[BalancePoint], now_unix: i64) -> ForecastView {
+    match forecast_balance(points, now_unix) {
+        BalanceForecast::Estimate(estimate) => ForecastView::Balance(estimate),
+        BalanceForecast::Unavailable(blocker) => ForecastView::Unavailable(blocker),
+    }
+}
+
+fn key_limit_percent(info: &KeyLimitInfo) -> Option<Decimal> {
+    let remaining = info.remaining?;
+    let limit = info.limit.filter(|limit| *limit > Decimal::ZERO)?;
+    let percent = if remaining >= limit {
+        Decimal::ONE_HUNDRED
+    } else if remaining <= Decimal::ZERO {
+        Decimal::ZERO
+    } else {
+        remaining
+            .checked_div(limit)
+            .and_then(|ratio| ratio.checked_mul(Decimal::ONE_HUNDRED))
+            .filter(|value| *value > Decimal::ZERO)
+            .map(|value| value.clamp(Decimal::ZERO, Decimal::ONE_HUNDRED))
+            .unwrap_or_else(|| Decimal::new(1, 28))
+    };
+    Some(percent)
+}
+
+fn build_metrics(
+    local: &LocalAccount,
+    history: &[HistoryPoint],
+    config: &Config,
+    now_unix: i64,
+) -> Vec<MetricRiskView> {
+    let max_gap = i64::from(config.refresh_seconds.max(1))
+        .saturating_mul(2)
+        .max(60);
+    let mut metrics = Vec::new();
+    let snapshot_time = match &local.data {
+        LocalData::Snapshot(snapshot) => snapshot.last_success_unix,
+        LocalData::Claude(sample) => Some(sample.observed_at_unix),
+        LocalData::None => None,
+    };
+    match &local.data {
+        LocalData::Snapshot(snapshot) => {
+            for metric in &snapshot.metrics {
+                match metric {
+                    SafeMetric::Balance(BalanceMetric::Balance(amount)) => {
+                        let currency = amount.currency.code();
+                        let Some(available) = amount.available else {
+                            continue;
+                        };
+                        let mut series = balance_series(history, currency);
+                        if let Some(sampled) = snapshot_time {
+                            upsert_balance(&mut series, sampled, available);
+                        }
+                        let forecast = balance_forecast_view(&series, now_unix);
+                        metrics.push(MetricRiskView {
+                            metric_key: format!("balance:{currency}"),
+                            period_key: format!("balance:{currency}"),
+                            label_zh: format!("可用余额 {currency}"),
+                            label_en: format!("Available balance {currency}"),
+                            value: RiskValue::Amount {
+                                currency: currency.to_owned(),
+                                amount: available,
+                            },
+                            reset_at_unix: None,
+                            reset_text: None,
+                            forecast,
+                            risk: RiskLevel::Normal,
+                            predicted_panic: false,
+                            reasons: Vec::new(),
+                        });
+                    }
+                    SafeMetric::Balance(BalanceMetric::KeyLimit(info)) => {
+                        let currency = info.currency.code();
+                        let Some(remaining) = info.remaining else {
+                            continue;
+                        };
+                        let reset_at = info.reset.as_deref().and_then(parse_iso8601_unix);
+                        let reset_text = info.reset.clone();
+                        let (value, forecast) = match key_limit_percent(info) {
+                            Some(percent) => {
+                                (RiskValue::Percent(percent), ForecastView::NotApplicable)
+                            }
+                            None => (
+                                RiskValue::Amount {
+                                    currency: currency.to_owned(),
+                                    amount: remaining,
+                                },
+                                ForecastView::NotApplicable,
+                            ),
+                        };
+                        metrics.push(MetricRiskView {
+                            metric_key: format!("key_limit:{currency}"),
+                            period_key: format!(
+                                "key_limit:{currency}:{}",
+                                reset_text.as_deref().unwrap_or("none")
+                            ),
+                            label_zh: "Key 剩余".to_owned(),
+                            label_en: "Key remaining".to_owned(),
+                            value,
+                            reset_at_unix: reset_at,
+                            reset_text,
+                            forecast,
+                            risk: RiskLevel::Normal,
+                            predicted_panic: false,
+                            reasons: Vec::new(),
+                        });
+                    }
+                    SafeMetric::Balance(BalanceMetric::Credits(info)) => {
+                        let currency = info.currency.code();
+                        let Some(remaining) = info.remaining else {
+                            continue;
+                        };
+                        metrics.push(MetricRiskView {
+                            metric_key: format!("credits:{currency}"),
+                            period_key: format!("credits:{currency}"),
+                            label_zh: "账户剩余".to_owned(),
+                            label_en: "Account remaining".to_owned(),
+                            value: RiskValue::Amount {
+                                currency: currency.to_owned(),
+                                amount: remaining,
+                            },
+                            reset_at_unix: None,
+                            reset_text: None,
+                            forecast: ForecastView::NotApplicable,
+                            risk: RiskLevel::Normal,
+                            predicted_panic: false,
+                            reasons: Vec::new(),
+                        });
+                    }
+                    SafeMetric::Copilot(limit) => {
+                        let quota_type = &limit.quota_type;
+                        let reset_at = limit.reset_at_unix;
+                        let (value, forecast) = if limit.unlimited {
+                            (RiskValue::Unlimited, ForecastView::NotApplicable)
+                        } else if let Some(remaining) = limit.remaining_percentage {
+                            let mut series = copilot_series(history, quota_type);
+                            if let (Some(reset), Some(sampled)) = (reset_at, snapshot_time) {
+                                upsert_quota(
+                                    &mut series,
+                                    sampled,
+                                    remaining.clamp(Decimal::ZERO, Decimal::ONE_HUNDRED),
+                                    reset,
+                                );
+                            }
+                            let forecast =
+                                quota_forecast_view(&series, reset_at, now_unix, max_gap);
+                            (
+                                RiskValue::Percent(
+                                    remaining.clamp(Decimal::ZERO, Decimal::ONE_HUNDRED),
+                                ),
+                                forecast,
+                            )
+                        } else {
+                            (
+                                RiskValue::Missing,
+                                quota_forecast_view(&[], reset_at, now_unix, max_gap),
+                            )
+                        };
+                        metrics.push(MetricRiskView {
+                            metric_key: format!("copilot:{quota_type}"),
+                            period_key: format!(
+                                "copilot:{quota_type}:reset:{}",
+                                reset_at
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_else(|| "none".into())
+                            ),
+                            label_zh: format!("Copilot {quota_type}"),
+                            label_en: format!("Copilot {quota_type}"),
+                            value,
+                            reset_at_unix: reset_at,
+                            reset_text: None,
+                            forecast,
+                            risk: RiskLevel::Normal,
+                            predicted_panic: false,
+                            reasons: Vec::new(),
+                        });
+                    }
+                    SafeMetric::Glm(_) => {}
+                    SafeMetric::Cli(CliMetric::Quota {
+                        limit_id,
+                        duration_minutes,
+                        reset_at_unix,
+                        used_percent,
+                        remaining_percent,
+                        expired,
+                    }) => {
+                        let (label_zh, label_en) = window_label(limit_id, *duration_minutes);
+                        let reset_passed = reset_at_unix.is_some_and(|reset| reset <= now_unix);
+                        let remaining = if *expired == Some(true) || reset_passed {
+                            None
+                        } else {
+                            remaining_percent
+                                .or_else(|| {
+                                    used_percent
+                                        .and_then(|used| Decimal::ONE_HUNDRED.checked_sub(used))
+                                })
+                                .map(|value| value.clamp(Decimal::ZERO, Decimal::ONE_HUNDRED))
+                        };
+                        let (value, forecast) = match remaining {
+                            Some(remaining) => {
+                                let mut series = quota_series_from_history(
+                                    history,
+                                    limit_id,
+                                    *duration_minutes,
+                                    now_unix,
+                                );
+                                if let (Some(reset), Some(sampled)) = (reset_at_unix, snapshot_time)
+                                {
+                                    upsert_quota(&mut series, sampled, remaining, *reset);
+                                }
+                                let forecast =
+                                    quota_forecast_view(&series, *reset_at_unix, now_unix, max_gap);
+                                (RiskValue::Percent(remaining), forecast)
+                            }
+                            None => (
+                                RiskValue::Missing,
+                                quota_forecast_view(&[], *reset_at_unix, now_unix, max_gap),
+                            ),
+                        };
+                        metrics.push(MetricRiskView {
+                            metric_key: format!(
+                                "quota:{limit_id}:{}",
+                                duration_minutes
+                                    .map(|d| d.to_string())
+                                    .unwrap_or_else(|| "none".into())
+                            ),
+                            period_key: format!(
+                                "quota:{limit_id}:reset:{}",
+                                reset_at_unix
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_else(|| "none".into())
+                            ),
+                            label_zh,
+                            label_en,
+                            value,
+                            reset_at_unix: *reset_at_unix,
+                            reset_text: None,
+                            forecast,
+                            risk: RiskLevel::Normal,
+                            predicted_panic: false,
+                            reasons: Vec::new(),
+                        });
+                    }
+                    SafeMetric::Cli(CliMetric::CodexCredits { balance, .. }) => {
+                        let Some(balance) = balance else {
+                            continue;
+                        };
+                        metrics.push(MetricRiskView {
+                            metric_key: "codex_credits".to_owned(),
+                            period_key: "codex_credits".to_owned(),
+                            label_zh: "Codex 积分".to_owned(),
+                            label_en: "Codex credits".to_owned(),
+                            value: RiskValue::Amount {
+                                currency: String::new(),
+                                amount: *balance,
+                            },
+                            reset_at_unix: None,
+                            reset_text: None,
+                            forecast: ForecastView::NotApplicable,
+                            risk: RiskLevel::Normal,
+                            predicted_panic: false,
+                            reasons: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+        LocalData::Claude(sample) => {
+            for window in &sample.windows {
+                let (label_zh, label_en) = window_label(&window.limit_id, window.duration_minutes);
+                let reset_passed = window.reset_at_unix.is_some_and(|reset| reset <= now_unix);
+                let remaining = if reset_passed {
+                    None
+                } else {
+                    window
+                        .remaining_percent()
+                        .map(|value| value.clamp(Decimal::ZERO, Decimal::ONE_HUNDRED))
+                };
+                let (value, forecast) = match remaining {
+                    Some(remaining) => {
+                        let mut series = quota_series_from_history(
+                            history,
+                            &window.limit_id,
+                            window.duration_minutes,
+                            now_unix,
+                        );
+                        if let Some(reset) = window.reset_at_unix {
+                            upsert_quota(&mut series, sample.observed_at_unix, remaining, reset);
+                        }
+                        let forecast =
+                            quota_forecast_view(&series, window.reset_at_unix, now_unix, max_gap);
+                        (RiskValue::Percent(remaining), forecast)
+                    }
+                    None => (
+                        RiskValue::Missing,
+                        quota_forecast_view(&[], window.reset_at_unix, now_unix, max_gap),
+                    ),
+                };
+                metrics.push(MetricRiskView {
+                    metric_key: format!(
+                        "quota:{}:{}",
+                        window.limit_id,
+                        window
+                            .duration_minutes
+                            .map(|d| d.to_string())
+                            .unwrap_or_else(|| "none".into())
+                    ),
+                    period_key: format!(
+                        "quota:{}:reset:{}",
+                        window.limit_id,
+                        window
+                            .reset_at_unix
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "none".into())
+                    ),
+                    label_zh,
+                    label_en,
+                    value,
+                    reset_at_unix: window.reset_at_unix,
+                    reset_text: None,
+                    forecast,
+                    risk: RiskLevel::Normal,
+                    predicted_panic: false,
+                    reasons: Vec::new(),
+                });
+            }
+        }
+        LocalData::None => {}
+    }
+    metrics
+}
+
+fn metric_input(metric: &MetricRiskView) -> MetricRiskInput {
+    let prediction = match &metric.forecast {
+        ForecastView::Quota(estimate) => Some(PredictionInput::Quota(estimate.clone())),
+        ForecastView::Balance(estimate) => Some(PredictionInput::Balance(estimate.clone())),
+        _ => None,
+    };
+    let blocker = match &metric.forecast {
+        ForecastView::Unavailable(blocker) => Some(*blocker),
+        _ => None,
+    };
+    MetricRiskInput {
+        metric_key: metric.metric_key.clone(),
+        period_key: metric.period_key.clone(),
+        value: metric.value.clone(),
+        reset_at_unix: metric.reset_at_unix,
+        prediction,
+        forecast_blocker: blocker,
+    }
+}
+
+fn finalize_account_risk(
+    local: &LocalAccount,
+    thresholds: &RiskThresholds,
+    mut metrics: Vec<MetricRiskView>,
+) -> AccountRiskView {
+    let trusted = local.observation.state == DataState::Ok;
+    let auth_failed = local.observation.state == DataState::AuthFailed;
+    for metric in &mut metrics {
+        let input = AccountRiskInput {
+            account_id: local.account.id,
+            provider: local.account.provider,
+            trusted,
+            auth_failed,
+            metrics: vec![metric_input(metric)],
+        };
+        let assessment = assess_account(&input, thresholds);
+        metric.risk = assessment.level;
+        metric.predicted_panic = assessment.predicted_panic;
+        metric.reasons = assessment.reasons;
+    }
+    let input = AccountRiskInput {
+        account_id: local.account.id,
+        provider: local.account.provider,
+        trusted,
+        auth_failed,
+        metrics: metrics.iter().map(metric_input).collect(),
+    };
+    let assessment = assess_account(&input, thresholds);
+    AccountRiskView {
+        account_id: local.account.id,
+        provider: local.account.provider,
+        assessment,
+        metrics,
+    }
+}
+
+/// 评估一批已读取的本地账号；纯本地读取，不联网、不写文件。
+pub(crate) fn assess_locals(
+    root: &std::path::Path,
+    config: &Config,
+    locals: &[LocalAccount],
+    settings: &Settings,
+    now_unix: i64,
+) -> BTreeMap<u64, AccountRiskView> {
+    let thresholds = RiskThresholds::from_settings(settings);
+    let mut map = BTreeMap::new();
+    for local in locals {
+        let history = history_points(root, &local.account, now_unix);
+        let metrics = build_metrics(local, &history, config, now_unix);
+        let view = finalize_account_risk(local, &thresholds, metrics);
+        map.insert(local.account.id, view);
+    }
+    map
+}
+
+/// 读取配置与本地数据，生成风险视图（摘要/明细/CLI 共用）。
+pub fn assess_root(root: &std::path::Path, now_unix: i64) -> BTreeMap<u64, AccountRiskView> {
+    let store = ConfigStore::new(root);
+    let Ok(config) = store.load() else {
+        return BTreeMap::new();
+    };
+    let settings = load_settings(root);
+    let locals = local_accounts(root, &config, now_unix);
+    assess_locals(root, &config, &locals, &settings, now_unix)
+}
+
+pub fn summary_overrides(
+    risks: &BTreeMap<u64, AccountRiskView>,
+) -> BTreeMap<u64, RiskCellOverride> {
+    let mut map = BTreeMap::new();
+    for (id, view) in risks {
+        if !view.assessment.trusted || view.assessment.auth_failed {
+            continue;
+        }
+        let primary = view
+            .assessment
+            .primary_index
+            .and_then(|index| view.metrics.get(index))
+            .map(|metric| risk_to_summary_value(&metric.value));
+        map.insert(
+            *id,
+            RiskCellOverride {
+                level: view.assessment.level,
+                primary_value: primary,
+                predicted_panic: view.assessment.predicted_panic,
+            },
+        );
+    }
+    map
+}
+
+fn risk_to_summary_value(value: &RiskValue) -> SummaryValue {
+    match value {
+        RiskValue::Percent(value) => SummaryValue::Percent(*value),
+        RiskValue::Amount { currency, amount } => SummaryValue::Amount {
+            currency: currency.clone(),
+            amount: *amount,
+        },
+        RiskValue::Unlimited => SummaryValue::Unlimited,
+        RiskValue::Missing => SummaryValue::Missing,
+    }
+}
+
+pub fn raw_value_text(language: Language, value: &RiskValue) -> String {
+    match value {
+        RiskValue::Percent(value) => format!("{}%", value.normalize()),
+        RiskValue::Amount { currency, amount } => {
+            if currency.is_empty() {
+                format!("{}", amount.normalize())
+            } else {
+                format!("{} {}", amount.normalize(), currency)
+            }
+        }
+        RiskValue::Unlimited => localized(language, "无限量", "unlimited").to_string(),
+        RiskValue::Missing => localized(language, "未知", "unknown").to_string(),
+    }
+}
+
+/// Unix 秒转 UTC `YYYY-MM-DD HH:MM UTC`，用于展示重置时间与预计耗尽时间。
+pub fn format_utc(unix: i64) -> String {
+    let days = unix.div_euclid(86_400);
+    let seconds = unix.rem_euclid(86_400);
+    let hour = seconds / 3_600;
+    let minute = (seconds % 3_600) / 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + i64::from(month <= 2);
+    (year, month as u32, day as u32)
+}
+
+pub fn forecast_lines(language: Language, metric: &MetricRiskView) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(reset) = metric.reset_at_unix {
+        lines.push(localized(
+            language,
+            &format!("重置时间：{}", format_utc(reset)),
+            &format!("Reset time: {}", format_utc(reset)),
+        ));
+    } else if let Some(text) = &metric.reset_text {
+        lines.push(localized(
+            language,
+            &format!("重置周期：{text}"),
+            &format!("Reset period: {text}"),
+        ));
+    } else {
+        lines.push(localized(language, "重置时间：未知", "Reset time: unknown"));
+    }
+    match &metric.forecast {
+        ForecastView::Quota(estimate) => {
+            lines.push(localized(
+                language,
+                &format!(
+                    "估算依据：近 30 分钟 {} 个连续同周期样本，首 {}% → 末 {}%，消耗速率 {}/分钟",
+                    estimate.sample_count,
+                    estimate.first_remaining.normalize(),
+                    estimate.last_remaining.normalize(),
+                    estimate.rate_per_minute.normalize()
+                ),
+                &format!(
+                    "Estimate basis: {} contiguous same-period samples in last 30 min, first {}% -> last {}%, rate {}/min",
+                    estimate.sample_count,
+                    estimate.first_remaining.normalize(),
+                    estimate.last_remaining.normalize(),
+                    estimate.rate_per_minute.normalize()
+                ),
+            ));
+            lines.push(localized(
+                language,
+                &format!(
+                    "预计耗尽：{}（{}）",
+                    format_utc(estimate.eta_unix),
+                    if estimate.exhausts_before_reset {
+                        "严格早于重置"
+                    } else {
+                        "不早于重置"
+                    }
+                ),
+                &format!(
+                    "Estimated exhaustion: {} ({})",
+                    format_utc(estimate.eta_unix),
+                    if estimate.exhausts_before_reset {
+                        "strictly before reset"
+                    } else {
+                        "not before reset"
+                    }
+                ),
+            ));
+        }
+        ForecastView::Balance(estimate) => {
+            lines.push(localized(
+                language,
+                &format!(
+                    "估算依据：七个完整日日均消耗 {}（每日 {}）",
+                    estimate.average_daily.normalize(),
+                    estimate
+                        .daily_consumption
+                        .iter()
+                        .map(|value| value.normalize().to_string())
+                        .collect::<Vec<_>>()
+                        .join("、")
+                ),
+                &format!(
+                    "Estimate basis: 7 complete days average daily consumption {} (daily {})",
+                    estimate.average_daily.normalize(),
+                    estimate
+                        .daily_consumption
+                        .iter()
+                        .map(|value| value.normalize().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ));
+            lines.push(localized(
+                language,
+                &format!(
+                    "预计可用：{} 天（{}）",
+                    estimate.days_remaining.normalize(),
+                    if estimate.warning_under_three_days {
+                        "不足三天"
+                    } else {
+                        "不少于三天"
+                    }
+                ),
+                &format!(
+                    "Estimated days remaining: {} ({})",
+                    estimate.days_remaining.normalize(),
+                    if estimate.warning_under_three_days {
+                        "under three days"
+                    } else {
+                        "at least three days"
+                    }
+                ),
+            ));
+        }
+        ForecastView::Unavailable(blocker) => {
+            let zh = match blocker {
+                ForecastBlocker::NotEnoughSamples => {
+                    "样本不足，至少需要同周期近 30 分钟三个连续有效样本或七个完整日数据"
+                }
+                ForecastBlocker::NonPositiveConsumption => "近期没有正消耗，无法估算耗尽时间",
+                ForecastBlocker::RecoveredOrRefund => "检测到回升、充值或退款，已停止沿用旧估算",
+                ForecastBlocker::CrossPeriod => "重置周期已变化，已停止沿用旧周期估算",
+                ForecastBlocker::Gap => "样本断档过长，已停止沿用旧估算",
+                ForecastBlocker::ResetPassed => "重置时间已过，等待新样本确认",
+                ForecastBlocker::MissingDays => "七个完整日中存在缺失日，无法估算日均消耗",
+            };
+            let en = match blocker {
+                ForecastBlocker::NotEnoughSamples => {
+                    "Not enough contiguous same-period samples (30 min) or complete days (7)"
+                }
+                ForecastBlocker::NonPositiveConsumption => {
+                    "No positive consumption recently; cannot estimate exhaustion"
+                }
+                ForecastBlocker::RecoveredOrRefund => {
+                    "Recovery, top-up or refund detected; old estimate discarded"
+                }
+                ForecastBlocker::CrossPeriod => {
+                    "Reset period changed; old-period estimate discarded"
+                }
+                ForecastBlocker::Gap => "Long sample gap; old estimate discarded",
+                ForecastBlocker::ResetPassed => "Reset time passed; waiting for a new sample",
+                ForecastBlocker::MissingDays => "Missing complete day(s) in the last seven days",
+            };
+            lines.push(localized(
+                language,
+                &format!("无法估算：{zh}"),
+                &format!("No estimate: {en}"),
+            ));
+        }
+        ForecastView::NotApplicable => lines.push(localized(
+            language,
+            "无法估算：缺少可比较的同周期重置时间",
+            "No estimate: no comparable period reset time",
+        )),
+    }
+    lines
+}
+
+pub fn reason_text(language: Language, reason: &RiskReason) -> String {
+    match reason {
+        RiskReason::Threshold { level } => localized(
+            language,
+            &format!("达到{}阈值", risk_level_label(language, *level)),
+            &format!("reached {} threshold", risk_level_label(language, *level)),
+        ),
+        RiskReason::PredictedExhaustion {
+            remaining,
+            eta_unix,
+            reset_at_unix,
+        } => localized(
+            language,
+            &format!(
+                "按当前速率预计 {} 耗尽，早于 {} 重置（当前 {}%）",
+                format_utc(*eta_unix),
+                format_utc(*reset_at_unix),
+                remaining.normalize()
+            ),
+            &format!(
+                "estimated to exhaust at {}, before reset at {} (current {}%)",
+                format_utc(*eta_unix),
+                format_utc(*reset_at_unix),
+                remaining.normalize()
+            ),
+        ),
+        RiskReason::LowBalanceDays {
+            currency,
+            days_remaining,
+            average_daily,
+        } => localized(
+            language,
+            &format!(
+                "七日日均消耗 {} {currency}，预计可用 {} 天，不足三天",
+                average_daily.normalize(),
+                days_remaining.normalize()
+            ),
+            &format!(
+                "7-day average daily spend {} {currency}; about {} days left, under three days",
+                average_daily.normalize(),
+                days_remaining.normalize()
+            ),
+        ),
+        RiskReason::AuthFailed => localized(
+            language,
+            "授权失效，请重新登录后刷新",
+            "Authorization failed; sign in again and refresh",
+        )
+        .to_string(),
+    }
+}
+
+pub fn risk_level_label(language: Language, level: RiskLevel) -> String {
+    match level {
+        RiskLevel::Normal => localized(language, "正常", "normal"),
+        RiskLevel::Warning => localized(language, "警告", "warning"),
+        RiskLevel::Emergency => localized(language, "紧急", "emergency"),
+        RiskLevel::Exhausted => localized(language, "耗尽", "exhausted"),
+    }
+}
+
+/// 面板明细中的风险与预测行（每个指标附带原始值与估算依据）。
+pub fn detail_lines(language: Language, view: &AccountRiskView) -> Vec<String> {
+    let mut lines = Vec::new();
+    let assessment = &view.assessment;
+    if assessment.auth_failed {
+        lines.push(localized(
+            language,
+            "风险：紧急（已登录后授权失效）",
+            "Risk: emergency (authorization failed after sign-in)",
+        ));
+    } else if assessment.trusted {
+        lines.push(localized(
+            language,
+            &format!(
+                "风险：{}（{}）",
+                risk_level_label(language, assessment.level),
+                if assessment.reasons.is_empty() {
+                    "未触发阈值或预测".to_owned()
+                } else {
+                    assessment
+                        .reasons
+                        .iter()
+                        .map(|reason| reason_text(language, reason))
+                        .collect::<Vec<_>>()
+                        .join("；")
+                }
+            ),
+            &format!(
+                "Risk: {} ({})",
+                risk_level_label(language, assessment.level),
+                if assessment.reasons.is_empty() {
+                    "no threshold or prediction triggered".to_owned()
+                } else {
+                    assessment
+                        .reasons
+                        .iter()
+                        .map(|reason| reason_text(language, reason))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                }
+            ),
+        ));
+    }
+    for metric in &view.metrics {
+        let label = if language.is_en() {
+            &metric.label_en
+        } else {
+            &metric.label_zh
+        };
+        lines.push(localized(
+            language,
+            &format!(
+                "{label}：原始值 {}，风险 {}",
+                raw_value_text(language, &metric.value),
+                risk_level_label(language, metric.risk)
+            ),
+            &format!(
+                "{label}: raw value {}, risk {}",
+                raw_value_text(language, &metric.value),
+                risk_level_label(language, metric.risk)
+            ),
+        ));
+        for reason in &metric.reasons {
+            lines.push(localized(
+                language,
+                &format!("  原因：{}", reason_text(language, reason)),
+                &format!("  Reason: {}", reason_text(language, reason)),
+            ));
+        }
+        lines.extend(forecast_lines(language, metric));
+    }
+    lines
+}
+
+pub fn suppression_for(
+    settings: &Settings,
+    muted_until_unix: Option<i64>,
+    fullscreen: bool,
+    system_dnd: bool,
+    local_minute: u16,
+) -> Suppression {
+    Suppression {
+        fullscreen,
+        system_dnd,
+        quiet_hours_active: settings.alerts.quiet_hours.enabled
+            && settings.alerts.quiet_hours.contains(local_minute),
+        muted_until_unix,
+    }
+}
+
+fn event_title(_language: Language, provider: Provider, alias: &str) -> String {
+    let service = provider_display(provider);
+    format!("AgentMochi · {service} · {alias}")
+}
+
+pub fn provider_display(provider: Provider) -> &'static str {
+    match provider {
+        Provider::ClaudeCode => "Claude Code",
+        Provider::Codex => "Codex",
+        Provider::Cursor => "Cursor",
+        Provider::GithubCopilot => "GitHub Copilot",
+        Provider::Deepseek => "DeepSeek",
+        Provider::Kimi => "Kimi",
+        Provider::Glm => "智谱 GLM",
+        Provider::Siliconflow => "SiliconFlow",
+        Provider::Openrouter => "OpenRouter（平台）",
+    }
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn event_body(
+    language: Language,
+    event: &AlertEvent,
+    view: &AccountRiskView,
+    alias: &str,
+) -> String {
+    let title = localized(
+        language,
+        &format!("账号：{alias}（{}）", provider_display(view.provider)),
+        &format!("Account: {alias} ({})", provider_display(view.provider)),
+    );
+    match event.kind {
+        EventKind::Recovered => {
+            let mut text = localized(
+                language,
+                &format!("{title} 新的有效读数已恢复正常。"),
+                &format!("{title} recovered to normal with a new valid reading."),
+            );
+            if let Some(metric) = view
+                .assessment
+                .primary_index
+                .and_then(|index| view.metrics.get(index))
+            {
+                text.push_str(&localized(
+                    language,
+                    &format!(
+                        "当前 {}：{}",
+                        metric.label(language),
+                        raw_value_text(language, &metric.value)
+                    ),
+                    &format!(
+                        " Current {}: {}",
+                        metric.label(language),
+                        raw_value_text(language, &metric.value)
+                    ),
+                ));
+            }
+            truncate_chars(&text, 250)
+        }
+        EventKind::Error => {
+            let zh = if matches!(
+                view.assessment.reasons.first(),
+                Some(RiskReason::AuthFailed)
+            ) || view.assessment.auth_failed
+            {
+                format!("{title} 授权失效，请重新登录后刷新。")
+            } else {
+                format!("{title} 查询或授权异常，旧读数不参与告警；请稍后重试。")
+            };
+            let en = if view.assessment.auth_failed {
+                format!("{title} authorization failed; sign in again and refresh.")
+            } else {
+                format!("{title} query/authorization error; stale reading is not used for alerts.")
+            };
+            truncate_chars(&localized(language, &zh, &en), 250)
+        }
+        EventKind::Sleepy | EventKind::Wilted | EventKind::Panic => {
+            let prefix = match event.kind {
+                EventKind::Sleepy => localized(language, "困倦提醒", "Sleepy warning"),
+                EventKind::Wilted => localized(language, "额度告急", "Quota critical"),
+                EventKind::Panic => localized(language, "预测慌张", "Prediction panic"),
+                _ => String::new(),
+            };
+            let mut parts = vec![format!("{title} · {prefix}")];
+            if let Some(metric) = view
+                .assessment
+                .primary_index
+                .and_then(|index| view.metrics.get(index))
+            {
+                parts.push(format!(
+                    "{}：{}",
+                    metric.label(language),
+                    raw_value_text(language, &metric.value)
+                ));
+                if let Some(reset) = metric.reset_at_unix {
+                    parts.push(localized(
+                        language,
+                        &format!("重置 {}", format_utc(reset)),
+                        &format!("reset {}", format_utc(reset)),
+                    ));
+                }
+                if let ForecastView::Quota(estimate) = &metric.forecast {
+                    parts.push(localized(
+                        language,
+                        &format!(
+                            "按近 30 分钟 {} 样本 {}%→{}%，预计 {} 耗尽{}",
+                            estimate.sample_count,
+                            estimate.first_remaining.normalize(),
+                            estimate.last_remaining.normalize(),
+                            format_utc(estimate.eta_unix),
+                            if estimate.exhausts_before_reset {
+                                "（早于重置）"
+                            } else {
+                                ""
+                            }
+                        ),
+                        &format!(
+                            "{} samples in 30 min {}%->{}%, est. exhaustion {}{}",
+                            estimate.sample_count,
+                            estimate.first_remaining.normalize(),
+                            estimate.last_remaining.normalize(),
+                            format_utc(estimate.eta_unix),
+                            if estimate.exhausts_before_reset {
+                                " (before reset)"
+                            } else {
+                                ""
+                            }
+                        ),
+                    ));
+                } else if let ForecastView::Balance(estimate) = &metric.forecast {
+                    parts.push(localized(
+                        language,
+                        &format!(
+                            "七日均耗 {}，预计可用 {} 天",
+                            estimate.average_daily.normalize(),
+                            estimate.days_remaining.normalize()
+                        ),
+                        &format!(
+                            "7-day avg {}, about {} days left",
+                            estimate.average_daily.normalize(),
+                            estimate.days_remaining.normalize()
+                        ),
+                    ));
+                } else if matches!(
+                    metric.forecast,
+                    ForecastView::Unavailable(ForecastBlocker::RecoveredOrRefund)
+                ) {
+                    parts.push(localized(
+                        language,
+                        "近期有回升/充值，旧预测已停止",
+                        "recovery/top-up detected; old estimate stopped",
+                    ));
+                }
+            }
+            truncate_chars(&parts.join(" · "), 250)
+        }
+    }
+}
+
+pub fn ui_event_for(
+    event: &AlertEvent,
+    view: &AccountRiskView,
+    alias: &str,
+    language: Language,
+) -> UiEvent {
+    UiEvent {
+        account_id: event.account_id,
+        provider: event.provider,
+        kind: event.kind,
+        title: truncate_chars(&event_title(language, event.provider, alias), 62),
+        body: event_body(language, event, view, alias),
+        language,
+    }
+}
+
+/// 处理一次账号刷新后的风险与告警；`emit` 为真时把可展示事件返回给托盘 UI。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn observe_account_alerts_with(
+    root: &std::path::Path,
+    local: &LocalAccount,
+    view: &AccountRiskView,
+    settings: &Settings,
+    now_unix: i64,
+    emit: bool,
+    fullscreen: bool,
+    system_dnd: bool,
+) -> Vec<UiEvent> {
+    let assessment = &view.assessment;
+    let primary = assessment
+        .primary_index
+        .and_then(|index| view.metrics.get(index));
+    let (valid, error) = match (&local.data, local.observation.state) {
+        // 新快照或 Claude 样本处于新鲜有效状态：交给状态机比较级别变化。
+        (_, DataState::Ok) => match primary {
+            Some(primary) => (
+                Some(ValidObservation {
+                    metric_key: primary.metric_key.clone(),
+                    period_key: primary.period_key.clone(),
+                    level: assessment.level,
+                    predicted_panic: assessment.predicted_panic,
+                }),
+                None,
+            ),
+            // 窗口已过重置时间且尚无新样本：暂停旧预测，等待新数据，不报错也不恢复。
+            None => return Vec::new(),
+        },
+        // 快照明确授权失效/查询失败：单独记录错误事件。
+        (LocalData::Snapshot(_), DataState::AuthFailed) => {
+            (None, Some(ObservationError::AuthFailed))
+        }
+        (LocalData::Snapshot(snapshot), _) if snapshot.status == cache::SnapshotStatus::Error => {
+            (None, Some(ObservationError::Error))
+        }
+        // 快照需要授权但尚无成功基线：按缺少有效数据等待，首次建立的失败不弹窗。
+        (LocalData::Snapshot(snapshot), DataState::Unknown)
+            if snapshot.status == cache::SnapshotStatus::NeedsAuth =>
+        {
+            (None, Some(ObservationError::AuthFailed))
+        }
+        // 过期旧值、被动的 Claude 样本过期/重置等待、尚未取得数据：不产生通知事件，
+        // 保留上次有效状态，等待新的有效读数。
+        _ => return Vec::new(),
+    };
+    let store = AlertStore::new(root);
+    let memory = store.load_or_default();
+    let muted = memory.muted_until(local.account.provider, local.account.id);
+    let suppression = if emit {
+        suppression_for(
+            settings,
+            muted,
+            fullscreen,
+            system_dnd,
+            local_minute_of_day(),
+        )
+    } else {
+        Suppression::default()
+    };
+    let policy = AlertPolicy {
+        now_unix,
+        cooldown_seconds: i64::from(settings.alerts.cooldown_minutes).saturating_mul(60),
+        suppression,
+    };
+    let observation = AlertObservation {
+        provider: local.account.provider,
+        account_id: local.account.id,
+        sampled_unix: local.observation.last_success_unix.unwrap_or(now_unix),
+        valid,
+        error,
+    };
+    let Ok(update) = store.observe(&observation, &policy) else {
+        return Vec::new();
+    };
+    if !emit {
+        return Vec::new();
+    }
+    update
+        .events
+        .iter()
+        .map(|event| ui_event_for(event, view, &local.account.alias, settings.language))
+        .collect()
+}
+
+/// 刷新后按账号重新读取本地状态并处理告警；后台线程与托盘动作共用。
+pub fn process_account_alert(
+    root: &std::path::Path,
+    account: &Account,
+    emit: bool,
+) -> Vec<UiEvent> {
+    let (fullscreen, system_dnd) = if emit {
+        (
+            agentmochi_windows::desktop_fullscreen(),
+            agentmochi_windows::desktop_dnd(),
+        )
+    } else {
+        (false, false)
+    };
+    process_account_alert_with(root, account, emit, fullscreen, system_dnd)
+}
+
+/// 可注入桌面抑制状态的入口（测试与托盘共用同一逻辑）。
+pub fn process_account_alert_with(
+    root: &std::path::Path,
+    account: &Account,
+    emit: bool,
+    fullscreen: bool,
+    system_dnd: bool,
+) -> Vec<UiEvent> {
+    process_account_alert_at(
+        root,
+        account,
+        crate::quota::now_unix(),
+        emit,
+        fullscreen,
+        system_dnd,
+    )
+}
+
+/// 以注入时间处理刷新后的告警，供手动刷新回放与测试使用。
+pub fn process_account_alert_at(
+    root: &std::path::Path,
+    account: &Account,
+    now: i64,
+    emit: bool,
+    fullscreen: bool,
+    system_dnd: bool,
+) -> Vec<UiEvent> {
+    let store = ConfigStore::new(root);
+    let Ok(config) = store.load() else {
+        return Vec::new();
+    };
+    let settings = SettingsStore::new(root).load_or_default();
+    let locals = local_accounts(root, &config, now);
+    let Some(local) = locals.iter().find(|local| local.account.id == account.id) else {
+        return Vec::new();
+    };
+    let risks = assess_locals(root, &config, std::slice::from_ref(local), &settings, now);
+    let Some(view) = risks.get(&account.id) else {
+        return Vec::new();
+    };
+    observe_account_alerts_with(
+        root, local, view, &settings, now, emit, fullscreen, system_dnd,
+    )
+}
+
+pub fn alert_memory(root: &std::path::Path) -> AlertMemory {
+    AlertStore::new(root).load_or_default()
+}
+
+pub fn mute_account(
+    root: &std::path::Path,
+    provider: Provider,
+    account_id: u64,
+    seconds: i64,
+) -> bool {
+    AlertStore::new(root)
+        .mute(provider, account_id, crate::quota::now_unix(), seconds)
+        .is_ok()
+}
+
+pub(crate) fn summary_with_risk(
+    root: &std::path::Path,
+    config: &Config,
+    locals: &[LocalAccount],
+    preferences: &agentmochi_core::summary::Preferences,
+    settings: &Settings,
+    now_unix: i64,
+) -> (Summary, BTreeMap<u64, AccountRiskView>) {
+    let risks = assess_locals(root, config, locals, settings, now_unix);
+    let overrides = summary_overrides(&risks);
+    let labels: BTreeMap<u64, String> = locals
+        .iter()
+        .map(|local| (local.account.id, local.account.alias.clone()))
+        .collect();
+    let input = crate::summary::summary_input_from_locals(locals);
+    let summary = agentmochi_core::summary::summarize_with_risk(
+        &input,
+        preferences,
+        &settings.default_map(),
+        &labels,
+        &overrides,
+    );
+    (summary, risks)
+}

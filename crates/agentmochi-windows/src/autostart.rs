@@ -169,6 +169,32 @@ pub fn toggle(key: &impl RunKey, exe: &Path) -> Result<AutostartState, Autostart
     }
 }
 
+/// 将登录自启设置为指定状态；同名外来值不覆盖、不删除。
+pub fn set(key: &impl RunKey, exe: &Path, enabled: bool) -> Result<AutostartState, AutostartError> {
+    let expected = autostart_command(exe)?;
+    let existing = key.read(RUN_VALUE_NAME)?;
+    match classify(existing.as_deref(), &expected) {
+        AutostartState::Enabled => {
+            if enabled {
+                Ok(AutostartState::Enabled)
+            } else {
+                key.delete(RUN_VALUE_NAME)?;
+                Ok(AutostartState::Disabled)
+            }
+        }
+        AutostartState::Disabled => {
+            if enabled {
+                key.write(RUN_VALUE_NAME, &expected)?;
+                Ok(AutostartState::Enabled)
+            } else {
+                Ok(AutostartState::Disabled)
+            }
+        }
+        AutostartState::Foreign => Err(AutostartError::Conflict),
+        AutostartState::Unreadable(err) => Err(err),
+    }
+}
+
 /// 真实 HKCU Run 注册表后端；离线测试不调用。
 #[cfg(windows)]
 pub struct HkcuRun;
@@ -469,6 +495,26 @@ mod tests {
                 .map(String::as_str),
             Some(expected.as_str())
         );
+    }
+
+    #[test]
+    fn set_is_idempotent_and_preserves_foreign_values() {
+        let fake = FakeRun::default();
+        let exe = exe(r"C:\AgentMochi\agentmochi.exe");
+        assert_eq!(set(&fake, &exe, false).unwrap(), AutostartState::Disabled);
+        assert!(fake.writes.borrow().is_empty());
+        assert_eq!(set(&fake, &exe, true).unwrap(), AutostartState::Enabled);
+        assert_eq!(fake.writes.borrow().len(), 1);
+        assert_eq!(set(&fake, &exe, true).unwrap(), AutostartState::Enabled);
+        assert_eq!(fake.writes.borrow().len(), 1);
+        assert_eq!(set(&fake, &exe, false).unwrap(), AutostartState::Disabled);
+        assert_eq!(fake.deletes.borrow().len(), 1);
+
+        let foreign = FakeRun::with(RUN_VALUE_NAME, r#""C:\Other\other.exe" tray"#);
+        assert_eq!(set(&foreign, &exe, false), Err(AutostartError::Conflict));
+        assert_eq!(set(&foreign, &exe, true), Err(AutostartError::Conflict));
+        assert!(foreign.writes.borrow().is_empty());
+        assert!(foreign.deletes.borrow().is_empty());
     }
 
     #[test]

@@ -90,6 +90,7 @@ const ID_URGENT: u32 = 105;
 const ID_HIDE: u32 = 106;
 const ID_OVERVIEW: u32 = 107;
 const ID_EXIT: u32 = 108;
+const ID_SETTINGS: u32 = 109;
 
 // GDI 使用 0x00BBGGRR。
 const fn rgb(r: u32, g: u32, b: u32) -> u32 {
@@ -691,6 +692,13 @@ fn fullscreen_foreground(monitor: Rect) -> bool {
         };
         is_fullscreen(rect_from(rect), &class, false, monitor)
     }
+}
+
+/// 供提醒抑制使用：前台窗口是否盖满主屏（排除最大化与 Shell 窗口）。
+pub(crate) fn desktop_fullscreen() -> bool {
+    primary_monitor()
+        .map(|info| fullscreen_foreground(info.monitor))
+        .unwrap_or(false)
 }
 
 #[derive(Clone)]
@@ -1379,6 +1387,7 @@ unsafe fn handle_right_click(hwnd: HWND, shared: &Shared, lparam: LPARAM) {
         append_menu(hmenu, MF_STRING, ID_HIDE, model.hide);
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
         append_menu(hmenu, MF_STRING, ID_OVERVIEW, model.overview);
+        append_menu(hmenu, MF_STRING, ID_SETTINGS, model.settings);
         append_menu(hmenu, MF_STRING, ID_EXIT, model.exit);
         SetForegroundWindow(hwnd);
     }
@@ -1406,6 +1415,7 @@ unsafe fn handle_right_click(hwnd: HWND, shared: &Shared, lparam: LPARAM) {
         }
         ID_HIDE => single_request(model.request(menu::ContextCommand::Hide)),
         ID_OVERVIEW => single_request(model.request(menu::ContextCommand::Overview)),
+        ID_SETTINGS => single_request(model.request(menu::ContextCommand::Settings)),
         ID_EXIT => single_request(model.request(menu::ContextCommand::Exit)),
         _ => Vec::new(),
     };

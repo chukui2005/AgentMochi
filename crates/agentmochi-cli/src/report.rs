@@ -3,7 +3,9 @@
 //! 指标只包含已知类型的字段与单位；未知值保持 `null`。缓存复用同一组类型，
 //! 因此不会保存别名、密钥原文或上游自由文本。
 
-use agentmochi_adapters::{BalanceMetric, CreditsState, Decimal, GlmLimit, QuotaCredits};
+use agentmochi_adapters::{
+    BalanceMetric, CopilotQuotaLimit, CreditsState, Decimal, GlmLimit, QuotaCredits,
+};
 use agentmochi_core::{config::ConfigError, model::Provider};
 use serde::{Deserialize, Serialize};
 use std::{error::Error, fmt};
@@ -69,6 +71,7 @@ pub enum CliMetric {
 pub enum SafeMetric {
     Balance(BalanceMetric),
     Glm(GlmLimit),
+    Copilot(CopilotQuotaLimit),
     Cli(CliMetric),
 }
 
@@ -82,6 +85,9 @@ pub struct AccountReport {
     pub stale: bool,
     pub last_success_unix: Option<i64>,
     pub metrics: Vec<SafeMetric>,
+    /// 服务不可用时给出固定原因；不包含上游正文、路径或密钥。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
 }
 
 impl AccountReport {
@@ -100,7 +106,25 @@ impl AccountReport {
             stale,
             last_success_unix,
             metrics,
+            reason: None,
         }
+    }
+
+    pub fn with_reason(mut self, reason: Option<&'static str>) -> Self {
+        self.reason = reason;
+        self
+    }
+}
+
+pub fn unsupported_reason(provider: Provider) -> Option<&'static str> {
+    match provider {
+        Provider::Cursor => Some(
+            "Cursor 个人套餐剩余额度缺少官方公开 API；团队 Admin API 仅提供团队用量与支出，不作为个人剩余。",
+        ),
+        Provider::Siliconflow => Some(
+            "SiliconFlow 中国站旧 /v1/user/info 已于 2026-08-14 停服，暂无可确认的公开替代接口。",
+        ),
+        _ => None,
     }
 }
 
@@ -129,6 +153,10 @@ pub fn balance_metrics(metrics: Vec<BalanceMetric>) -> Vec<SafeMetric> {
 
 pub fn glm_metrics(limits: Vec<GlmLimit>) -> Vec<SafeMetric> {
     limits.into_iter().map(SafeMetric::Glm).collect()
+}
+
+pub fn copilot_metrics(limits: Vec<CopilotQuotaLimit>) -> Vec<SafeMetric> {
+    limits.into_iter().map(SafeMetric::Copilot).collect()
 }
 
 pub fn quota_metrics(details: &[QuotaDetail]) -> Vec<SafeMetric> {

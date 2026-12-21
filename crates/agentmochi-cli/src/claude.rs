@@ -62,6 +62,18 @@ fn lock_path(root: &Path, account_id: u64) -> PathBuf {
     quota_dir(root).join(format!("{account_id}.lock"))
 }
 
+/// 删除指定账号的 Claude 样本与锁文件；不触碰其他账号。
+pub fn remove_claude_sample(root: &Path, account_id: u64) -> io::Result<()> {
+    for path in [sample_path(root, account_id), lock_path(root, account_id)] {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 fn lock_account(root: &Path, account_id: u64) -> io::Result<File> {
     fs::create_dir_all(quota_dir(root))?;
     let file = OpenOptions::new()

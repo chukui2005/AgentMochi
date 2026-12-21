@@ -12,7 +12,10 @@ use crate::{
     tray::post_request,
     wide,
 };
-use agentmochi_core::summary::Summary;
+use agentmochi_core::{
+    settings::{Language, localized},
+    summary::Summary,
+};
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
@@ -52,14 +55,16 @@ const ID_REFRESH: i32 = 3;
 const ID_SAME_PROVIDER: i32 = 4;
 const ID_OVERVIEW: i32 = 5;
 const ID_CLOSE: i32 = 6;
+const ID_SWITCH: i32 = 7;
 
 const REFRESH_LABEL: &str = "刷新所选账号";
 const SAME_PROVIDER_LABEL: &str = "同服务账号";
+const SWITCH_LABEL: &str = "切换查看账号";
 const OVERVIEW_LABEL: &str = "总览";
 const CLOSE_LABEL: &str = "关闭";
 
 // 尺寸以 96 DPI 逻辑像素给出，布局时按实际 DPI 缩放。
-const WIDTH_DIP: i32 = 520;
+const WIDTH_DIP: i32 = 640;
 const HEIGHT_DIP: i32 = 420;
 const PAD_DIP: i32 = 10;
 const GAP_DIP: i32 = 8;
@@ -74,6 +79,7 @@ pub struct Controls {
     pub body: Rect,
     pub refresh: Rect,
     pub same_provider: Rect,
+    pub switch: Rect,
     pub overview: Rect,
     pub close: Rect,
 }
@@ -99,10 +105,16 @@ pub fn layout(client_w: i32, client_h: i32, dpi: u32) -> Controls {
         refresh.right + gap + button_w,
         buttons_top + button_h,
     );
-    let overview = Rect::new(
+    let switch = Rect::new(
         same_provider.right + gap,
         buttons_top,
         same_provider.right + gap + button_w,
+        buttons_top + button_h,
+    );
+    let overview = Rect::new(
+        switch.right + gap,
+        buttons_top,
+        switch.right + gap + button_w,
         buttons_top + button_h,
     );
     let close_left = (client_w - pad - button_w).max(pad);
@@ -117,6 +129,7 @@ pub fn layout(client_w: i32, client_h: i32, dpi: u32) -> Controls {
         body,
         refresh,
         same_provider,
+        switch,
         overview,
         close,
     }
@@ -138,6 +151,7 @@ struct Shared {
     body: HWND,
     refresh: HWND,
     same_provider: HWND,
+    switch: HWND,
     overview: HWND,
     close: HWND,
     font: HFONT,
@@ -159,6 +173,7 @@ struct DetailsState {
     body: String,
     /// 正文当前展示的账号；切换账号时把滚动位置回到顶部。
     body_account: Option<u64>,
+    button_language: Language,
 }
 
 /// 明细窗；由托盘运行时按需创建并在退出时销毁。
@@ -223,6 +238,7 @@ impl Details {
             button_style(),
             0,
         );
+        let switch = child(hwnd, "BUTTON", SWITCH_LABEL, ID_SWITCH, button_style(), 0);
         let overview = child(
             hwnd,
             "BUTTON",
@@ -236,6 +252,7 @@ impl Details {
             || body.is_null()
             || refresh.is_null()
             || same_provider.is_null()
+            || switch.is_null()
             || overview.is_null()
             || close.is_null()
         {
@@ -245,7 +262,7 @@ impl Details {
         // 按 DPI 创建界面字体，退出销毁窗口时释放。
         let font = unsafe { create_font(scale(FONT_DIP, dpi), 400) };
         if !font.is_null() {
-            for control in [list, body, refresh, same_provider, overview, close] {
+            for control in [list, body, refresh, same_provider, switch, overview, close] {
                 unsafe { SendMessageW(control, WM_SETFONT, font as usize, 1) };
             }
         }
@@ -262,6 +279,7 @@ impl Details {
                 title: String::new(),
                 body: String::new(),
                 body_account: None,
+                button_language: Language::ZhCn,
             }),
             tray_hwnd,
             requests,
@@ -269,6 +287,7 @@ impl Details {
             body,
             refresh,
             same_provider,
+            switch,
             overview,
             close,
             font,
@@ -423,6 +442,7 @@ fn apply_layout(hwnd: HWND, shared: &Shared) {
         (shared.body, controls.body),
         (shared.refresh, controls.refresh),
         (shared.same_provider, controls.same_provider),
+        (shared.switch, controls.switch),
         (shared.overview, controls.overview),
         (shared.close, controls.close),
     ] {
@@ -461,7 +481,7 @@ fn view_selection(state: &mut DetailsState) -> (Vec<usize>, Option<usize>, Optio
 
 /// 列表、正文与标题都在一次借用里算好，随后在借用外更新控件。
 fn sync(hwnd: HWND, shared: &Shared) {
-    let (ids, labels, body, body_account, title_change, selected, rebuild) = {
+    let (ids, labels, body, body_account, title_change, selected, rebuild, language_change) = {
         let mut state = shared.state.borrow_mut();
         let (rows, selected, body_account) = view_selection(&mut state);
         let labels = interact::list_labels(&state.panel, &rows);
@@ -492,6 +512,12 @@ fn sync(hwnd: HWND, shared: &Shared) {
         } else {
             None
         };
+        let language_change = if state.button_language != state.panel.language {
+            state.button_language = state.panel.language;
+            Some(state.panel.language)
+        } else {
+            None
+        };
         (
             ids,
             labels,
@@ -500,8 +526,12 @@ fn sync(hwnd: HWND, shared: &Shared) {
             title_change,
             selected,
             rebuild,
+            language_change,
         )
     };
+    if let Some(language) = language_change {
+        apply_button_language(shared, language);
+    }
     apply_body(shared, body, body_account);
     unsafe {
         if rebuild {
@@ -524,6 +554,24 @@ fn sync(hwnd: HWND, shared: &Shared) {
             let text = wide(&title);
             SetWindowTextW(hwnd, text.as_ptr());
         }
+    }
+}
+
+fn apply_button_language(shared: &Shared, language: Language) {
+    let refresh = localized(language, REFRESH_LABEL, "Refresh selected account");
+    let same_provider = localized(language, SAME_PROVIDER_LABEL, "Same-service accounts");
+    let switch = localized(language, SWITCH_LABEL, "Switch view account");
+    let overview = localized(language, OVERVIEW_LABEL, "Overview");
+    let close = localized(language, CLOSE_LABEL, "Close");
+    for (control, label) in [
+        (shared.refresh, refresh),
+        (shared.same_provider, same_provider),
+        (shared.switch, switch),
+        (shared.overview, overview),
+        (shared.close, close),
+    ] {
+        let text = wide(&label);
+        unsafe { SetWindowTextW(control, text.as_ptr()) };
     }
 }
 
@@ -658,6 +706,31 @@ fn handle_overview(hwnd: HWND, shared: &Shared) {
     sync(hwnd, shared);
 }
 
+fn handle_switch(shared: &Shared) {
+    let Some(row) = selected_row(shared) else {
+        set_local(shared, Some("请先选择一个账号。".to_owned()));
+        return;
+    };
+    let language = shared.state.borrow().panel.language;
+    if !row.account.enabled {
+        set_local(
+            shared,
+            Some(localized(
+                language,
+                "账号未启用，不能切换查看账号。",
+                "Disabled account cannot be selected as the view account.",
+            )),
+        );
+        return;
+    }
+    set_local(shared, None);
+    post_request(
+        shared.tray_hwnd,
+        &shared.requests,
+        Request::Action(crate::Action::SelectViewAccount(row.account)),
+    );
+}
+
 fn set_local(shared: &Shared, notice: Option<String>) {
     {
         let mut state = shared.state.borrow_mut();
@@ -683,6 +756,7 @@ unsafe extern "system" fn wnd_proc(
                 (ID_LIST, LBN_SELCHANGE) => handle_selchange(&shared),
                 (ID_REFRESH, BN_CLICKED) => handle_refresh(hwnd, &shared),
                 (ID_SAME_PROVIDER, BN_CLICKED) => handle_same_provider(hwnd, &shared),
+                (ID_SWITCH, BN_CLICKED) => handle_switch(&shared),
                 (ID_OVERVIEW, BN_CLICKED) => handle_overview(hwnd, &shared),
                 (ID_CLOSE, BN_CLICKED) => unsafe {
                     ShowWindow(hwnd, SW_HIDE);
@@ -724,6 +798,7 @@ mod tests {
                 controls.body,
                 controls.refresh,
                 controls.same_provider,
+                controls.switch,
                 controls.overview,
                 controls.close,
             ] {
@@ -737,7 +812,8 @@ mod tests {
             assert_eq!(controls.refresh.height(), scale(BUTTON_HEIGHT_DIP, dpi));
             // 按钮互不重叠且关闭按钮靠右。
             assert!(controls.refresh.right <= controls.same_provider.left);
-            assert!(controls.same_provider.right <= controls.overview.left);
+            assert!(controls.same_provider.right <= controls.switch.left);
+            assert!(controls.switch.right <= controls.overview.left);
             assert!(controls.overview.right <= controls.close.left);
             assert_eq!(controls.close.right, client_w - scale(PAD_DIP, dpi));
         }

@@ -8,9 +8,10 @@ use agentmochi_adapters::{BalanceMetric, Decimal};
 use agentmochi_core::{
     config::{Config, ConfigStore},
     model::{Account, Provider},
+    settings::{Settings, SettingsStore},
     summary::{
         AccountObservation, DataState, MAX_PINS, MAX_SLOTS, MIN_SLOTS, Preferences, Summary,
-        SummaryInput, Value, summarize,
+        SummaryInput, Value, summarize_with_context,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -232,6 +233,17 @@ pub fn run_command(root: &Path, args: &[&str]) -> Result<String, SummaryError> {
 /// 读取本地配置、缓存快照与偏好生成摘要；不联网、不读取凭据、不写文件。
 pub fn build_summary(root: &Path, now_unix: i64) -> Summary {
     let preferences = load_preferences(root);
+    let settings = SettingsStore::new(root).load_or_default();
+    build_summary_with_settings(root, now_unix, &preferences, &settings)
+}
+
+/// 使用已读取的偏好与设置生成摘要，供托盘摘要线程复用同一份本地读取。
+pub fn build_summary_with_settings(
+    root: &Path,
+    now_unix: i64,
+    preferences: &Preferences,
+    settings: &Settings,
+) -> Summary {
     if !preferences.visible {
         // 隐藏时不读取配置与快照，直接返回空视图。
         return Summary {
@@ -241,9 +253,15 @@ pub fn build_summary(root: &Path, now_unix: i64) -> Summary {
     }
     let store = ConfigStore::new(root);
     let Ok(config) = store.load() else {
-        return summarize(&SummaryInput::default(), &preferences);
+        return summarize_with_context(
+            &SummaryInput::default(),
+            preferences,
+            &settings.default_map(),
+            &std::collections::BTreeMap::new(),
+        );
     };
-    summarize(&summary_input(root, &config, now_unix), &preferences)
+    let locals = local_accounts(root, &config, now_unix);
+    crate::risk::summary_with_risk(root, &config, &locals, preferences, settings, now_unix).0
 }
 
 /// 以当前时间生成摘要。
@@ -251,11 +269,11 @@ pub fn current_summary(root: &Path) -> Summary {
     build_summary(root, crate::quota::now_unix())
 }
 
-fn summary_input(root: &Path, config: &Config, now_unix: i64) -> SummaryInput {
+pub(crate) fn summary_input_from_locals(locals: &[LocalAccount]) -> SummaryInput {
     SummaryInput {
-        accounts: local_accounts(root, config, now_unix)
-            .into_iter()
-            .map(|local| local.observation)
+        accounts: locals
+            .iter()
+            .map(|local| local.observation.clone())
             .collect(),
         // 活跃检测属于 4.5，此处预留空列表。
         active: Vec::new(),
@@ -281,15 +299,17 @@ fn read_local(root: &Path, account: &Account) -> LocalData {
             Some(sample) => LocalData::Claude(sample),
             None => LocalData::None,
         },
-        Provider::Deepseek | Provider::Kimi | Provider::Openrouter | Provider::Glm => {
+        Provider::Deepseek
+        | Provider::Kimi
+        | Provider::Openrouter
+        | Provider::Glm
+        | Provider::GithubCopilot => {
             match cache::read_snapshot(root, account.provider, account.id) {
                 Some(snapshot) => LocalData::Snapshot(snapshot),
                 None => LocalData::None,
             }
         }
-        Provider::Codex | Provider::Cursor | Provider::GithubCopilot | Provider::Siliconflow => {
-            LocalData::None
-        }
+        Provider::Codex | Provider::Cursor | Provider::Siliconflow => LocalData::None,
     }
 }
 
@@ -459,6 +479,15 @@ fn metric_value(metric: &SafeMetric, now_unix: i64) -> Option<Value> {
             })
         }
         SafeMetric::Glm(_) => None,
+        SafeMetric::Copilot(limit) => {
+            if limit.unlimited {
+                Some(Value::Unlimited)
+            } else {
+                limit
+                    .remaining_percentage
+                    .map(|value| Value::Percent(value.clamp(Decimal::ZERO, Decimal::ONE_HUNDRED)))
+            }
+        }
         SafeMetric::Cli(CliMetric::Quota {
             remaining_percent,
             used_percent,

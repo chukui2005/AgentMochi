@@ -6,6 +6,7 @@
 use crate::{Action, Detail, Panel};
 use agentmochi_core::{
     model::Provider,
+    settings::{Language, localized},
     summary::{Summary, URGENT_MARK, provider_mark},
 };
 
@@ -53,6 +54,10 @@ pub enum Request {
     Open(View),
     /// 打开总览并提示选择账号刷新。
     OpenForRefresh,
+    /// 打开原生设置窗口。
+    OpenSettings,
+    /// 设置窗口提交的完整表单，由托盘处理后交给后台写回。
+    SaveSettings(Box<agentmochi_core::settings::SettingsForm>),
     /// 悬停结束后重新定位摘要窗。
     Relayout,
     Exit,
@@ -211,7 +216,12 @@ pub fn truncate(text: &str, max_chars: usize) -> String {
 pub const ALIAS_MAX_CHARS: usize = 12;
 
 /// 账号行标题：服务短标记、别名、账号 ID 与状态标记。
+#[cfg(test)]
 pub fn row_title(row: &Detail) -> String {
+    row_title_for(row, Language::ZhCn)
+}
+
+pub fn row_title_for(row: &Detail, language: Language) -> String {
     let mut title = format!(
         "{} {} · ID {}",
         provider_mark(row.account.provider),
@@ -219,10 +229,10 @@ pub fn row_title(row: &Detail) -> String {
         row.account.id
     );
     if row.urgent {
-        title.push_str(" · 告急");
+        title.push_str(&localized(language, " · 告急", " · urgent"));
     }
     if !row.account.enabled {
-        title.push_str(" · 已停用");
+        title.push_str(&localized(language, " · 已停用", " · disabled"));
     }
     title
 }
@@ -233,9 +243,22 @@ pub const TOOLTIP_LINE_CHARS: usize = 44;
 
 /// 悬停提示的行：标题、账号别名与 ID、实际窗口读数与倒计时、左键提示。
 pub fn tooltip_lines(panel: &Panel, title: &str, rows: &[usize]) -> Vec<String> {
+    tooltip_lines_for(panel, title, rows, panel.language)
+}
+
+pub fn tooltip_lines_for(
+    panel: &Panel,
+    title: &str,
+    rows: &[usize],
+    language: Language,
+) -> Vec<String> {
     let mut lines = vec![truncate(title, TOOLTIP_LINE_CHARS)];
     if rows.is_empty() {
-        lines.push("没有可显示的账号".to_owned());
+        lines.push(localized(
+            language,
+            "没有可显示的账号",
+            "No account to show",
+        ));
         return lines;
     }
     let mut shown = 0usize;
@@ -247,7 +270,7 @@ pub fn tooltip_lines(panel: &Panel, title: &str, rows: &[usize]) -> Vec<String> 
         if lines.len() + 2 > TOOLTIP_MAX_LINES {
             break;
         }
-        lines.push(row_title(row));
+        lines.push(row_title_for(row, language));
         // 预算内尽量显示全部读数：单账号时能看到每个窗口与倒计时。
         let budget = (TOOLTIP_MAX_LINES - lines.len()).saturating_sub(1);
         let take = row.lines.len().min(budget);
@@ -261,9 +284,17 @@ pub fn tooltip_lines(panel: &Panel, title: &str, rows: &[usize]) -> Vec<String> 
         shown += 1;
     }
     if rows.len() > shown {
-        lines.push(format!("另有 {} 个账号", rows.len() - shown));
+        lines.push(localized(
+            language,
+            &format!("另有 {} 个账号", rows.len() - shown),
+            &format!("{} more account(s)", rows.len() - shown),
+        ));
     }
-    lines.push("左键查看明细".to_owned());
+    lines.push(localized(
+        language,
+        "左键查看明细",
+        "Left-click for details",
+    ));
     lines
 }
 
@@ -281,30 +312,46 @@ pub fn target_title(_panel: &Panel, summary: &Summary, target: &Target) -> Strin
 
 /// 明细窗视图标题。
 pub fn view_title(panel: &Panel, view: &View) -> String {
+    view_title_for(panel, view, panel.language)
+}
+
+pub fn view_title_for(panel: &Panel, view: &View, language: Language) -> String {
     match view {
-        View::All => "总览 · 全部账号".to_owned(),
-        View::Urgent => "告急账号".to_owned(),
-        View::Provider(provider) => format!("{} 账号", provider_mark(*provider)),
-        View::Folded => "折叠的服务".to_owned(),
+        View::All => localized(language, "总览 · 全部账号", "Overview · all accounts"),
+        View::Urgent => localized(language, "告急账号", "Urgent accounts"),
+        View::Provider(provider) => localized(
+            language,
+            &format!("{} 账号", provider_mark(*provider)),
+            &format!("{} accounts", provider_mark(*provider)),
+        ),
+        View::Folded => localized(language, "折叠的服务", "Folded services"),
         View::Account(id) => panel
             .rows
             .iter()
             .find(|row| row.account.id == *id)
-            .map(row_title)
-            .unwrap_or_else(|| "账号明细".to_owned()),
+            .map(|row| row_title_for(row, language))
+            .unwrap_or_else(|| localized(language, "账号明细", "Account details")),
     }
 }
 
 /// 明细窗正文：提示、账号别名与 ID、固定标签行。
 pub fn details_text(panel: &Panel, rows: &[usize], notice: &str) -> String {
+    details_text_for(panel, rows, notice, panel.language)
+}
+
+pub fn details_text_for(panel: &Panel, rows: &[usize], notice: &str, language: Language) -> String {
     let mut text = String::new();
     if !notice.is_empty() {
-        text.push_str("提示：");
+        text.push_str(&localized(language, "提示：", "Notice: "));
         text.push_str(notice);
         text.push_str("\r\n\r\n");
     }
     if rows.is_empty() {
-        text.push_str("没有可显示的账号。");
+        text.push_str(&localized(
+            language,
+            "没有可显示的账号。",
+            "No account to show.",
+        ));
         return text;
     }
     for (position, index) in rows.iter().enumerate() {
@@ -314,7 +361,7 @@ pub fn details_text(panel: &Panel, rows: &[usize], notice: &str) -> String {
         if position > 0 {
             text.push_str("\r\n");
         }
-        for line in std::iter::once(row_title(row)).chain(row.lines.iter().cloned()) {
+        for line in std::iter::once(row_title_for(row, language)).chain(row.lines.iter().cloned()) {
             text.push_str(&line);
             text.push_str("\r\n");
         }
@@ -332,9 +379,13 @@ pub fn body_rows(rows: &[usize], selected: Option<usize>) -> Vec<usize> {
 
 /// 明细窗账号列表的条目文本。
 pub fn list_labels(panel: &Panel, rows: &[usize]) -> Vec<String> {
+    list_labels_for(panel, rows, panel.language)
+}
+
+pub fn list_labels_for(panel: &Panel, rows: &[usize], language: Language) -> Vec<String> {
     rows.iter()
         .filter_map(|index| panel.rows.get(*index))
-        .map(row_title)
+        .map(|row| row_title_for(row, language))
         .collect()
 }
 
@@ -372,6 +423,7 @@ mod tests {
             preferences: Default::default(),
             rows,
             notice: "已刷新 2 个账号".to_owned(),
+            language: agentmochi_core::settings::Language::ZhCn,
         }
     }
 

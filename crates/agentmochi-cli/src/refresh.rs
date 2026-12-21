@@ -17,11 +17,13 @@ use crate::{
     claude::read_claude_quota,
     codex::{CodexConnectionFactory, run_codex_quota},
     coordination,
+    copilot::{CopilotRuntimeFactory, SdkCopilotRuntime},
     query::{KeyQueryContext, QueryAuthorization, query_key_account},
     quota::QuotaError,
     records,
     report::{
         AccountReport, CommandError, Report, SafeMetric, codex_credits_metrics, quota_metrics,
+        unsupported_reason,
     },
 };
 
@@ -73,6 +75,42 @@ pub fn run_refresh(
     codex_factory: &dyn CodexConnectionFactory,
     now: &dyn Fn() -> i64,
 ) -> Result<RefreshOutcome, CommandError> {
+    run_refresh_ext(
+        root,
+        store,
+        target,
+        codex_exe,
+        None,
+        transport,
+        confirm,
+        confirm_codex,
+        &|_, _| false,
+        codex_factory,
+        &SdkCopilotRuntime,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_refresh_ext(
+    root: &Path,
+    store: &ConfigStore,
+    target: Option<u64>,
+    codex_exe: Option<&str>,
+    copilot_runtime: Option<&str>,
+    transport: &dyn Transport,
+    confirm: &dyn Fn(&Account) -> bool,
+    confirm_codex: &dyn Fn(&Account, &Path) -> bool,
+    confirm_copilot: &dyn Fn(&Account, &Path) -> bool,
+    codex_factory: &dyn CodexConnectionFactory,
+    copilot_factory: &dyn CopilotRuntimeFactory,
+    now: &dyn Fn() -> i64,
+) -> Result<RefreshOutcome, CommandError> {
+    if codex_exe.is_some() && copilot_runtime.is_some() {
+        return Err(CommandError::Usage(
+            "--codex-exe 与 --copilot-runtime 不能同时使用",
+        ));
+    }
     let Some(config) = load_config(store)? else {
         eprintln!("{EMPTY_HINT}");
         return Ok(empty_outcome());
@@ -87,6 +125,11 @@ pub fn run_refresh(
             if codex_exe.is_some() && account.provider != Provider::Codex {
                 return Err(CommandError::Usage(
                     "该账号不是 Codex，不接受 --codex-exe；用法：agentmochi refresh [<账号 ID>] [--codex-exe <绝对 codex.exe 路径>]",
+                ));
+            }
+            if copilot_runtime.is_some() && account.provider != Provider::GithubCopilot {
+                return Err(CommandError::Usage(
+                    "该账号不是 GitHub Copilot，不接受 --copilot-runtime；用法：agentmochi refresh [<账号 ID>] [--copilot-runtime <绝对 copilot-runtime.exe 路径>]",
                 ));
             }
             vec![account.clone()]
@@ -115,16 +158,20 @@ pub fn run_refresh(
             &config,
             account,
             codex_exe,
+            copilot_runtime,
             transport,
             confirm,
             confirm_codex,
+            confirm_copilot,
             codex_factory,
+            copilot_factory,
             now,
             arrived_ns,
         );
         if is_failure {
             failed += 1;
         }
+        let _ = crate::risk::process_account_alert_at(root, account, now(), false, false, false);
         reports.push(report);
     }
     let exit = if failed == 0 {
@@ -182,7 +229,9 @@ pub(crate) fn refresh_validated_account(
             )
         }
         Provider::Codex | Provider::Cursor | Provider::GithubCopilot | Provider::Siliconflow => {
-            (entry(account, "unsupported", false, None, Vec::new()), true)
+            let report = entry(account, "unsupported", false, None, Vec::new())
+                .with_reason(unsupported_reason(account.provider));
+            (report, true)
         }
     }
 }
@@ -204,10 +253,13 @@ fn refresh_account(
     config: &Config,
     account: &Account,
     codex_exe: Option<&str>,
+    copilot_runtime: Option<&str>,
     transport: &dyn Transport,
     confirm: &dyn Fn(&Account) -> bool,
     confirm_codex: &dyn Fn(&Account, &Path) -> bool,
+    confirm_copilot: &dyn Fn(&Account, &Path) -> bool,
     codex_factory: &dyn CodexConnectionFactory,
+    copilot_factory: &dyn CopilotRuntimeFactory,
     now: &dyn Fn() -> i64,
     arrived_ns: u64,
 ) -> (AccountReport, bool) {
@@ -220,18 +272,40 @@ fn refresh_account(
         Provider::Codex => {
             refresh_codex(store, account, codex_exe, confirm_codex, codex_factory, now)
         }
+        Provider::GithubCopilot => match copilot_runtime {
+            Some(path) => crate::copilot::refresh_account(
+                root,
+                store,
+                config,
+                account,
+                path,
+                copilot_factory,
+                confirm_copilot,
+                now,
+                arrived_ns,
+            ),
+            None => {
+                eprintln!(
+                    "账号 #{} 是 GitHub Copilot；刷新需要 --copilot-runtime <绝对 copilot-runtime.exe 路径>",
+                    account.id
+                );
+                (entry(account, "error", false, None, Vec::new()), true)
+            }
+        },
         Provider::Deepseek | Provider::Kimi | Provider::Openrouter | Provider::Glm => {
             refresh_key_service(
                 root, store, config, account, transport, confirm, now, arrived_ns,
             )
         }
-        Provider::Cursor | Provider::GithubCopilot | Provider::Siliconflow => {
+        Provider::Cursor | Provider::Siliconflow => {
             eprintln!(
                 "账号 #{} 的服务 {} 暂不支持刷新",
                 account.id,
                 provider_segment(account.provider)
             );
-            (entry(account, "unsupported", false, None, Vec::new()), true)
+            let report = entry(account, "unsupported", false, None, Vec::new())
+                .with_reason(unsupported_reason(account.provider));
+            (report, true)
         }
     }
 }

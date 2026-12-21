@@ -11,41 +11,61 @@ use agentmochi_adapters::{
 use agentmochi_core::{
     config::ConfigStore,
     model::{Account, Provider},
+    settings::{Language, Settings, SettingsStore, localized},
     summary::{
         AccountObservation, DataState, MAX_SLOTS, Preferences, Summary, SummaryInput, URGENT_MARK,
-        summarize,
+        summarize, summarize_with_risk,
     },
 };
 use agentmochi_windows::{Detail, Panel};
 use std::path::Path;
 
+use crate::risk::{self, AccountRiskView};
 use crate::{
     cache,
     claude::ClaudeSample,
     query::key_plan,
     report::{CliMetric, SafeMetric},
-    summary::{LocalAccount, LocalData, load_preferences, local_accounts},
+    summary::{
+        LocalAccount, LocalData, load_preferences, local_accounts, summary_input_from_locals,
+    },
 };
 
 /// 构建面板：摘要与明细来自同一批本地读取；隐藏摘要时仍返回全部已启用账号明细。
 pub fn build_panel(root: &Path, now_unix: i64, notice: &str) -> Panel {
+    let settings = SettingsStore::new(root).load_or_default();
+    build_panel_with_settings(root, now_unix, notice, &settings)
+}
+
+pub fn build_panel_with_settings(
+    root: &Path,
+    now_unix: i64,
+    notice: &str,
+    settings: &Settings,
+) -> Panel {
     let preferences = load_preferences(root);
     let store = ConfigStore::new(root);
-    let locals = match store.load() {
-        Ok(config) => local_accounts(root, &config, now_unix),
-        Err(_) => Vec::new(),
-    };
+    let config = store.load().ok();
+    let locals = config
+        .as_ref()
+        .map(|config| local_accounts(root, config, now_unix))
+        .unwrap_or_default();
+    let risks = config
+        .as_ref()
+        .map(|config| risk::assess_locals(root, config, &locals, settings, now_unix))
+        .unwrap_or_default();
     let summary = if preferences.visible {
-        let observations: Vec<AccountObservation> = locals
+        let overrides = risk::summary_overrides(&risks);
+        let labels: std::collections::BTreeMap<u64, String> = locals
             .iter()
-            .map(|local| local.observation.clone())
+            .map(|local| (local.account.id, local.account.alias.clone()))
             .collect();
-        summarize(
-            &SummaryInput {
-                accounts: observations,
-                active: Vec::new(),
-            },
+        summarize_with_risk(
+            &summary_input_from_locals(&locals),
             &preferences,
+            &settings.default_map(),
+            &labels,
+            &overrides,
         )
     } else {
         Summary {
@@ -55,13 +75,22 @@ pub fn build_panel(root: &Path, now_unix: i64, notice: &str) -> Panel {
     };
     let rows = locals
         .iter()
-        .map(|local| detail_for(local, now_unix))
+        .map(|local| {
+            detail_for(
+                local,
+                now_unix,
+                settings,
+                &preferences,
+                risks.get(&local.account.id),
+            )
+        })
         .collect();
     Panel {
         summary,
         preferences,
         rows,
         notice: notice.to_owned(),
+        language: settings.language,
     }
 }
 
@@ -97,68 +126,133 @@ pub fn refresh_confirmation(account: &Account) -> Option<String> {
                 account.id, plan.notice
             ))
         }
-        Provider::Codex | Provider::Cursor | Provider::GithubCopilot | Provider::Siliconflow => {
+        Provider::Codex | Provider::GithubCopilot | Provider::Cursor | Provider::Siliconflow => {
             None
         }
     }
 }
 
-fn refresh_guidance(provider: Provider) -> &'static str {
+fn refresh_guidance(provider: Provider, language: Language) -> String {
     match provider {
-        Provider::Codex => {
-            "面板暂不支持刷新 Codex；请在终端运行 agentmochi refresh <账号 ID> --codex-exe <绝对路径>"
-        }
-        Provider::Cursor | Provider::GithubCopilot | Provider::Siliconflow => {
-            "该服务暂不支持刷新；运行 agentmochi providers 查看接入方式"
-        }
-        _ => "",
+        Provider::Codex => localized(
+            language,
+            "面板暂不支持刷新 Codex；请在终端运行 agentmochi refresh <账号 ID> --codex-exe <绝对路径>",
+            "Refreshing Codex from the panel is not supported; run agentmochi refresh <account-id> --codex-exe <absolute path> in a terminal",
+        ),
+        Provider::GithubCopilot => localized(
+            language,
+            "面板暂不支持刷新 GitHub Copilot；请在终端运行 agentmochi refresh <账号 ID> --copilot-runtime <绝对 copilot-runtime.exe 路径>",
+            "Refreshing GitHub Copilot from the panel is not supported; run agentmochi refresh <account-id> --copilot-runtime <absolute copilot-runtime.exe path> in a terminal",
+        ),
+        Provider::Cursor => localized(
+            language,
+            "Cursor 个人套餐暂无官方公开剩余额度 API；团队 Admin API 数据不作为个人剩余。",
+            "Cursor has no official public personal remaining-quota API; team Admin API data is not treated as personal remaining quota.",
+        ),
+        Provider::Siliconflow => localized(
+            language,
+            "SiliconFlow 中国站旧 /v1/user/info 已于 2026-08-14 停服，暂无可确认公开替代接口。",
+            "SiliconFlow China retired /v1/user/info on 2026-08-14; no confirmed public replacement API is available.",
+        ),
+        _ => String::new(),
     }
 }
 
-fn detail_for(local: &LocalAccount, now_unix: i64) -> Detail {
+fn detail_for(
+    local: &LocalAccount,
+    now_unix: i64,
+    settings: &Settings,
+    _preferences: &Preferences,
+    risk_view: Option<&AccountRiskView>,
+) -> Detail {
+    let language = settings.language;
     let confirmation = refresh_confirmation(&local.account);
     let mut lines = Vec::new();
-    lines.push(format!("状态：{}", state_label(local.observation.state)));
+    lines.push(format!(
+        "{}：{}",
+        localized(language, "状态", "Status"),
+        state_label(local.observation.state, language)
+    ));
     lines.push(match local.observation.last_success_unix {
         Some(sampled) => format!(
-            "采样：距今 {}",
-            format_age(now_unix.saturating_sub(sampled))
+            "{}：{} {}",
+            localized(language, "采样", "Sampled"),
+            localized(language, "距今", "age"),
+            format_age(now_unix.saturating_sub(sampled), language)
         ),
-        None => "采样：暂无成功记录".to_owned(),
+        None => localized(
+            language,
+            "采样：暂无成功记录",
+            "Sampled: no successful sample yet",
+        ),
     });
+    let is_default = settings.default_account(local.account.provider) == Some(local.account.id);
+    lines.push(localized(
+        language,
+        &format!(
+            "默认摘要账号：{}（切换查看只改变麻薯查看对象，不改变第三方登录、配置或计费）",
+            if is_default { "是" } else { "否" }
+        ),
+        &format!(
+            "Default summary account: {} (switching view only changes what AgentMochi shows; third-party login, config and billing stay unchanged)",
+            if is_default { "yes" } else { "no" }
+        ),
+    ));
     match &local.data {
-        LocalData::Claude(sample) => push_claude_lines(&mut lines, sample, now_unix),
-        LocalData::Snapshot(snapshot) => push_snapshot_lines(&mut lines, snapshot, now_unix),
+        LocalData::Claude(sample) => push_claude_lines(&mut lines, sample, now_unix, language),
+        LocalData::Snapshot(snapshot) => {
+            push_snapshot_lines(&mut lines, snapshot, now_unix, language)
+        }
         LocalData::None => {
             if confirmation.is_some() {
                 if local.account.provider == Provider::ClaudeCode {
                     lines.push(
-                        "尚无 Claude Code 本地样本；在 statusLine 接入 agentmochi claude-bridge 后可刷新"
-                            .to_owned(),
+                        localized(
+                            language,
+                            "尚无 Claude Code 本地样本；在 statusLine 接入 agentmochi claude-bridge 后可刷新",
+                            "No Claude Code local sample yet; connect agentmochi claude-bridge in statusLine, then refresh",
+                        ),
                     );
                 } else {
-                    lines.push("尚无本地快照；确认后可刷新或运行 agentmochi refresh".to_owned());
+                    lines.push(localized(
+                        language,
+                        "尚无本地快照；确认后可刷新或运行 agentmochi refresh",
+                        "No local snapshot yet; confirm to refresh or run agentmochi refresh",
+                    ));
                 }
             }
         }
     }
     if confirmation.is_none() {
-        lines.push(refresh_guidance(local.account.provider).to_owned());
+        let guidance = refresh_guidance(local.account.provider, language);
+        if !guidance.is_empty() {
+            lines.push(guidance);
+        }
     }
+    if let Some(risk_view) = risk_view {
+        lines.extend(risk::detail_lines(language, risk_view));
+    }
+    let urgent = risk_view
+        .map(|view| view.assessment.level.is_urgent() || view.assessment.auth_failed)
+        .unwrap_or_else(|| is_urgent(&local.observation));
     Detail {
         account: local.account.clone(),
-        urgent: is_urgent(&local.observation),
+        urgent,
         lines,
         confirmation,
     }
 }
 
-fn state_label(state: DataState) -> &'static str {
+fn state_label(state: DataState, language: Language) -> String {
     match state {
-        DataState::Ok => "正常",
-        DataState::Stale => "过期",
-        DataState::AuthFailed => "授权失效（保留上次成功读数）",
-        DataState::Unknown => "未知",
+        DataState::Ok => localized(language, "正常", "OK"),
+        DataState::Stale => localized(language, "过期", "Stale"),
+        DataState::AuthFailed => localized(
+            language,
+            "授权失效（保留上次成功读数）",
+            "Authorization failed (last good reading kept)",
+        ),
+        DataState::Unknown => localized(language, "未知", "Unknown"),
     }
 }
 
@@ -177,8 +271,20 @@ fn money(currency: &str, amount: Decimal) -> String {
     format!("{sign}{symbol}{}", exact(amount.abs()))
 }
 
-fn format_age(seconds: i64) -> String {
+fn format_age(seconds: i64, language: Language) -> String {
     let seconds = seconds.max(0);
+    if language.is_en() {
+        if seconds < 60 {
+            return format!("{seconds}s");
+        }
+        if seconds < 3_600 {
+            return format!("{}m", seconds / 60);
+        }
+        if seconds < 86_400 {
+            return format!("{}h", seconds / 3_600);
+        }
+        return format!("{}d", seconds / 86_400);
+    }
     if seconds < 60 {
         format!("{seconds} 秒")
     } else if seconds < 3_600 {
@@ -216,7 +322,12 @@ fn window_label(limit_id: &str) -> &'static str {
     }
 }
 
-fn push_claude_lines(lines: &mut Vec<String>, sample: &ClaudeSample, now_unix: i64) {
+fn push_claude_lines(
+    lines: &mut Vec<String>,
+    sample: &ClaudeSample,
+    now_unix: i64,
+    language: Language,
+) {
     if sample.windows.is_empty() {
         lines.push("无有效窗口".to_owned());
         return;
@@ -242,7 +353,7 @@ fn push_claude_lines(lines: &mut Vec<String>, sample: &ClaudeSample, now_unix: i
             Some(reset) if reset > now_unix => {
                 lines.push(format!(
                     "{label}重置倒计时：{}",
-                    format_age(reset - now_unix)
+                    format_age(reset - now_unix, language)
                 ));
             }
             Some(_) => {}
@@ -251,7 +362,12 @@ fn push_claude_lines(lines: &mut Vec<String>, sample: &ClaudeSample, now_unix: i
     }
 }
 
-fn push_snapshot_lines(lines: &mut Vec<String>, snapshot: &cache::Snapshot, now_unix: i64) {
+fn push_snapshot_lines(
+    lines: &mut Vec<String>,
+    snapshot: &cache::Snapshot,
+    now_unix: i64,
+    language: Language,
+) {
     if snapshot.metrics.is_empty() {
         lines.push("尚无有效指标".to_owned());
         return;
@@ -267,7 +383,8 @@ fn push_snapshot_lines(lines: &mut Vec<String>, snapshot: &cache::Snapshot, now_
             SafeMetric::Balance(BalanceMetric::Credits(info)) => {
                 push_credits_lines(lines, info);
             }
-            SafeMetric::Glm(limit) => push_glm_lines(lines, limit, now_unix),
+            SafeMetric::Glm(limit) => push_glm_lines(lines, limit, now_unix, language),
+            SafeMetric::Copilot(limit) => push_copilot_lines(lines, limit, now_unix, language),
             SafeMetric::Cli(CliMetric::Quota {
                 limit_id,
                 reset_at_unix,
@@ -283,6 +400,7 @@ fn push_snapshot_lines(lines: &mut Vec<String>, snapshot: &cache::Snapshot, now_
                 *remaining_percent,
                 *expired,
                 now_unix,
+                language,
             ),
             SafeMetric::Cli(CliMetric::CodexCredits {
                 state,
@@ -364,7 +482,7 @@ fn push_credits_lines(lines: &mut Vec<String>, info: &CreditsInfo) {
     }
 }
 
-fn push_glm_lines(lines: &mut Vec<String>, limit: &GlmLimit, now_unix: i64) {
+fn push_glm_lines(lines: &mut Vec<String>, limit: &GlmLimit, now_unix: i64, language: Language) {
     let label = match limit.kind {
         GlmKind::TokensLimit => "Tokens 限额",
         GlmKind::TimeLimit => "时间限额",
@@ -391,11 +509,75 @@ fn push_glm_lines(lines: &mut Vec<String>, limit: &GlmLimit, now_unix: i64) {
         if reset > now_unix {
             lines.push(format!(
                 "{label}重置倒计时：{}",
-                format_age(reset - now_unix)
+                format_age(reset - now_unix, language)
             ));
         } else {
             lines.push(format!("{label}重置：已到期"));
         }
+    }
+}
+
+fn push_copilot_lines(
+    lines: &mut Vec<String>,
+    limit: &agentmochi_adapters::CopilotQuotaLimit,
+    now_unix: i64,
+    language: Language,
+) {
+    lines.push(localized(
+        language,
+        &format!("Copilot 权益：{}", limit.quota_type),
+        &format!("Copilot entitlement: {}", limit.quota_type),
+    ));
+    if limit.unlimited {
+        lines.push(localized(
+            language,
+            "权益：无限量（entitlementRequests = -1）",
+            "Entitlement: unlimited (entitlementRequests = -1)",
+        ));
+    } else {
+        match (limit.used_requests, limit.entitlement_requests) {
+            (Some(used), Some(entitlement)) => lines.push(localized(
+                language,
+                &format!("已用请求：{used} / 权益 {entitlement}"),
+                &format!("Used requests: {used} / entitlement {entitlement}"),
+            )),
+            (Some(used), None) => lines.push(localized(
+                language,
+                &format!("已用请求：{used}（权益未知）"),
+                &format!("Used requests: {used} (entitlement unknown)"),
+            )),
+            (None, Some(entitlement)) => lines.push(localized(
+                language,
+                &format!("权益请求数：{entitlement}（已用未知）"),
+                &format!("Entitlement requests: {entitlement} (used unknown)"),
+            )),
+            (None, None) => lines.push(localized(
+                language,
+                "权益与已用请求：未知",
+                "Entitlement and used requests: unknown",
+            )),
+        }
+    }
+    match limit.remaining_percentage {
+        Some(remaining) => lines.push(localized(
+            language,
+            &format!("剩余：{}%", exact(remaining)),
+            &format!("Remaining: {}%", exact(remaining)),
+        )),
+        None => lines.push(localized(language, "剩余：未知", "Remaining: unknown")),
+    }
+    match limit.reset_at_unix {
+        Some(reset) if reset > now_unix => lines.push(localized(
+            language,
+            &format!("重置倒计时：{}", format_age(reset - now_unix, language)),
+            &format!("Resets in: {}", format_age(reset - now_unix, language)),
+        )),
+        Some(_) => lines.push(localized(
+            language,
+            "重置时间：已到期",
+            "Reset time: passed",
+        )),
+        None => lines.push(localized(language, "重置时间：未知", "Reset time: unknown")),
     }
 }
 
@@ -408,6 +590,7 @@ fn push_quota_lines(
     remaining_percent: Option<Decimal>,
     expired: Option<bool>,
     now_unix: i64,
+    language: Language,
 ) {
     let label = window_label(limit_id);
     let reset_passed = reset_at_unix.is_some_and(|reset| reset <= now_unix);
@@ -432,7 +615,7 @@ fn push_quota_lines(
     {
         lines.push(format!(
             "{label}重置倒计时：{}",
-            format_age(reset - now_unix)
+            format_age(reset - now_unix, language)
         ));
     }
 }

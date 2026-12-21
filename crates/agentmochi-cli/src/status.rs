@@ -13,7 +13,7 @@ use crate::{
     cache::{self, SnapshotStatus},
     claude::read_claude_quota,
     refresh::{EMPTY_HINT, load_config},
-    report::{AccountReport, CommandError, Report, quota_metrics},
+    report::{AccountReport, CommandError, Report, quota_metrics, unsupported_reason},
 };
 
 pub fn run_status(
@@ -59,7 +59,11 @@ fn status_account(
             Err(_) => AccountReport::new(account, "error", false, None, Vec::new()),
         },
         Provider::Codex => AccountReport::new(account, "waiting", false, None, Vec::new()),
-        Provider::Deepseek | Provider::Kimi | Provider::Openrouter | Provider::Glm => {
+        Provider::Deepseek
+        | Provider::Kimi
+        | Provider::Openrouter
+        | Provider::Glm
+        | Provider::GithubCopilot => {
             match cache::read_snapshot(root, account.provider, account.id) {
                 Some(snapshot) => {
                     let (status, stale) = match snapshot.status {
@@ -85,8 +89,9 @@ fn status_account(
                 None => AccountReport::new(account, "waiting", false, None, Vec::new()),
             }
         }
-        Provider::Cursor | Provider::GithubCopilot | Provider::Siliconflow => {
+        Provider::Cursor | Provider::Siliconflow => {
             AccountReport::new(account, "unsupported", false, None, Vec::new())
+                .with_reason(unsupported_reason(account.provider))
         }
     }
 }

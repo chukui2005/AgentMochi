@@ -1,0 +1,461 @@
+//! 按服务绑定的 AI 娘角色资源加载与损坏回退。
+//!
+//! 内置素材是 v0.0.12 临时占位素材（见 assets/characters/README.md），不是最终
+//! 角色美术；状态、服务绑定与窗口渲染独立于资源，后续可直接替换为定稿素材。
+//! `.mchi` 格式：`MCHI` + version/width/height/delay_ms/frame_count/reserved（u16 LE）
+//! + 逐帧 64×64 预乘 Alpha BGRA。解码严格校验长度、尺寸与预乘范围，损坏时回退。
+
+use agentmochi_core::{alerts::EventKind, model::Provider};
+
+pub const MCHI_MAGIC: &[u8; 4] = b"MCHI";
+pub const MCHI_VERSION: u16 = 1;
+pub const MCHI_HEADER_BYTES: usize = 16;
+pub const MAX_CHARACTER_DIMENSION: u16 = 256;
+pub const MAX_CHARACTER_FRAMES: u16 = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CharacterState {
+    Idle,
+    Sleepy,
+    Wilted,
+    Panic,
+    Error,
+    Recovered,
+}
+
+impl CharacterState {
+    pub fn from_event(kind: EventKind) -> Self {
+        match kind {
+            EventKind::Sleepy => Self::Sleepy,
+            EventKind::Wilted => Self::Wilted,
+            EventKind::Panic => Self::Panic,
+            EventKind::Error => Self::Error,
+            EventKind::Recovered => Self::Recovered,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameSet {
+    pub width: u16,
+    pub height: u16,
+    pub delay_ms: u16,
+    /// 每帧为预乘 Alpha 的 BGRA 像素（宽 × 高 × 4）。
+    pub frames: Vec<Vec<u8>>,
+    /// 资源损坏时是否已回退到默认角色。
+    pub fallback: bool,
+}
+
+impl FrameSet {
+    #[cfg(test)]
+    pub fn duration_ms(&self) -> u64 {
+        u64::from(self.delay_ms) * self.frames.len() as u64
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssetError {
+    TooShort,
+    Magic,
+    Version,
+    Bounds,
+    Length,
+    Premultiplied,
+}
+
+impl std::fmt::Display for AssetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::TooShort => "角色素材过短",
+            Self::Magic => "角色素材魔数无效",
+            Self::Version => "角色素材版本不受支持",
+            Self::Bounds => "角色素材尺寸或帧数超出范围",
+            Self::Length => "角色素材长度与头信息不符",
+            Self::Premultiplied => "角色素材预乘 Alpha 数据无效",
+        })
+    }
+}
+
+impl std::error::Error for AssetError {}
+
+pub fn decode_asset(bytes: &[u8]) -> Result<FrameSet, AssetError> {
+    if bytes.len() < MCHI_HEADER_BYTES {
+        return Err(AssetError::TooShort);
+    }
+    if &bytes[0..4] != MCHI_MAGIC {
+        return Err(AssetError::Magic);
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if version != MCHI_VERSION {
+        return Err(AssetError::Version);
+    }
+    let width = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let height = u16::from_le_bytes([bytes[8], bytes[9]]);
+    let delay_ms = u16::from_le_bytes([bytes[10], bytes[11]]);
+    let frame_count = u16::from_le_bytes([bytes[12], bytes[13]]);
+    if width == 0
+        || height == 0
+        || width > MAX_CHARACTER_DIMENSION
+        || height > MAX_CHARACTER_DIMENSION
+        || frame_count == 0
+        || frame_count > MAX_CHARACTER_FRAMES
+        || !(16..=5_000).contains(&delay_ms)
+    {
+        return Err(AssetError::Bounds);
+    }
+    let frame_bytes = usize::from(width)
+        .checked_mul(usize::from(height))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or(AssetError::Bounds)?;
+    let total = usize::from(frame_count)
+        .checked_mul(frame_bytes)
+        .and_then(|data| data.checked_add(MCHI_HEADER_BYTES))
+        .ok_or(AssetError::Bounds)?;
+    if bytes.len() != total {
+        return Err(AssetError::Length);
+    }
+    let mut frames = Vec::with_capacity(usize::from(frame_count));
+    for index in 0..usize::from(frame_count) {
+        let start = MCHI_HEADER_BYTES + index * frame_bytes;
+        let frame = &bytes[start..start + frame_bytes];
+        for pixel in frame.as_chunks::<4>().0 {
+            let (b, g, r, a) = (pixel[0], pixel[1], pixel[2], pixel[3]);
+            if b > a || g > a || r > a {
+                return Err(AssetError::Premultiplied);
+            }
+        }
+        frames.push(frame.to_vec());
+    }
+    Ok(FrameSet {
+        width,
+        height,
+        delay_ms,
+        frames,
+        fallback: false,
+    })
+}
+
+macro_rules! state_set {
+    ($dir:literal) => {
+        [
+            include_bytes!(concat!($dir, "/idle.mchi")).as_slice(),
+            include_bytes!(concat!($dir, "/sleepy.mchi")).as_slice(),
+            include_bytes!(concat!($dir, "/wilted.mchi")).as_slice(),
+            include_bytes!(concat!($dir, "/panic.mchi")).as_slice(),
+            include_bytes!(concat!($dir, "/error.mchi")).as_slice(),
+            include_bytes!(concat!($dir, "/recovered.mchi")).as_slice(),
+        ]
+    };
+}
+
+fn state_index(state: CharacterState) -> usize {
+    match state {
+        CharacterState::Idle => 0,
+        CharacterState::Sleepy => 1,
+        CharacterState::Wilted => 2,
+        CharacterState::Panic => 3,
+        CharacterState::Error => 4,
+        CharacterState::Recovered => 5,
+    }
+}
+
+fn provider_sets(provider: Provider) -> [&'static [u8]; 6] {
+    match provider {
+        Provider::ClaudeCode => state_set!("../assets/characters/claude_code"),
+        Provider::Codex => state_set!("../assets/characters/codex"),
+        Provider::Cursor => state_set!("../assets/characters/cursor"),
+        Provider::GithubCopilot => state_set!("../assets/characters/github_copilot"),
+        Provider::Deepseek => state_set!("../assets/characters/deepseek"),
+        Provider::Kimi => state_set!("../assets/characters/kimi"),
+        Provider::Glm => state_set!("../assets/characters/glm"),
+        Provider::Siliconflow => state_set!("../assets/characters/siliconflow"),
+        Provider::Openrouter => state_set!("../assets/characters/openrouter"),
+    }
+}
+
+/// 按服务与状态加载内置角色；损坏时先回退该服务的 `idle`，再回退程序化占位。
+pub fn load_character(provider: Provider, state: CharacterState) -> FrameSet {
+    let sets = provider_sets(provider);
+    decode_or_fallback(provider, state, sets[state_index(state)])
+}
+
+/// Local artwork is optional. Only load fixed names beside the executable.
+/// Prefer a dedicated 30-frame clip, then the legacy 16-frame preview, then the three poses.
+pub(crate) fn alert_frames(provider: Provider, state: CharacterState) -> FrameSet {
+    let name = match provider {
+        Provider::ClaudeCode => "claude_code",
+        Provider::Codex => "codex",
+        Provider::Cursor => "cursor",
+        Provider::GithubCopilot => "github_copilot",
+        Provider::Deepseek => "deepseek",
+        Provider::Kimi => "kimi",
+        Provider::Glm => "glm",
+        Provider::Siliconflow => "siliconflow",
+        Provider::Openrouter => "openrouter",
+    };
+    let local = std::env::current_exe().ok().and_then(|exe| {
+        use std::io::Read;
+        let dir = exe.parent()?.join("alert-art");
+        let read = |filename: &str, count: usize| {
+            let file = std::fs::File::open(dir.join(filename)).ok()?;
+            let size = MCHI_HEADER_BYTES + 240 * 240 * 4 * count;
+            if file.metadata().ok()?.len() != size as u64 {
+                return None;
+            }
+            let mut bytes = vec![0; size];
+            file.take(size as u64).read_exact(&mut bytes).ok()?;
+            let set = decode_asset(&bytes).ok()?;
+            (set.width == 240 && set.height == 240 && set.frames.len() == count).then_some(set)
+        };
+        let suffix = match state {
+            CharacterState::Sleepy => "yawn",
+            CharacterState::Wilted => "wilted",
+            CharacterState::Panic => "panic",
+            _ => return None,
+        };
+        let file = format!("{name}-{suffix}.mchi");
+        read(&file, 30)
+            .or_else(|| {
+                if state == CharacterState::Sleepy {
+                    read(&file, 16)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| read(&format!("{name}.mchi"), 3))
+    });
+    local.unwrap_or_else(|| load_character(provider, state))
+}
+
+/// 测试与加载器共用：解码失败时回退该服务的默认 `idle` 或程序化占位。
+pub fn decode_or_fallback(provider: Provider, state: CharacterState, bytes: &[u8]) -> FrameSet {
+    match decode_asset(bytes) {
+        Ok(mut decoded) => {
+            // 状态动作资源必须属于请求的服务；加载器本身按服务分发。
+            decoded.fallback = false;
+            decoded
+        }
+        Err(_) => {
+            let sets = provider_sets(provider);
+            let idle = if state == CharacterState::Idle {
+                None
+            } else {
+                decode_asset(sets[0]).ok()
+            };
+            match idle {
+                Some(mut set) => {
+                    set.fallback = true;
+                    set
+                }
+                None => procedural_fallback(provider, state),
+            }
+        }
+    }
+}
+
+fn provider_color(provider: Provider) -> (u8, u8, u8) {
+    match provider {
+        Provider::ClaudeCode => (236, 139, 66),
+        Provider::Codex => (180, 194, 212),
+        Provider::Cursor => (60, 200, 190),
+        Provider::GithubCopilot => (112, 202, 152),
+        Provider::Deepseek => (58, 124, 224),
+        Provider::Kimi => (214, 220, 238),
+        Provider::Glm => (132, 92, 208),
+        Provider::Siliconflow => (72, 190, 232),
+        Provider::Openrouter => (196, 112, 176),
+    }
+}
+
+fn state_color(state: CharacterState) -> (u8, u8, u8) {
+    match state {
+        CharacterState::Idle => (180, 190, 210),
+        CharacterState::Sleepy => (246, 210, 110),
+        CharacterState::Wilted => (230, 112, 112),
+        CharacterState::Panic => (250, 150, 90),
+        CharacterState::Error => (220, 100, 140),
+        CharacterState::Recovered => (120, 228, 170),
+    }
+}
+
+/// 最终回退：64×64 单帧纯色占位，不依赖任何外部文件。
+pub fn procedural_fallback(provider: Provider, state: CharacterState) -> FrameSet {
+    let width = 64u16;
+    let height = 64u16;
+    let (pr, pg, pb) = provider_color(provider);
+    let (sr, sg, sb) = state_color(state);
+    let mut frame = vec![0u8; usize::from(width) * usize::from(height) * 4];
+    for y in 0..usize::from(height) {
+        for x in 0..usize::from(width) {
+            let dx = x as i32 - 32;
+            let dy = y as i32 - 30;
+            let dist2 = dx * dx + dy * dy;
+            if dist2 <= 26 * 26 {
+                let ring = dist2 >= 21 * 21;
+                let (r, g, b) = if ring { (sr, sg, sb) } else { (pr, pg, pb) };
+                let alpha = 255u8;
+                let offset = (y * usize::from(width) + x) * 4;
+                frame[offset] = (b as u16 * alpha as u16 / 255) as u8;
+                frame[offset + 1] = (g as u16 * alpha as u16 / 255) as u8;
+                frame[offset + 2] = (r as u16 * alpha as u16 / 255) as u8;
+                frame[offset + 3] = alpha;
+            }
+        }
+    }
+    FrameSet {
+        width,
+        height,
+        delay_ms: 2_000,
+        frames: vec![frame],
+        fallback: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn providers() -> [Provider; 9] {
+        [
+            Provider::ClaudeCode,
+            Provider::Codex,
+            Provider::Cursor,
+            Provider::GithubCopilot,
+            Provider::Deepseek,
+            Provider::Kimi,
+            Provider::Glm,
+            Provider::Siliconflow,
+            Provider::Openrouter,
+        ]
+    }
+
+    fn states() -> [CharacterState; 6] {
+        [
+            CharacterState::Idle,
+            CharacterState::Sleepy,
+            CharacterState::Wilted,
+            CharacterState::Panic,
+            CharacterState::Error,
+            CharacterState::Recovered,
+        ]
+    }
+
+    #[test]
+    #[ignore = "requires local preview art beside the test executable"]
+    fn verify_all_alert_sequences() {
+        for provider in providers() {
+            let mut unique = HashSet::new();
+            for state in [
+                CharacterState::Sleepy,
+                CharacterState::Wilted,
+                CharacterState::Panic,
+            ] {
+                let clip = alert_frames(provider, state);
+                assert_eq!(clip.delay_ms, 167);
+                assert!(unique.insert(clip.frames[15].clone()));
+                assert_eq!(
+                    (clip.width, clip.height, clip.frames.len()),
+                    (240, 240, 30),
+                    "{provider:?}"
+                );
+                let mut seen = HashSet::new();
+                for frame in &clip.frames {
+                    assert!(seen.insert(frame), "{provider:?} duplicate frame");
+                    assert!(
+                        frame
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .filter(|p| p[3] > 128)
+                            .count()
+                            > 5000
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn all_embedded_placeholders_decode_and_are_distinct_per_service_and_state() {
+        let mut provider_hashes = HashSet::new();
+        for provider in providers() {
+            let idle = load_character(provider, CharacterState::Idle);
+            assert!(!idle.fallback, "{provider:?}");
+            assert_eq!((idle.width, idle.height), (64, 64));
+            assert_eq!(idle.frames.len(), 6);
+            assert_eq!(idle.delay_ms, 333);
+            assert_eq!(idle.duration_ms(), 1_998);
+            assert!(provider_hashes.insert(idle.frames[0].clone()));
+            let mut state_hashes = HashSet::new();
+            for state in states() {
+                let set = load_character(provider, state);
+                assert!(!set.fallback, "{provider:?} {state:?}");
+                assert!(!set.frames.is_empty());
+                assert!(
+                    state_hashes.insert(set.frames[0].clone()),
+                    "{provider:?} {state:?}"
+                );
+            }
+        }
+        assert_eq!(provider_hashes.len(), 9);
+    }
+
+    #[test]
+    fn corrupt_assets_fall_back_to_default_character_without_panicking() {
+        let bad_inputs: [&[u8]; 7] = [
+            b"",
+            b"BAD!",
+            b"MCHI\x02\x00\x40\x00\x40\x00\x4d\x01\x06\x00\x00\x00",
+            b"MCHI\x01\x00\x00\x00\x40\x00\x4d\x01\x06\x00\x00\x00",
+            b"MCHI\x01\x00\x40\x00\x40\x00\x4d\x01\x06\x00\x00\x00",
+            b"MCHI\x01\x00\x40\x00\x40\x00\x01\x00\x01\x00\x00\x00",
+            b"MCHI\x01\x00\x40\x00\x40\x00\x4d\x01\x01\x00\x00\x00",
+        ];
+        for bad in bad_inputs {
+            assert!(decode_asset(bad).is_err());
+        }
+        let valid = load_character(Provider::ClaudeCode, CharacterState::Wilted);
+        assert!(!valid.fallback);
+        // 篡改预乘 Alpha：颜色大于 Alpha 必须拒绝。
+        let mut bytes = provider_sets(Provider::ClaudeCode)[2].to_vec();
+        bytes[MCHI_HEADER_BYTES..MCHI_HEADER_BYTES + 4].copy_from_slice(&[255, 255, 255, 10]);
+        assert_eq!(decode_asset(&bytes), Err(AssetError::Premultiplied));
+        let fallback = decode_or_fallback(Provider::ClaudeCode, CharacterState::Wilted, &bytes);
+        assert!(fallback.fallback);
+        assert_eq!(fallback.frames.len(), 6);
+        // 全部素材都损坏时仍得到可显示的程序化占位。
+        let direct = procedural_fallback(Provider::Deepseek, CharacterState::Panic);
+        assert!(direct.fallback);
+        assert_eq!(direct.frames.len(), 1);
+        assert_eq!(direct.frames[0].len(), 64 * 64 * 4);
+    }
+
+    #[test]
+    fn event_kinds_map_to_expected_character_states() {
+        assert_eq!(
+            CharacterState::from_event(EventKind::Sleepy),
+            CharacterState::Sleepy
+        );
+        assert_eq!(
+            CharacterState::from_event(EventKind::Wilted),
+            CharacterState::Wilted
+        );
+        assert_eq!(
+            CharacterState::from_event(EventKind::Panic),
+            CharacterState::Panic
+        );
+        assert_eq!(
+            CharacterState::from_event(EventKind::Error),
+            CharacterState::Error
+        );
+        assert_eq!(
+            CharacterState::from_event(EventKind::Recovered),
+            CharacterState::Recovered
+        );
+        assert!(crate::event_shows_character(EventKind::Sleepy));
+        assert!(crate::event_shows_character(EventKind::Wilted));
+        assert!(crate::event_shows_character(EventKind::Panic));
+        assert!(!crate::event_shows_character(EventKind::Error));
+        assert!(!crate::event_shows_character(EventKind::Recovered));
+    }
+}

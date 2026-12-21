@@ -5,11 +5,11 @@ use agentmochi_core::{
     summary::{
         AUTH_REQUIRED_TEXT, AccountObservation, Cell, DataState, Preferences, Summary,
         SummaryInput, Tone, Urgency, Value, format_amount, format_percent, provider_mark,
-        summarize, tone_for_percent, urgency_for_percent,
+        summarize, summarize_with_context, tone_for_percent, urgency_for_percent,
     },
 };
 use rust_decimal::Decimal;
-use std::str::FromStr;
+use std::{collections::BTreeMap, str::FromStr};
 
 fn dec(raw: &str) -> Decimal {
     Decimal::from_str(raw).unwrap()
@@ -694,4 +694,44 @@ fn preferences_default_and_visibility_and_pin_limits() {
     );
     assert_eq!(summary.folded, 0);
     assert_eq!(provider_mark(Provider::GithubCopilot), "GH");
+}
+
+#[test]
+fn default_account_controls_normal_summary_but_other_accounts_still_alert() {
+    let input = SummaryInput {
+        accounts: vec![
+            percent(Provider::Deepseek, 1, "80"),
+            percent(Provider::Deepseek, 2, "60"),
+        ],
+        active: Vec::new(),
+    };
+    let defaults = BTreeMap::from([(Provider::Deepseek, 2)]);
+    let summary = summarize_with_context(&input, &prefs(3, &[]), &defaults, &BTreeMap::new());
+    assert_eq!(summary.cells[0].text, "60%");
+
+    // 默认账号正常、另一账号告急时仍进入告急，不因默认账号而静默。
+    let input = SummaryInput {
+        accounts: vec![
+            percent(Provider::Deepseek, 1, "80"),
+            percent(Provider::Deepseek, 2, "3"),
+        ],
+        active: Vec::new(),
+    };
+    let labels = BTreeMap::from([(1, "个人".to_owned()), (2, "工作".to_owned())]);
+    let summary = summarize_with_context(&input, &prefs(3, &[]), &defaults, &labels);
+    assert_eq!(summary.cells[0].mark, "DS");
+    assert_eq!(summary.cells[0].text, "!工作 3%");
+    assert_eq!(summary.cells[0].tone, Tone::Red);
+
+    // 两个账号都告急时仍按账号合并，默认账号不吞掉另一个告急。
+    let input = SummaryInput {
+        accounts: vec![
+            percent(Provider::Deepseek, 1, "4"),
+            percent(Provider::Deepseek, 2, "3"),
+        ],
+        active: Vec::new(),
+    };
+    let summary = summarize_with_context(&input, &prefs(3, &[]), &defaults, &labels);
+    assert_eq!(summary.cells[0].mark, "!");
+    assert_eq!(summary.cells[0].text, "2 个告急");
 }

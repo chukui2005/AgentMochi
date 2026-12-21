@@ -23,6 +23,7 @@ Start-Process -FilePath .\target\release\agentmochi.exe -ArgumentList tray -Wind
 - **显示或隐藏任务栏摘要** 只调整本地显示偏好。
 - **刷新账号…** 打开[账号明细](panel.md)，选择账号并单独确认。
 - **总览** 列出已启用的账号，可切换查看。
+- **设置…** 打开原生设置窗口，调整语言、登录自启、显示、刷新、提醒阈值、AI 娘提醒与历史保留期，见[设置与账号管理](settings.md)。
 - **关于 AgentMochi**：显示当前版本、托盘范围与限制。
 - **登录时自动启动**：勾选状态反映当前用户启动项的实际状态。仅在点击时写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `AgentMochi` 值，命令为带引号的当前 exe 绝对路径加 ` tray`。若同名值由其他程序写入或格式异常，不覆盖、不删除并提示冲突。关闭自启只能通过当前程序菜单取消勾选，不要手动修改或删除同名值。
 - **退出**：移除图标并结束托盘进程。
@@ -38,7 +39,7 @@ Start-Process -FilePath .\target\release\agentmochi.exe -ArgumentList tray -Wind
 - 查看所有账号的本地快照也可使用 `agentmochi status --json`。
 - 如需持续停止某账号的后台采集，执行 `agentmochi monitor disable <id>`。
 - 同一登录会话单实例；不同 Windows 用户/会话可各自运行。
-- 图标固定 32×32，由系统缩放；界面为中文。
+- 图标固定 32×32，由系统缩放；界面支持中文与英文设置（默认中文）。
 - 登录自启仅支持当前用户 HKCU Run 的 `REG_SZ`，命令上限 260 字符；路径过长、写入失败或同名冲突时不会修改注册表。
 
 ## 验收

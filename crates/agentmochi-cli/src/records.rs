@@ -22,7 +22,7 @@ pub const HISTORY_SCHEMA_VERSION: u32 = 1;
 pub const DIAGNOSTICS_SCHEMA_VERSION: u32 = 1;
 
 fn store(root: &Path) -> HistoryStore {
-    HistoryStore::new(root)
+    crate::settings::history_store(root)
 }
 
 pub fn canonical_metrics(metrics: &[SafeMetric]) -> Option<String> {

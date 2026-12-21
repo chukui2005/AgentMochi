@@ -118,3 +118,26 @@ all-api-hub 按网页和开放接口分别处理金额。麻薯只采用官方�
 4. 提前调查 Cursor 个人来源和 SiliconFlow 中国站替代方案。任一家没有可信来源时，继续以预览版发布，保留稳定版九家实测要求。
 
 所有 GitHub 源码链接均固定到本次查看的提交。引用用于对照行为，未引入第三方代码。
+
+## 7. 2026-12-18 接入前复核
+
+以下为 v0.0.11 开发时重新核对官方公开资料的记录。未调用真实账号，未读取本机凭据或会话；开源实现只作字段对照。
+
+### GitHub Copilot（任务 2.10）
+
+- 官方文档：[Usage and billing metrics · Copilot SDK](https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/usage-and-billing)（2026-12-18 查阅）；[Copilot SDK quickstart](https://docs.github.com/en/copilot/get-started/sdk-quickstart)（2026-12-18 查阅）；[Microsoft Copilot SDK README](https://github.com/microsoft/copilot-sdk) 与 [Rust SDK README](https://github.com/microsoft/copilot-sdk/blob/main/rust/README.md)（2026-12-18 查阅）；[默认随附运行时](https://github.com/microsoft/copilot-sdk/blob/main/docs/setup/bundled-cli.md) 与 [使用自己的 runtime 二进制](https://github.com/microsoft/copilot-sdk/blob/main/docs/setup/local-cli.md)（2026-12-18 查阅）。
+- 适用范围与认证：官方 SDK 提供 `account.getQuota`（Server RPC），使用当前 Copilot CLI/Runtime 登录（或环境变量/OAuth/BYOK，由 SDK 处理）；AgentMochi 不读取、不保存 GitHub 凭据。字段：`quotaSnapshots` 按运行时配额键（常见 `premium_interactions`、`chat`、`completions`）返回，`entitlementRequests`（`-1` 表示无限量）、`usedRequests`、`remainingPercentage`（直接为剩余百分比，不取反）、`resetDate`（ISO 8601，官方文档说明为配额重置日期）、`isUnlimitedEntitlement` 等。缺失值保持未知，零次与缺值分开。
+- 运行时要求：官方 Rust SDK 版本 `copilot-sdk 2.0.16-preview.5`（MIT，`rust-version = 1.94.0`）；默认 `bundled-in-process` 在构建时下载/内嵌原生 Runtime。本仓库为避免构建期网络下载与体积膨胀，使用 `default-features = false, features = ["runtime"]`，并在 `.cargo/config.toml` 设置 `COPILOT_SKIP_CLI_DOWNLOAD=1`；用户通过 `--copilot-runtime <绝对 copilot-runtime.exe>` 显式提供来自官方 `github/copilot-cli` 发布包的兼容 Runtime，与现有 `--codex-exe` 的本地显式路径边界一致。该方式要求用户确保 SDK 与 runtime 版本兼容。
+- 未覆盖：未用真实 Copilot 账号对账；SDK 的 `account.getQuota` 与 `resetDate` 仍标注为实验性线协议，官方 issue 提到 `resetDate` 可能返回请求时间戳，需真实账号验证；后台常驻监控不保存 Runtime 路径，因此只提供显式终端刷新；429/超时等由 SDK 错误类别映射，无法区分 SDK 内部 HTTP 细节时按不可用/退避处理。
+
+### Cursor（任务 2.9）
+
+- 官方文档：[Cursor Admin API](https://cursor.com/docs/account/teams/admin-api)（2026-12-18 查阅；当前文档还出现在 `docs.grok.com/build/agents-window/account/teams/admin-api` 的官方重定向）。仅记录团队管理接口 `POST /teams/spend`、`POST /teams/daily-usage-data`、`POST /teams/filtered-usage-events`，使用 Team Admin API Key 的 Basic 认证，面向 Team/Enterprise 管理员，返回团队成员工时、成员支出（`spendCents`/`overallSpendCents`）和用量，不返回个人套餐剩余额度。
+- 个人来源：[Cursor 社区官方回复（2026-05-19 / 2026-07-08）](https://forum.cursor.com/t/usage-api-cli-command/160967) 明确说明个人 Pro 套餐没有公开用量 API 或 CLI 命令，程序化数据仅 Admin API / Analytics API 团队功能；[Models & Pricing](https://cursor.com/docs/models-and-pricing)（2026-12-18 查阅）描述套餐包含用量与按需消费，但未提供个人剩余查询契约。第三方 `GET cursor.com/api/usage-summary` / Connect RPC 属于未公开逆向接口，不作为可信来源。
+- 结论：保持 `unsupported`，原因写入 `providers`、`status --json` 的 `reason` 与面板明细；团队管理数据不得冒充个人剩余，不抓取浏览器会话，不提供控制台跳转充当接入。下一步需等待官方个人额度 API，或在独立评审后增加仅标注团队用量的独立范围。
+
+### SiliconFlow 中国站（任务 2.4）
+
+- 官方公告：[SiliconFlow 更新公告 · /user/info 接口停止服务（2026-08-11）](https://docs.siliconflow.cn/docs/release-notes/overview?release=api-service-adjustment-userinfo-endpoint-deprecation)（2026-12-18 查阅）：`/user/info` 已于 **2026-08-14** 停止服务，公告称“后续平台将适时提供账户层面的替代 API，上线后另行通知”。
+- 复核：同一[更新公告页](https://docs.siliconflow.cn/docs/release-notes/overview)截至 2026-12-18 的最新条目（2026-12-10 账户安全公告）未发布账户余额替代 API；中国站 API 手册列表包含对话、嵌入、重排、图像、语音、视频、文件、批处理、模型列表等接口，未列出余额/用户信息接口。国际站 `api.siliconflow.com` 不能替代中国站验收。
+- 结论：保持 `unsupported` 并附明确停服原因；不轮询旧路径、不抓取浏览器会话、不以控制台链接冒充接入。下一步等待官方公告替代 API 并完成脱敏样例与真实账号对账。

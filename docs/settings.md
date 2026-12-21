@@ -1,0 +1,83 @@
+# 设置、导入导出与多账号管理（0.0.10）
+
+[返回需求导读](README.md) · [本地数据](local-data.md) · [后台采集](monitor.md) · [账号明细](panel.md)
+
+本版补齐 5.2 与 6.1：本地设置、无凭据配置导入导出、账号添加/标签/启停、每家默认摘要账号与「切换查看账号」、按账号清空历史及确认删除。所有操作只影响麻薯自己的本地文件，不修改第三方工具登录、配置或计费账号。
+
+## 设置入口
+
+从托盘右键菜单或任务栏摘要右键菜单选择「设置…」（英文界面为 Settings…）打开原生设置窗口。窗口只编辑本地偏好，保存请求在后台线程写盘，不阻塞托盘消息循环和正在进行的刷新。
+
+可配置项：
+
+- 界面语言：简体中文 / English。菜单、设置窗口、明细标签和明细文本使用所选语言；已打开的设置窗口重新打开后刷新全部标签。
+- 登录自启：设置窗口与托盘菜单都读写当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `AgentMochi` 值；同名外来值不覆盖、不删除。导出/导入不会修改系统登录自启。
+- 显示：任务栏摘要显示/隐藏、2 或 3 格、告急优先。本版只提供智能模式，其他模式不伪装为可用入口。
+- 刷新：`refresh_seconds` 写入 `config.json`，作用于已授权的后台采集与过期判断；不会授予后台监控权限。
+- 提醒：警告/紧急百分比阈值（默认 20%/5%，紧急不得高于警告）、同级冷却（默认 30 分钟）、免打扰时段、Toast 与 AI 娘提醒开关。金额阈值按币种另存。提醒与角色在 0.0.12 接入，本版只持久化并校验。
+- [AI 娘形象](ai-characters.md)按服务分别绑定，账号标签随事件显示；聚合平台不冒充具体模型。只有额度首次进入预警或风险升级（含预测慌张）时才在屏幕右下角工作区短暂显示对应 AI 娘；恢复与普通查询错误更新摘要/明细（Toast 渠道独立开关），不弹角色。首次采样只建基线，连续同级读数不重复；同级默认冷却 30 分钟、升级立即提示，全屏/勿扰/静音/自定义时段禁止弹出且不补发，网络恢复不代表额度恢复。角色播放 5 秒后完全隐藏并释放资源、不抢焦点、不保留静帧或待机循环；旧 `character_resident` 配置仅兼容读取并规范为 `false`，设置窗口与 CLI 不提供常驻入口。v0.0.12 已接入按服务的临时原创占位素材，最终原画与动画待设计阶段定稿，外部皮肤包及编辑能力属于 5.6，见[角色接入实现](characters.md)。
+- 历史保留期：1–3650 天，默认 30 天；保存后和托盘重启时按当前保留期清理超期历史。
+
+命令行也可查看或修改设置（不含系统登录自启，以避免误改真实注册表）：
+
+```powershell
+agentmochi settings show
+agentmochi settings show --json
+agentmochi settings set language en-US
+agentmochi settings set language zh-CN
+agentmochi settings set refresh 180
+agentmochi settings set warning 20
+agentmochi settings set emergency 5
+agentmochi settings set toast on
+agentmochi settings set character on
+agentmochi settings set cooldown 30
+agentmochi settings set skin builtin_mochi
+agentmochi settings set history-retention 30
+agentmochi settings set quiet-hours 22:00-07:00
+agentmochi settings set quiet-hours off
+agentmochi settings set currency-threshold CNY 5 1
+agentmochi settings cleanup
+```
+
+阈值倒置、超出范围、未知皮肤或坏输入会返回错误并保留上次设置。
+
+## 导入导出
+
+```powershell
+agentmochi settings export D:\backup\agentmochi-export.json
+agentmochi settings import D:\backup\agentmochi-export.json
+```
+
+导出使用版本号 `schema_version: 1` 与固定字段白名单，只包含：语言、提醒设置、内置皮肤选择、历史保留期、刷新间隔、摘要显示偏好，以及账号的服务和别名。明确排除密钥、DPAPI 密文、本地路径、请求头、授权信息、账号 ID、默认账号绑定、启用状态与后台监控授权。导入前完整校验版本、格式、字段与数值；坏文件、版本不兼容或校验失败时不修改任何本地数据。
+
+导入只新增当前不存在的「服务 + 别名」账号，这些账号固定为禁用状态、分配新的本地 ID，不会复制凭据、后台授权、调度、历史或缓存，也不会修改已有账号、默认账号绑定或系统登录自启。导入后的设置与摘要偏好写入失败时会回滚原配置、设置和摘要文件。
+
+## 多账号管理
+
+```powershell
+agentmochi account add deepseek "个人"               # 新 ID，默认禁用
+agentmochi account add kimi "工作" --enabled         # 显式启用
+agentmochi account list
+agentmochi account rename 7 "新标签"
+agentmochi account disable 7
+agentmochi account enable 7
+agentmochi account default kimi 7
+agentmochi account delete 7
+agentmochi history clear 7
+```
+
+- 添加账号分配单调递增的新 ID；删除后添加不会复用旧 ID，避免把旧凭据、历史或缓存绑定到新账号。
+- 禁用账号会撤销该账号的后台监控授权；在途请求在提交前发现配置变化即丢弃迟到结果，不再写快照、历史或产生提醒。重新启用不会自动恢复后台授权，仍需 `monitor enable`。
+- 每家服务可指定一个默认摘要账号。`account default` 或在明细窗口点击「切换查看账号」只改变麻薯的摘要与默认查看对象，**不改变第三方工具的登录、配置或计费账号**。其他已启用账号继续独立监控；非默认账号告急时，摘要告急格与明细会带出账号标签。
+- `history clear <id>` 经交互确认后只清空该账号的历史样本与诊断，不删除账号、凭据、授权或缓存。
+- `account delete <id>` 经交互确认后清理该账号的本地配置、DPAPI 凭据、历史与诊断、后台授权、调度、协调标记、额度缓存、Claude 样本和默认摘要绑定。其他账号及第三方配置不受影响；缺少交互确认时取消且不修改数据。
+
+## 本地文件变化
+
+新增 `settings.json`（及 `settings.json.bak`、`settings.lock`）与 `account_ids.json`（及 `account_ids.lock`）。`summary.json` 保持原格式兼容；`config.json` 仍为 v1。设置与账号文件均使用同目录临时文件原子替换，不保存密钥或凭据。
+
+## 未验证与限制
+
+- 真实账户对账仍见[核验表](providers.md)；本版离线测试使用临时目录与虚构数据。
+- 登录自启仅通过假注册表单元测试和托盘菜单既有路径验证；人工验证应在一次性测试账户进行，不修改真实自启项。
+- 提醒与 AI 娘角色已在 0.0.12 接入（[风险与提醒](alerts.md)）；最终角色美术待定稿，外部皮肤包、其他显示模式与仪表盘留待 5.6 及后续版本。

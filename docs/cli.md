@@ -65,12 +65,12 @@ $mochi = ".\target\release\agentmochi.exe"
 AgentMochi 支持范围（九家，与本地配置无关）
 claude_code     Claude Code           refresh：只重读本地样本；status：实时重读；add-key：不支持
 codex           Codex                 refresh：需 --codex-exe 且交互确认，不落盘；status：不缓存，显示 waiting；add-key：不支持
-cursor          Cursor                暂不支持
-github_copilot  GitHub Copilot        暂不支持
+cursor          Cursor                暂不支持个人剩余：官方仅提供团队 Admin API（团队用量/支出），不作为个人配额；无官方公开个人来源
+github_copilot  GitHub Copilot        refresh：需 --copilot-runtime <绝对 copilot-runtime.exe 路径> 且交互确认，官方 SDK account.getQuota；status：读取最新快照；add-key：不支持（使用本机 Copilot 登录）
 deepseek        DeepSeek              refresh：账户余额；status：读取最新快照；add-key：支持
 kimi            Kimi 开放平台          refresh：账户余额；status：读取最新快照；add-key：支持
 glm             智谱 GLM Coding Plan   refresh：Coding Plan 额度（Authorization 原始 Key）；status：读取最新快照；add-key：支持
-siliconflow     SiliconFlow 中国站     暂不支持
+siliconflow     SiliconFlow 中国站     不可用：旧 /v1/user/info 已于 2026-08-14 停服，暂无可确认公开替代接口；不轮询旧路径
 openrouter      OpenRouter            refresh：默认 Key 限额；status：读取最新快照；add-key：支持
 ```
 
@@ -96,8 +96,9 @@ openrouter      OpenRouter            refresh：默认 Key 限额；status：读
 | OpenRouter | 同上，默认只查 Key 限额（固定 `/api/v1/key`），不查账户额度；成功后写快照 |
 | 智谱 GLM | 同上，向唯一固定地址 `https://open.bigmodel.cn/api/monitor/usage/quota/limit` 发起一次请求；该地址使用原始 Key 作为 `Authorization`（不加 `Bearer `），其余地址保持 `Bearer`；成功后写快照 |
 | Claude Code | 只重读本地 statusLine 样本（`quota\claude\<ID>.json`），不联网、不读凭据、不写快照 |
+| GitHub Copilot | 必须显式提供 `--copilot-runtime <绝对 copilot-runtime.exe 路径>`；交互确认别名、当前 GitHub Copilot 登录归属与路径后，经官方 SDK `account.getQuota` 单次查询并保存安全快照；不保存路径或凭据，不启用后台常驻监控，详见[说明](copilot.md) |
 | Codex | 必须显式提供 `--codex-exe <绝对 codex.exe 路径>`；沿用原确认提示核对别名与路径后单次启动 app-server，不落盘、不缓存 |
-| Cursor、GitHub Copilot、SiliconFlow | 暂不支持，输出 `unsupported` 状态并计入失败 |
+| Cursor、SiliconFlow | 暂不支持，输出 `unsupported` 状态并在 `reason` 字段写明原因（Cursor 无官方个人剩余 API；SiliconFlow 中国站旧接口已停服），计入失败且不发起请求 |
 
 ### 5.2 授权与串行化
 
@@ -202,6 +203,7 @@ Claude Code 的刷新只重读状态栏样本。读取操作成功仍可能返�
 | `tokens_limit` / `time_limit` | 智谱 GLM | `percentage`（原始 0–100）、`unit`、`number`、`reset_at_unix`、`current_value`、`total`；未知为 `null` |
 | `quota` | Claude Code（及 Codex 刷新输出） | `limit_id`、`duration_minutes`、`reset_at_unix`、`used_percent`、`remaining_percent`、`expired` |
 | `codex_credits` | Codex 刷新输出 | `limit_id`、`state`、`has_credits`、`unlimited`、`balance` |
+| `copilot_quota` | GitHub Copilot（`refresh --copilot-runtime` 快照） | `quota_type`、`entitlement_requests`（`-1` 为无限量）、`used_requests`、`remaining_percentage`（直接采用 SDK 值）、`reset_at_unix`、`unlimited`；缺失为 `null` |
 
 示例：GLM 快照（虚构数据，多周期独立保留，未推算剩余）：
 
@@ -247,7 +249,7 @@ Claude Code 的刷新只重读状态栏样本。读取操作成功仍可能返�
 - `refresh` 对 OpenRouter 只查默认 Key 限额，不查询账户额度；需要账户额度时仍使用 `balance <ID> --account`。
 - Codex 不缓存，`status --json` 固定显示 `waiting`；Codex 刷新需要显式绝对路径并在交互终端确认，不保存路径。
 - Claude Code 依赖用户手动配置 statusLine 桥接，工具不修改第三方配置；无新事件时显示 `waiting` 或 `expired`。
-- Cursor、GitHub Copilot、SiliconFlow 暂不支持；不提供历史记录、图表、调度器或后台刷新。
+- Cursor 无官方公开个人剩余来源，SiliconFlow 中国站旧接口停服且暂无替代；GitHub Copilot 仅支持显式 `--copilot-runtime` 的单次刷新与快照读取，不持久化路径、不启用后台常驻监控；详见[核验表](providers.md)。
 - 不读取、不写回、不代刷新任何第三方登录状态；密钥只以当前 Windows 用户 DPAPI 密文保存。
 
 ## 10. 离线验证

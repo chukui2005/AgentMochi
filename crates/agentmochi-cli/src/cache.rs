@@ -99,6 +99,21 @@ fn lock_path(root: &Path, provider: Provider, account_id: u64) -> PathBuf {
     snapshot_dir(root, provider).join(format!("{account_id}.lock"))
 }
 
+/// 删除指定账号的快照与账号锁文件；其他账号不受影响。
+pub fn remove_account_cache(root: &Path, provider: Provider, account_id: u64) -> io::Result<()> {
+    for path in [
+        snapshot_path(root, provider, account_id),
+        lock_path(root, provider, account_id),
+    ] {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 fn read_bounded(file: &mut File) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(MAX_SNAPSHOT_BYTES as u64 + 1)
@@ -159,6 +174,7 @@ fn valid_metric(metric: &SafeMetric) -> bool {
                 && non_negative(limit.current_value)
                 && non_negative(limit.total)
         }
+        SafeMetric::Copilot(limit) => limit.valid(),
         SafeMetric::Cli(CliMetric::Quota {
             limit_id,
             duration_minutes,
@@ -195,6 +211,9 @@ fn provider_accepts(provider: Provider, metrics: &[SafeMetric]) -> bool {
         Provider::Glm => metrics
             .iter()
             .all(|metric| matches!(metric, SafeMetric::Glm(_))),
+        Provider::GithubCopilot => metrics
+            .iter()
+            .all(|metric| matches!(metric, SafeMetric::Copilot(_))),
         Provider::ClaudeCode => metrics
             .iter()
             .all(|metric| matches!(metric, SafeMetric::Cli(CliMetric::Quota { .. }))),

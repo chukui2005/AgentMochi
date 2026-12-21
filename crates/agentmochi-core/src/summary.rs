@@ -6,6 +6,7 @@
 
 use crate::model::Provider;
 use rust_decimal::{Decimal, RoundingStrategy};
+use std::collections::BTreeMap;
 
 /// 默认可见格数，也是最大格数。
 pub const DEFAULT_SLOTS: u8 = 3;
@@ -84,6 +85,8 @@ pub enum Value {
         currency: String,
         amount: Decimal,
     },
+    /// 明确返回无限量权益；不伪装成 100% 或已耗尽。
+    Unlimited,
     Missing,
 }
 
@@ -102,6 +105,14 @@ pub struct AccountObservation {
 pub struct SummaryInput {
     pub accounts: Vec<AccountObservation>,
     pub active: Vec<Provider>,
+}
+
+/// 统一风险引擎对单个账号摘要格的覆盖结果；只用于受信任的新鲜有效读数。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RiskCellOverride {
+    pub level: crate::risk::RiskLevel,
+    pub primary_value: Option<Value>,
+    pub predicted_panic: bool,
 }
 
 /// 任务栏偏好；默认可见、三格抢位、告急优先、无置顶。
@@ -303,6 +314,7 @@ fn value_rank(value: &Value) -> (u8, u8, Decimal) {
             (Urgency::Exhausted as u8, 1, Decimal::ZERO)
         }
         Value::Amount { .. } => (Urgency::Normal as u8, 1, Decimal::ZERO),
+        Value::Unlimited => (Urgency::Normal as u8, 3, Decimal::ZERO),
         Value::Missing => (Urgency::Normal as u8, 2, Decimal::ZERO),
     }
 }
@@ -421,6 +433,17 @@ fn evaluate(observation: &AccountObservation) -> AccountView {
                     last_success_unix: observation.last_success_unix,
                 }
             }
+            Some(Value::Unlimited) => AccountView {
+                provider: observation.provider,
+                account_id: observation.account_id,
+                state: DataState::Ok,
+                urgency: Some(Urgency::Normal),
+                percent: None,
+                tone: Tone::Green,
+                text: "∞".to_owned(),
+                rank: value_rank(&Value::Unlimited),
+                last_success_unix: observation.last_success_unix,
+            },
             _ => unknown_view(observation, DataState::Unknown),
         },
         DataState::Stale => match most_severe(&observation.values) {
@@ -452,6 +475,17 @@ fn evaluate(observation: &AccountObservation) -> AccountView {
                 }),
                 last_success_unix: observation.last_success_unix,
             },
+            Some(Value::Unlimited) => AccountView {
+                provider: observation.provider,
+                account_id: observation.account_id,
+                state: DataState::Stale,
+                urgency: None,
+                percent: None,
+                tone: Tone::Gray,
+                text: "∞?".to_owned(),
+                rank: value_rank(&Value::Unlimited),
+                last_success_unix: observation.last_success_unix,
+            },
             _ => unknown_view(observation, DataState::Stale),
         },
         // 曾成功后授权失效属紧急：只显示授权失效提示，不把旧读数标成当前。
@@ -470,6 +504,81 @@ fn evaluate(observation: &AccountObservation) -> AccountView {
     }
 }
 
+fn evaluate_with_risk(observation: &AccountObservation, risk: &RiskCellOverride) -> AccountView {
+    use crate::risk::RiskLevel;
+    if observation.state != DataState::Ok {
+        return evaluate(observation);
+    }
+    let Some(value) = &risk.primary_value else {
+        return evaluate(observation);
+    };
+    let urgency = match risk.level {
+        RiskLevel::Normal => Urgency::Normal,
+        RiskLevel::Warning => Urgency::Warning,
+        RiskLevel::Emergency => Urgency::Emergency,
+        RiskLevel::Exhausted => Urgency::Exhausted,
+    };
+    let prefix = if urgency.is_urgent() { URGENT_MARK } else { "" };
+    match value {
+        Value::Percent(remaining) => {
+            let (percent, text) = format_percent(*remaining);
+            // 基准色仍按剩余比例（>50% 绿、20%–50% 黄、<20% 红）；告急由 `!` 与风险行表达。
+            let tone = tone_for_percent(*remaining);
+            AccountView {
+                provider: observation.provider,
+                account_id: observation.account_id,
+                state: DataState::Ok,
+                urgency: Some(urgency),
+                percent: Some(percent),
+                tone,
+                text: format!("{prefix}{text}"),
+                rank: value_rank(&Value::Percent(*remaining)),
+                last_success_unix: observation.last_success_unix,
+            }
+        }
+        Value::Amount { currency, amount } => {
+            let (tone, urgency) = match risk.level {
+                RiskLevel::Emergency | RiskLevel::Exhausted => (Tone::Red, urgency),
+                RiskLevel::Warning => (Tone::Yellow, urgency),
+                RiskLevel::Normal => (
+                    if *amount <= Decimal::ZERO {
+                        Tone::Red
+                    } else {
+                        Tone::Green
+                    },
+                    urgency,
+                ),
+            };
+            AccountView {
+                provider: observation.provider,
+                account_id: observation.account_id,
+                state: DataState::Ok,
+                urgency: Some(urgency),
+                percent: None,
+                tone,
+                text: format!("{prefix}{}", format_amount(currency, *amount)),
+                rank: value_rank(&Value::Amount {
+                    currency: currency.clone(),
+                    amount: *amount,
+                }),
+                last_success_unix: observation.last_success_unix,
+            }
+        }
+        Value::Unlimited => AccountView {
+            provider: observation.provider,
+            account_id: observation.account_id,
+            state: DataState::Ok,
+            urgency: Some(Urgency::Normal),
+            percent: None,
+            tone: Tone::Green,
+            text: "∞".to_owned(),
+            rank: value_rank(&Value::Unlimited),
+            last_success_unix: observation.last_success_unix,
+        },
+        Value::Missing => evaluate(observation),
+    }
+}
+
 fn unique_pins(pins: &[Provider]) -> Vec<Provider> {
     let mut unique: Vec<Provider> = Vec::new();
     for provider in pins {
@@ -485,10 +594,47 @@ fn unique_pins(pins: &[Provider]) -> Vec<Provider> {
 
 /// 生成任务栏摘要。纯函数：同一输入总是得到同一视图，不读取文件或时间。
 pub fn summarize(input: &SummaryInput, preferences: &Preferences) -> Summary {
+    summarize_with_context(input, preferences, &BTreeMap::new(), &BTreeMap::new())
+}
+
+/// 按每家默认摘要账号生成摘要；其他启用账号仍独立参与告急与折叠。
+pub fn summarize_with_defaults(
+    input: &SummaryInput,
+    preferences: &Preferences,
+    defaults: &BTreeMap<Provider, u64>,
+) -> Summary {
+    summarize_with_context(input, preferences, defaults, &BTreeMap::new())
+}
+
+/// 生成摘要，并可携带账号标签用于告急时识别同服务多账号。
+pub fn summarize_with_context(
+    input: &SummaryInput,
+    preferences: &Preferences,
+    defaults: &BTreeMap<Provider, u64>,
+    labels: &BTreeMap<u64, String>,
+) -> Summary {
+    summarize_with_risk(input, preferences, defaults, labels, &BTreeMap::new())
+}
+
+/// 生成摘要，并按统一风险判定选择主指标、风险级别与告警符号。
+pub fn summarize_with_risk(
+    input: &SummaryInput,
+    preferences: &Preferences,
+    defaults: &BTreeMap<Provider, u64>,
+    labels: &BTreeMap<u64, String>,
+    risk: &BTreeMap<u64, RiskCellOverride>,
+) -> Summary {
     let slots = preferences.slots.clamp(MIN_SLOTS, MAX_SLOTS) as usize;
     let pins = unique_pins(&preferences.pins);
 
-    let mut views: Vec<AccountView> = input.accounts.iter().map(evaluate).collect();
+    let mut views: Vec<AccountView> = input
+        .accounts
+        .iter()
+        .map(|observation| match risk.get(&observation.account_id) {
+            Some(override_) => evaluate_with_risk(observation, override_),
+            None => evaluate(observation),
+        })
+        .collect();
     views.sort_by_key(AccountView::order_key);
 
     let mut providers: Vec<Provider> = Vec::new();
@@ -499,14 +645,29 @@ pub fn summarize(input: &SummaryInput, preferences: &Preferences) -> Summary {
     }
     providers.sort_by_key(|provider| provider_rank(*provider));
 
-    // 同服务去重：每个服务只取最严重的一个账号作为代表，不跨账号合并指标。
+    // 同服务去重：有告急账号时取最严重账号；否则优先用户指定的默认摘要账号。
     let services: Vec<(Provider, AccountView)> = providers
         .iter()
         .filter_map(|provider| {
-            views
+            let candidates: Vec<&AccountView> = views
                 .iter()
-                .find(|view| view.provider == *provider)
-                .map(|view| (*provider, view.clone()))
+                .filter(|view| view.provider == *provider)
+                .collect();
+            let any_urgent = candidates.iter().any(|view| view.is_urgent());
+            let chosen = if any_urgent {
+                candidates.first().copied()
+            } else {
+                defaults
+                    .get(provider)
+                    .and_then(|account_id| {
+                        candidates
+                            .iter()
+                            .find(|view| view.account_id == *account_id)
+                            .copied()
+                    })
+                    .or_else(|| candidates.first().copied())
+            };
+            chosen.map(|view| (*provider, view.clone()))
         })
         .collect();
 
@@ -524,9 +685,25 @@ pub fn summarize(input: &SummaryInput, preferences: &Preferences) -> Summary {
             }
             let cell = if urgent.len() == 1 {
                 let view = urgent[0];
+                let multiple_accounts = views
+                    .iter()
+                    .filter(|candidate| candidate.provider == view.provider)
+                    .count()
+                    > 1;
+                let text = if multiple_accounts {
+                    labels
+                        .get(&view.account_id)
+                        .map(|label| {
+                            let rest = view.text.strip_prefix(URGENT_MARK).unwrap_or(&view.text);
+                            format!("{URGENT_MARK}{label} {rest}")
+                        })
+                        .unwrap_or_else(|| view.text.clone())
+                } else {
+                    view.text.clone()
+                };
                 Cell {
                     mark: provider_mark(view.provider).to_owned(),
-                    text: view.text.clone(),
+                    text,
                     percent: view.percent,
                     tone: view.tone,
                 }

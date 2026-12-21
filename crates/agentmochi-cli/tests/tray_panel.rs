@@ -419,10 +419,12 @@ fn confirmation_states_fixed_targets_credentials_and_guidance() {
     assert!(claude.contains("仅本次授权"), "{claude}");
     assert!(by_id(6).confirmation.is_none());
     assert!(by_id(6).lines.join("\n").contains("agentmochi refresh"));
-    for id in [7, 8, 9] {
-        assert!(by_id(id).confirmation.is_none());
-        assert!(by_id(id).lines.join("\n").contains("agentmochi providers"));
-    }
+    assert!(by_id(7).confirmation.is_none());
+    assert!(by_id(7).lines.join("\n").contains("团队 Admin API"));
+    assert!(by_id(8).confirmation.is_none());
+    assert!(by_id(8).lines.join("\n").contains("--copilot-runtime"));
+    assert!(by_id(9).confirmation.is_none());
+    assert!(by_id(9).lines.join("\n").contains("2026-08-14"));
     assert!(refresh_confirmation(&by_id(1).account).is_some());
     assert!(refresh_confirmation(&by_id(6).account).is_none());
 }

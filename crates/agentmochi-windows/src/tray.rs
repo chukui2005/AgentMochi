@@ -4,13 +4,14 @@
 //! `DestroyWindow`、`TrackPopupMenuEx`、`MessageBoxW` 等可能重入的调用不会造成重叠借用。
 
 use crate::{
-    Action, Panel, TrayBackground, TrayError,
+    Action, Panel, TrayBackground, TrayError, UiEvent,
     autostart::{self, AutostartError, AutostartState, HkcuRun},
-    details, icon,
+    character_window, details, icon,
     interact::{Request, View},
     lifecycle::{EnsureOutcome, TrayLifecycle},
-    menu, overlay, wide,
+    menu, overlay, settings_window, wide,
 };
+use agentmochi_core::settings::{Language, localized};
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
@@ -36,8 +37,9 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
         Shell::{
-            NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-            Shell_NotifyIconW,
+            NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO,
+            NIIF_RESPECT_QUIET_TIME, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+            NOTIFYICONDATAW, Shell_NotifyIconW,
         },
         WindowsAndMessaging::{
             AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -72,6 +74,7 @@ const ID_EXIT: u32 = 3;
 const ID_SHOW: u32 = 4;
 const ID_OVERVIEW: u32 = 5;
 const ID_REFRESH_PICK: u32 = 6;
+const ID_SETTINGS: u32 = 7;
 /// 覆盖窗和明细窗投递请求的自定义消息。
 pub(crate) const REQUEST_MESSAGE: u32 = WM_APP + 2;
 
@@ -177,6 +180,8 @@ pub fn run(background: Option<Box<dyn TrayBackground>>) -> Result<(), TrayError>
         hint: Cell::new(false),
         overlay: RefCell::new(summary_window),
         details: RefCell::new(None),
+        settings_window: RefCell::new(None),
+        character: RefCell::new(None),
         requests,
         background: RefCell::new(background),
         background_started: Cell::new(false),
@@ -282,6 +287,8 @@ struct TrayRuntime {
     hint: Cell<bool>,
     overlay: RefCell<Option<Rc<overlay::Overlay>>>,
     details: RefCell<Option<Rc<details::Details>>>,
+    settings_window: RefCell<Option<Rc<settings_window::SettingsWindow>>>,
+    character: RefCell<Option<Rc<character_window::CharacterWindow>>>,
     requests: Rc<RefCell<Vec<Request>>>,
     background: RefCell<Option<Box<dyn TrayBackground>>>,
     background_started: Cell<bool>,
@@ -465,9 +472,9 @@ fn start_overlay(runtime: &TrayRuntime) {
 fn refresh_summary(runtime: &TrayRuntime) {
     // 后台任务可能正被 start/stop 借用，此时跳过本次刷新，避免借用冲突。
     // 只读一次 panel，摘要与账号读数来自同一份快照。
-    let panel = match runtime.background.try_borrow() {
+    let (panel, settings, ui_events) = match runtime.background.try_borrow() {
         Ok(background) => match background.as_ref() {
-            Some(service) => service.panel(),
+            Some(service) => (service.panel(), service.settings(), service.take_events()),
             // 没有注入后台任务时不显示摘要，也不提示。
             None => return,
         },
@@ -485,7 +492,99 @@ fn refresh_summary(runtime: &TrayRuntime) {
     if let Some(details) = details {
         details.update(&panel, &summary);
     }
+    let settings_window = runtime.settings_window.borrow().clone();
+    if let Some(window) = settings_window {
+        window.update(&panel, &settings);
+    }
+    if !settings.alerts.character_enabled
+        && let Some(window) = runtime.character.borrow().clone()
+    {
+        window.hide();
+    }
+    if !ui_events.is_empty() {
+        handle_ui_events(runtime, &settings, ui_events);
+    }
     set_tray_hint(runtime, hint);
+}
+
+fn ensure_character(runtime: &TrayRuntime) -> Option<Rc<character_window::CharacterWindow>> {
+    if let Some(window) = runtime.character.borrow().clone() {
+        return Some(window);
+    }
+    let created =
+        character_window::CharacterWindow::create(runtime.hwnd, Rc::clone(&runtime.requests))?;
+    runtime.character.borrow_mut().replace(Rc::clone(&created));
+    Some(created)
+}
+
+fn handle_ui_events(
+    runtime: &TrayRuntime,
+    settings: &agentmochi_core::settings::Settings,
+    events: Vec<UiEvent>,
+) {
+    if !settings.alerts.toast_enabled && !settings.alerts.character_enabled {
+        return;
+    }
+    // 事件在后台生成时已按抑制条件过滤；展示前再核对一次全屏/勿扰，丢弃但不补发。
+    if crate::desktop_fullscreen() || crate::desktop_dnd() {
+        return;
+    }
+    // One window per batch. A subsequent warning must not overwrite an emergency.
+    let mut chosen = None;
+    for event in events {
+        if settings.alerts.toast_enabled {
+            let hicon = runtime.icon.get();
+            if !hicon.is_null() {
+                show_toast(runtime.hwnd, hicon, &event);
+            }
+        }
+        if settings.alerts.character_enabled
+            && crate::event_shows_character(event.kind)
+            && chosen
+                .as_ref()
+                .is_none_or(|old: &UiEvent| alert_priority(event.kind) > alert_priority(old.kind))
+        {
+            chosen = Some(event);
+        }
+    }
+    if let Some(event) = chosen
+        && let Some(window) = ensure_character(runtime)
+    {
+        window.play(event);
+    }
+}
+
+fn alert_priority(kind: agentmochi_core::alerts::EventKind) -> u8 {
+    use agentmochi_core::alerts::EventKind::*;
+    match kind {
+        Wilted => 3,
+        Panic => 2,
+        Sleepy => 1,
+        Error | Recovered => 0,
+    }
+}
+fn show_toast(hwnd: HWND, hicon: HICON, event: &UiEvent) {
+    let mut title = [0u16; 64];
+    let mut body = [0u16; 256];
+    copy_wide_fixed(&mut title, &event.title);
+    copy_wide_fixed(&mut body, &event.body);
+    let info_flag = match event.kind {
+        agentmochi_core::alerts::EventKind::Error => NIIF_ERROR,
+        agentmochi_core::alerts::EventKind::Recovered => NIIF_INFO,
+        _ => NIIF_WARNING,
+    };
+    let data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_INFO | NIF_ICON,
+        hIcon: hicon,
+        szInfoTitle: title,
+        szInfo: body,
+        dwInfoFlags: info_flag | NIIF_RESPECT_QUIET_TIME,
+        ..Default::default()
+    };
+    let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
 }
 
 /// 取出并处理界面请求；Win32 调用期间不持有队列借用。
@@ -526,10 +625,84 @@ fn apply_request(runtime: &TrayRuntime, request: Request) {
         Request::OpenForRefresh => {
             open_details(runtime, View::All, Some("选择账号后点击“刷新所选账号”。"))
         }
+        Request::OpenSettings => open_settings(runtime),
+        Request::SaveSettings(form) => save_settings(runtime, *form),
         Request::Relayout => refresh_summary(runtime),
         Request::Exit => {
             runtime.exit_code.set(0);
             request_destroy(runtime);
+        }
+    }
+}
+
+fn open_settings(runtime: &TrayRuntime) {
+    let existing = runtime.settings_window.borrow().clone();
+    let window = match existing {
+        Some(window) => window,
+        None => match settings_window::SettingsWindow::create(
+            runtime.hwnd,
+            Rc::clone(&runtime.requests),
+        ) {
+            Some(created) => {
+                runtime
+                    .settings_window
+                    .borrow_mut()
+                    .replace(Rc::clone(&created));
+                created
+            }
+            None => return,
+        },
+    };
+    let (panel, settings, refresh_seconds) = match runtime.background.try_borrow() {
+        Ok(background) => match background.as_ref() {
+            Some(service) => (
+                service.panel(),
+                service.settings(),
+                service.refresh_seconds(),
+            ),
+            None => return,
+        },
+        Err(_) => return,
+    };
+    let view = autostart::view(&HkcuRun, &runtime.exe);
+    let mut runtime_settings = settings.clone();
+    runtime_settings.autostart = matches!(view.state, AutostartState::Enabled);
+    window.show(
+        &runtime_settings,
+        &panel.preferences,
+        refresh_seconds,
+        &panel.notice,
+    );
+}
+
+fn save_settings(runtime: &TrayRuntime, mut form: agentmochi_core::settings::SettingsForm) {
+    let view = autostart::view(&HkcuRun, &runtime.exe);
+    let current_enabled = matches!(view.state, AutostartState::Enabled);
+    if form.autostart != current_enabled {
+        match autostart::set(&HkcuRun, &runtime.exe, form.autostart) {
+            Ok(state) => {
+                form.autostart = matches!(state, AutostartState::Enabled);
+            }
+            Err(error) => {
+                let window = runtime.settings_window.borrow().clone();
+                if let Some(window) = window {
+                    window.set_notice(Some(error.to_string()));
+                }
+                return;
+            }
+        }
+    }
+    let accepted = match runtime.background.try_borrow() {
+        Ok(background) => background
+            .as_ref()
+            .map(|service| service.dispatch(Action::ApplySettings(Box::new(form))))
+            .unwrap_or(false),
+        Err(_) => false,
+    };
+    if !accepted {
+        let window = runtime.settings_window.borrow().clone();
+        if let Some(window) = window {
+            window.set_notice(Some("设置队列暂时繁忙，请稍后重试。".to_owned()));
         }
     }
 }
@@ -622,6 +795,14 @@ fn release_resources(runtime: &TrayRuntime) {
     let details = runtime.details.borrow_mut().take();
     if let Some(details) = details {
         details.destroy();
+    }
+    let settings_window = runtime.settings_window.borrow_mut().take();
+    if let Some(window) = settings_window {
+        window.destroy();
+    }
+    let character = runtime.character.borrow_mut().take();
+    if let Some(window) = character {
+        window.destroy();
     }
     let mut lifecycle = runtime.lifecycle.get();
     lifecycle.remove(|| unsafe { shell_delete(hwnd) });
@@ -760,10 +941,24 @@ fn show_message(hwnd: HWND, title: &str, text: &str, flags: u32) {
     }
 }
 
+#[cfg(test)]
 fn about_text() -> String {
+    about_text_for(Language::ZhCn)
+}
+
+fn about_text_for(language: Language) -> String {
     format!(
-        "AgentMochi {}\n\nWindows 托盘入口。\n当前版本提供托盘图标、关于、登录时自动启动和退出；\n未授权账号不读取凭据、不联网；已授权账号在单实例托盘启动后按配置间隔后台采集。\n\n右键托盘图标可打开菜单。",
-        env!("CARGO_PKG_VERSION")
+        "{}\n{}",
+        localized(
+            language,
+            &format!("AgentMochi {}", env!("CARGO_PKG_VERSION")),
+            &format!("AgentMochi {}", env!("CARGO_PKG_VERSION"))
+        ),
+        localized(
+            language,
+            "Windows 托盘入口。\n当前版本提供托盘图标、关于、设置、登录时自动启动和退出；\n未授权账号不读取凭据、不联网；已授权账号在单实例托盘启动后按配置间隔后台采集。\n\n右键托盘图标可打开菜单。",
+            "Windows tray entry.\nThis version provides the tray icon, About, Settings, sign-in startup and Exit.\nUnauthorized accounts never read credentials or access the network; authorized accounts refresh in the background after the single-instance tray starts.\n\nRight-click the tray icon for the menu."
+        )
     )
 }
 
@@ -799,11 +994,14 @@ fn show_menu(runtime: &TrayRuntime) {
     let view = autostart::view(&HkcuRun, &exe);
     // 面板只读内存；借用失败时按默认偏好显示，不阻塞菜单。
     let panel = match runtime.background.try_borrow() {
-        Ok(background) => background.as_ref().map(|service| service.panel()),
+        Ok(background) => background
+            .as_ref()
+            .map(|service| (service.panel(), service.settings().language)),
         Err(_) => None,
     }
-    .unwrap_or_default();
-    let model = menu::model(&view, &panel);
+    .unwrap_or_else(|| (Panel::default(), Language::ZhCn));
+    let (panel, language) = (panel.0, panel.1);
+    let model = menu::model_for(&view, &panel, language);
     let hmenu = unsafe { CreatePopupMenu() };
     if hmenu.is_null() {
         return;
@@ -812,6 +1010,7 @@ fn show_menu(runtime: &TrayRuntime) {
         append_menu(hmenu, MF_STRING, ID_SHOW, model.visible_label);
         append_menu(hmenu, MF_STRING, ID_REFRESH_PICK, model.refresh);
         append_menu(hmenu, MF_STRING, ID_OVERVIEW, model.overview);
+        append_menu(hmenu, MF_STRING, ID_SETTINGS, model.settings);
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
         append_menu(hmenu, MF_STRING, ID_ABOUT, model.about);
         let flags = if model.autostart_checked {
@@ -853,10 +1052,11 @@ fn show_menu(runtime: &TrayRuntime) {
         ),
         ID_REFRESH_PICK => post_request(hwnd, &runtime.requests, Request::OpenForRefresh),
         ID_OVERVIEW => post_request(hwnd, &runtime.requests, Request::Open(View::All)),
+        ID_SETTINGS => post_request(hwnd, &runtime.requests, Request::OpenSettings),
         ID_ABOUT => show_message(
             hwnd,
-            "关于 AgentMochi",
-            &about_text(),
+            &localized(language, "关于 AgentMochi", "About AgentMochi"),
+            &about_text_for(language),
             MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
         ),
         ID_AUTOSTART => handle_autostart(hwnd, &exe),

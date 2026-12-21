@@ -27,6 +27,11 @@ $mochi = ".\target\release\agentmochi.exe"
 | quota\claude\8.lock | 并发写入同一账号样本时使用的锁文件 |
 | snapshots\glm\9.json | v0.0.5 起，示例账号 9 最近的刷新状态、时间及上次成功指标 |
 | snapshots\glm\9.lock | 同一服务和账号的刷新锁 |
+| settings.json | v0.0.10 起保存语言、提醒阈值、皮肤选择、历史保留期等本地设置；不含凭据 |
+| settings.json.bak | 上一次有效设置，供回滚与故障恢复 |
+| account_ids.json | 已分配的最大账号 ID，删除账号后也不复用旧 ID |
+| summary.json | 任务栏显示偏好（可见、格数、置顶、告急优先） |
+| alerts.json | v0.0.12 起保存提醒基线、错误状态、通知冷却、忽略与静音截止时间；不含凭据 |
 
 [统一命令](cli.md)中的 `refresh` 为 deepseek、kimi、openrouter 和 glm 各建独立子目录。快照是本地明文 JSON，包含额度信息，请勿公开。如需清理，先撤销授权并退出托盘，等手动命令结束后再操作。仅删除快照不会清除共享结果或数据库历史。原有 `balance` 命令不更新快照。为同一 ID 更换 Key 后请重新刷新，切换实际账号请用新 ID，避免沿用旧指标。
 
@@ -55,3 +60,5 @@ $mochi = ".\target\release\agentmochi.exe"
 在交互终端输入 y 确认，其他输入取消。set 会覆盖该账号已有密文，请只用虚构测试值。输入内容隐藏，禁止通过命令行参数传入密钥。check 只验证本地解密。取消、非交互输入和禁用账号均不访问密钥文件。解密失败时保留原文件，确认 Windows 用户及账号后可重新录入。
 
 当前没有图形化账号管理。测试结束如需清理，在退出程序后删除对应测试账号的 dpapi 文件，并从当前配置和备份中移除测试条目。恢复配置不会恢复已删除或被覆盖的密钥。
+
+自 v0.0.10 起可从托盘或摘要打开设置窗口，或使用 `agentmochi settings`、`agentmochi account`、`agentmochi history clear <ID>` 管理本地偏好与账号，详见[设置与账号管理](settings.md)。删除账号会先要求交互确认并清理该账号的本地凭据、历史、授权与缓存。

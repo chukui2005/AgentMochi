@@ -137,3 +137,63 @@
 | zerovec | 0.11.6 | Unicode-3.0 |
 | zerovec-derive | 0.11.3 | Unicode-3.0 |
 | zmij | 1.0.23 | MIT |
+
+## 0.0.11 GitHub Copilot SDK 新增依赖
+
+为任务 2.10 引入官方 `copilot-sdk 2.0.16-preview.5`（MIT，Rust 1.94+，来源 <https://crates.io/crates/copilot-sdk> / <https://github.com/microsoft/copilot-sdk>），只启用 `runtime` 特性；构建脚本跳过自带 Runtime 下载（`.cargo/config.toml` 的 `COPILOT_SKIP_CLI_DOWNLOAD=1`），运行时由用户显式提供官方 `copilot-runtime.exe`。`Cargo.lock` 新增 80 个传递依赖（不升级既有依赖版本）；Windows MSVC 实际编译新增包如下：
+
+| 包 | 版本 | 许可证 |
+|---|---|---|
+| adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 |
+| aho-corasick | 1.1.5 | Unlicense OR MIT |
+| async-trait | 0.1.92 | MIT OR Apache-2.0 |
+| aws-lc-rs | 1.20.0 | ISC AND (Apache-2.0 OR ISC) |
+| aws-lc-sys | 0.48.0 | ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) |
+| base64 | 0.23.1 | MIT OR Apache-2.0 |
+| base64ct | 1.8.3 | Apache-2.0 OR MIT |
+| cmake | 0.1.58 | MIT OR Apache-2.0 |
+| constant_time_eq | 0.6.2 | CC0-1.0 OR MIT-0 OR Apache-2.0 |
+| copilot-sdk | 2.0.16-preview.5 | MIT |
+| crc32fast | 1.5.6 | MIT OR Apache-2.0 |
+| der | 0.8.3 | Apache-2.0 OR MIT |
+| dunce | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 |
+| equivalent | 1.0.3 | Apache-2.0 OR MIT |
+| filetime | 0.2.30 | MIT/Apache-2.0 |
+| flate2 | 1.1.11 | MIT OR Apache-2.0 |
+| futures-macro | 0.3.33 | MIT OR Apache-2.0 |
+| hashbrown | 0.17.2 | MIT OR Apache-2.0 |
+| indexmap | 2.15.0 | Apache-2.0 OR MIT |
+| jobserver | 0.1.36 | MIT OR Apache-2.0 |
+| lock_api | 0.4.14 | MIT OR Apache-2.0 |
+| miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 |
+| native-tls | 0.2.18 | MIT OR Apache-2.0 |
+| parking_lot | 0.12.5 | MIT OR Apache-2.0 |
+| parking_lot_core | 0.9.12 | MIT OR Apache-2.0 |
+| pem-rfc7468 | 1.0.0 | Apache-2.0 OR MIT |
+| regex | 1.13.2 | MIT OR Apache-2.0 |
+| regex-automata | 0.4.19 | MIT OR Apache-2.0 |
+| regex-syntax | 0.8.12 | MIT OR Apache-2.0 |
+| rustls-platform-verifier | 0.7.1 | MIT OR Apache-2.0 |
+| schannel | 0.1.31 | MIT |
+| scopeguard | 1.2.0 | MIT OR Apache-2.0 |
+| simd-adler32 | 0.3.10 | MIT |
+| tar | 0.4.47 | MIT OR Apache-2.0 |
+| tokio-macros | 2.7.2 | MIT |
+| tokio-stream | 0.1.19 | MIT |
+| tokio-util | 0.7.20 | MIT |
+| tracing-attributes | 0.1.31 | MIT |
+| typed-path | 0.13.0 | MIT OR Apache-2.0 |
+| ureq | 3.4.2 | MIT OR Apache-2.0 |
+| ureq-proto | 0.6.5 | MIT OR Apache-2.0 |
+| utf8-zero | 0.8.1 | MIT OR Apache-2.0 |
+| uuid | 1.29.3 | Apache-2.0 OR MIT |
+| webpki-root-certs | 1.0.12 | CDLA-Permissive-2.0 |
+| zeroize_derive | 1.5.0 | Apache-2.0 OR MIT |
+| zip | 9.10.0 | MIT |
+| zlib-rs | 0.6.10 | Zlib |
+
+`Cargo.lock` 还包含按平台条件解析的传递包（如 `openssl`/`openssl-sys`、`security-framework`、`jni`、`nix`、`windows-link 0.100.0` 等），均为 MIT/Apache-2.0/ISC 等宽松许可证，构建影响与实测见[核验表](providers.md#0011-实现与核验记录2026-12-18)。
+
+## 0.0.12 临时角色素材
+
+`crates/agentmochi-windows/assets/characters/` 下的 `.mchi` 文件和 `placeholder-contact-sheet.png` 为本次开发程序化生成的原创临时占位素材，随项目按 Apache-2.0 分发；未包含任何参考图、同人二创图或第三方角色素材。最终角色美术待设计阶段另行定稿并记录来源与授权，详见[角色接入实现](characters.md)与素材目录 `README.md`。

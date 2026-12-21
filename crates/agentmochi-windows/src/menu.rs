@@ -7,6 +7,7 @@ use crate::{
 };
 use agentmochi_core::{
     model::Provider,
+    settings::Language,
     summary::{MAX_PINS, Summary, URGENT_MARK, provider_mark},
 };
 
@@ -20,6 +21,7 @@ pub const REFRESH_PICK_LABEL: &str = "刷新账号…";
 pub const SLOTS_TWO_LABEL: &str = "智能模式：2 格";
 pub const SLOTS_THREE_LABEL: &str = "智能模式：3 格";
 pub const URGENT_FIRST_LABEL: &str = "告急优先";
+pub const SETTINGS_LABEL: &str = "设置…";
 
 /// 菜单文本把 `&` 转义为 `&&`，避免账号别名被 Win32 当成加速键前缀。
 pub fn escape_menu_label(text: &str) -> String {
@@ -35,31 +37,92 @@ pub struct TrayMenuModel {
     pub about: &'static str,
     pub autostart_label: String,
     pub autostart_checked: bool,
+    pub settings: &'static str,
     pub exit: &'static str,
 }
 
+#[cfg(test)]
 pub fn model(view: &AutostartView, panel: &Panel) -> TrayMenuModel {
+    model_for(view, panel, panel.language)
+}
+
+pub fn model_for(view: &AutostartView, panel: &Panel, language: Language) -> TrayMenuModel {
+    let english = language.is_en();
     let (autostart_label, autostart_checked) = match &view.command {
-        Err(_) => (format!("{AUTOSTART_LABEL}（路径无效或过长）"), false),
+        Err(_) => (
+            if english {
+                "Start on sign-in (invalid or too long path)".to_owned()
+            } else {
+                format!("{AUTOSTART_LABEL}（路径无效或过长）")
+            },
+            false,
+        ),
         Ok(_) => match &view.state {
-            AutostartState::Enabled => (AUTOSTART_LABEL.to_string(), true),
-            AutostartState::Disabled => (AUTOSTART_LABEL.to_string(), false),
-            AutostartState::Foreign => (format!("{AUTOSTART_LABEL}（同名值冲突）"), false),
-            AutostartState::Unreadable(_) => (format!("{AUTOSTART_LABEL}（无法读取）"), false),
+            AutostartState::Enabled => (
+                if english {
+                    "Start on sign-in".to_owned()
+                } else {
+                    AUTOSTART_LABEL.to_string()
+                },
+                true,
+            ),
+            AutostartState::Disabled => (
+                if english {
+                    "Start on sign-in".to_owned()
+                } else {
+                    AUTOSTART_LABEL.to_string()
+                },
+                false,
+            ),
+            AutostartState::Foreign => (
+                if english {
+                    "Start on sign-in (value conflict)".to_owned()
+                } else {
+                    format!("{AUTOSTART_LABEL}（同名值冲突）")
+                },
+                false,
+            ),
+            AutostartState::Unreadable(_) => (
+                if english {
+                    "Start on sign-in (unreadable)".to_owned()
+                } else {
+                    format!("{AUTOSTART_LABEL}（无法读取）")
+                },
+                false,
+            ),
         },
     };
     TrayMenuModel {
-        visible_label: if panel.preferences.visible {
+        visible_label: if english {
+            if panel.preferences.visible {
+                "Hide taskbar summary"
+            } else {
+                "Show taskbar summary"
+            }
+        } else if panel.preferences.visible {
             HIDE_LABEL
         } else {
             SHOW_LABEL
         },
-        overview: OVERVIEW_LABEL,
-        refresh: REFRESH_PICK_LABEL,
-        about: ABOUT_LABEL,
+        overview: if english { "Overview" } else { OVERVIEW_LABEL },
+        refresh: if english {
+            "Refresh account…"
+        } else {
+            REFRESH_PICK_LABEL
+        },
+        about: if english {
+            "About AgentMochi"
+        } else {
+            ABOUT_LABEL
+        },
         autostart_label,
         autostart_checked,
-        exit: EXIT_LABEL,
+        settings: if english {
+            "Settings…"
+        } else {
+            SETTINGS_LABEL
+        },
+        exit: if english { "Exit" } else { EXIT_LABEL },
     }
 }
 
@@ -77,17 +140,34 @@ pub struct ContextMenuModel {
     pub urgent_first: bool,
     pub hide: &'static str,
     pub overview: &'static str,
+    pub settings: &'static str,
     pub exit: &'static str,
 }
 
 pub fn context(target: &Target, panel: &Panel, summary: &Summary) -> ContextMenuModel {
+    context_for(target, panel, summary, panel.language)
+}
+
+pub fn context_for(
+    target: &Target,
+    panel: &Panel,
+    summary: &Summary,
+    language: Language,
+) -> ContextMenuModel {
+    let english = language.is_en();
     let refresh_label = match interact::refresh_plan(panel, summary, target) {
         RefreshPlan::None => None,
         RefreshPlan::Single(row) => Some(format!(
-            "刷新（{}）",
-            interact::truncate(&row.account.alias, interact::ALIAS_MAX_CHARS)
+            "{}{}{}",
+            if english { "Refresh (" } else { "刷新（" },
+            interact::truncate(&row.account.alias, interact::ALIAS_MAX_CHARS),
+            if english { ")" } else { "）" }
         )),
-        RefreshPlan::Group(_, count) => Some(format!("刷新…（{count} 个账号）")),
+        RefreshPlan::Group(_, count) => Some(if english {
+            format!("Refresh… ({count} accounts)")
+        } else {
+            format!("刷新…（{count} 个账号）")
+        }),
     };
     let mark = match target {
         Target::Cell(mark) if mark != URGENT_MARK => Some(mark.as_str()),
@@ -105,9 +185,27 @@ pub fn context(target: &Target, panel: &Panel, summary: &Summary) -> ContextMenu
         .unwrap_or(false);
     let enabled = pinned || panel.preferences.pins.len() < MAX_PINS;
     let pin_label = provider.zip(mark).map(|(_, mark)| match (pinned, enabled) {
-        (true, _) => format!("取消置顶 {mark}"),
-        (false, true) => format!("置顶 {mark}"),
-        (false, false) => format!("置顶 {mark}（已达 {MAX_PINS} 家上限）"),
+        (true, _) => {
+            if english {
+                format!("Unpin {mark}")
+            } else {
+                format!("取消置顶 {mark}")
+            }
+        }
+        (false, true) => {
+            if english {
+                format!("Pin {mark}")
+            } else {
+                format!("置顶 {mark}")
+            }
+        }
+        (false, false) => {
+            if english {
+                format!("Pin {mark} (limit {MAX_PINS} reached)")
+            } else {
+                format!("置顶 {mark}（已达 {MAX_PINS} 家上限）")
+            }
+        }
     });
     ContextMenuModel {
         refresh_label,
@@ -117,9 +215,18 @@ pub fn context(target: &Target, panel: &Panel, summary: &Summary) -> ContextMenu
         pin_enabled: enabled,
         slots: panel.preferences.slots,
         urgent_first: panel.preferences.urgent_first,
-        hide: HIDE_LABEL,
-        overview: OVERVIEW_LABEL,
-        exit: EXIT_LABEL,
+        hide: if english {
+            "Hide taskbar summary"
+        } else {
+            HIDE_LABEL
+        },
+        overview: if english { "Overview" } else { OVERVIEW_LABEL },
+        settings: if english {
+            "Settings…"
+        } else {
+            SETTINGS_LABEL
+        },
+        exit: if english { "Exit" } else { EXIT_LABEL },
     }
 }
 
@@ -131,6 +238,7 @@ pub enum ContextCommand {
     Urgent(bool),
     Hide,
     Overview,
+    Settings,
     Exit,
 }
 
@@ -156,6 +264,7 @@ impl ContextMenuModel {
             }
             ContextCommand::Hide => Some(interact::Request::Action(crate::Action::Visible(false))),
             ContextCommand::Overview => Some(interact::Request::Open(View::All)),
+            ContextCommand::Settings => Some(interact::Request::OpenSettings),
             ContextCommand::Exit => Some(interact::Request::Exit),
         }
     }
@@ -205,6 +314,7 @@ mod tests {
                 detail(3, Provider::Kimi, "测试", false, true),
             ],
             notice: String::new(),
+            language: agentmochi_core::settings::Language::ZhCn,
         }
     }
 
@@ -241,6 +351,7 @@ mod tests {
         assert_eq!(disabled.visible_label, "隐藏任务栏摘要");
         assert_eq!(disabled.overview, "总览");
         assert_eq!(disabled.refresh, "刷新账号…");
+        assert_eq!(disabled.settings, "设置…");
         assert_eq!(
             model(
                 &view_with(Ok(command.clone()), AutostartState::Disabled),
@@ -301,6 +412,7 @@ mod tests {
         assert_eq!(menu.overview, "总览");
         assert_eq!(menu.exit, "退出");
         assert_eq!(menu.hide, "隐藏任务栏摘要");
+        assert_eq!(menu.settings, "设置…");
 
         // 单账号且可刷新：直接显示账号别名。
         let km = context(&Target::Cell("KM".to_owned()), &panel, &summary);
@@ -385,6 +497,10 @@ mod tests {
             Some(interact::Request::Open(View::All))
         );
         assert_eq!(
+            menu.request(ContextCommand::Settings),
+            Some(interact::Request::OpenSettings)
+        );
+        assert_eq!(
             menu.request(ContextCommand::Exit),
             Some(interact::Request::Exit)
         );
@@ -421,5 +537,31 @@ mod tests {
         let escaped = escape_menu_label(&label);
         assert!(escaped.contains("&&"));
         assert!(!escaped.replace("&&", "").contains('&'));
+    }
+
+    #[test]
+    fn english_menu_and_context_are_localized_without_hiding_real_entries() {
+        let panel = panel(vec![], 3, true);
+        let command = autostart_command(Path::new(r"C:\AgentMochi\agentmochi.exe")).unwrap();
+        let menu = model_for(
+            &view_with(Ok(command), AutostartState::Disabled),
+            &panel,
+            agentmochi_core::settings::Language::EnUs,
+        );
+        assert_eq!(menu.settings, "Settings…");
+        assert_eq!(menu.exit, "Exit");
+        assert_eq!(menu.autostart_label, "Start on sign-in");
+        let summary = summary(&[("DS", "45%")], 0);
+        let ctx = context_for(
+            &Target::Cell("DS".to_owned()),
+            &panel,
+            &summary,
+            agentmochi_core::settings::Language::EnUs,
+        );
+        assert_eq!(ctx.settings, "Settings…");
+        assert_eq!(
+            ctx.request(ContextCommand::Settings),
+            Some(interact::Request::OpenSettings)
+        );
     }
 }

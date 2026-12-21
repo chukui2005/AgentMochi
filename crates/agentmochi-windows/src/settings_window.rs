@@ -1,0 +1,1140 @@
+//! 原生设置窗口：中英文、登录自启、显示、刷新、提醒、内置角色与历史保留期。
+//!
+//! 控件只读写内存表单；保存请求投递回托盘消息循环，磁盘写入在后台设置线程完成。
+//! 未实现的外部皮肤包、其他显示模式和仪表盘只显示说明，不提供假入口。
+
+use crate::{
+    Panel,
+    interact::Request,
+    overlay::{Rect, create_font, normalize_dpi, primary_monitor, scale},
+    tray::post_request,
+    wide,
+};
+use agentmochi_core::{
+    settings::{Language, Settings, SettingsForm},
+    summary::Preferences,
+};
+use std::{
+    cell::{Cell, RefCell},
+    ffi::c_void,
+    mem::size_of,
+    ptr::{null, null_mut},
+    rc::Rc,
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Graphics::Gdi::{COLOR_BTNFACE, DeleteObject, HFONT},
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        HiDpi::GetDpiForSystem,
+        WindowsAndMessaging::{
+            BN_CLICKED, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow,
+            ES_AUTOHSCROLL, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowTextW,
+            HWND_TOPMOST, IDC_ARROW, IsWindowVisible, LoadCursorW, RegisterClassExW, SW_HIDE,
+            SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SendMessageW, SetForegroundWindow,
+            SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_CLOSE, WM_COMMAND,
+            WM_DESTROY, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW,
+            WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+        },
+    },
+};
+
+const CLASS_NAME: &str = "AgentMochiSettings";
+const WINDOW_TITLE_ZH: &str = "AgentMochi 设置";
+const WINDOW_TITLE_EN: &str = "AgentMochi Settings";
+const FONT_DIP: i32 = 13;
+const WIDTH_DIP: i32 = 720;
+const HEIGHT_DIP: i32 = 600;
+const PAD_DIP: i32 = 12;
+const GAP_DIP: i32 = 8;
+const ROW_DIP: i32 = 34;
+const CHECK_ROW_DIP: i32 = 28;
+const BUTTON_HEIGHT_DIP: i32 = 28;
+const BUTTON_WIDTH_DIP: i32 = 112;
+const LEFT_WIDTH_DIP: i32 = 320;
+const LABEL_WIDTH_DIP: i32 = 180;
+
+const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
+const BM_GETCHECK: u32 = 0x00F0;
+const BM_SETCHECK: u32 = 0x00F1;
+const BST_CHECKED: usize = 1;
+const SS_NOPREFIX: u32 = 0x0080;
+const ES_READONLY: u32 = 0x0800;
+const ES_MULTILINE: u32 = 0x0004;
+
+const ID_ENGLISH: i32 = 1;
+const ID_AUTOSTART: i32 = 2;
+const ID_VISIBLE: i32 = 3;
+const ID_SLOTS3: i32 = 4;
+const ID_URGENT: i32 = 5;
+const ID_TOAST: i32 = 6;
+const ID_CHARACTER: i32 = 7;
+const ID_QUIET_ENABLED: i32 = 9;
+const ID_REFRESH_EDIT: i32 = 10;
+const ID_WARNING_EDIT: i32 = 11;
+const ID_EMERGENCY_EDIT: i32 = 12;
+const ID_COOLDOWN_EDIT: i32 = 13;
+const ID_RETENTION_EDIT: i32 = 14;
+const ID_QUIET_START_EDIT: i32 = 15;
+const ID_QUIET_END_EDIT: i32 = 16;
+const ID_SAVE: i32 = 17;
+const ID_CLOSE: i32 = 18;
+const ID_REFRESH_LABEL: i32 = 19;
+const ID_WARNING_LABEL: i32 = 20;
+const ID_EMERGENCY_LABEL: i32 = 21;
+const ID_COOLDOWN_LABEL: i32 = 22;
+const ID_RETENTION_LABEL: i32 = 23;
+const ID_QUIET_START_LABEL: i32 = 24;
+const ID_QUIET_END_LABEL: i32 = 25;
+const ID_SKIN_NOTE: i32 = 26;
+const ID_MODE_NOTE: i32 = 27;
+const ID_NOTICE: i32 = 28;
+
+/// 设置窗口所有可见文案；切换语言时更新控件文本。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Labels {
+    pub title: &'static str,
+    pub english: &'static str,
+    pub autostart: &'static str,
+    pub visible: &'static str,
+    pub slots3: &'static str,
+    pub urgent: &'static str,
+    pub toast: &'static str,
+    pub character: &'static str,
+    pub quiet_enabled: &'static str,
+    pub refresh: &'static str,
+    pub warning: &'static str,
+    pub emergency: &'static str,
+    pub cooldown: &'static str,
+    pub retention: &'static str,
+    pub quiet_start: &'static str,
+    pub quiet_end: &'static str,
+    pub skin_note: &'static str,
+    pub mode_note: &'static str,
+    pub save: &'static str,
+    pub close: &'static str,
+    pub invalid: &'static str,
+    pub submitted: &'static str,
+}
+
+pub fn labels(language: Language) -> Labels {
+    if language.is_en() {
+        Labels {
+            title: WINDOW_TITLE_EN,
+            english: "English UI (reopen to refresh all labels)",
+            autostart: "Start on sign-in (HKCU Run)",
+            visible: "Show taskbar summary",
+            slots3: "Taskbar summary uses 3 slots (unchecked = 2)",
+            urgent: "Urgent services take priority",
+            toast: "Enable Windows Toast notifications",
+            character: "Enable per-service AI-girl character",
+            quiet_enabled: "Enable custom quiet hours",
+            refresh: "Refresh interval (seconds)",
+            warning: "Warning threshold (%)",
+            emergency: "Emergency threshold (%)",
+            cooldown: "Same-level cooldown (minutes)",
+            retention: "History retention (days)",
+            quiet_start: "Quiet start (HH:MM)",
+            quiet_end: "Quiet end (HH:MM)",
+            skin_note: "Character/skin: built-in per-service AI-girl placeholders (original temporary art; final artwork pending). External skin packages are not implemented yet (5.6).",
+            mode_note: "Display: smart mode only in this version. Other modes are not shown as available.",
+            save: "Save",
+            close: "Close",
+            invalid: "Invalid settings (check thresholds, ranges and HH:MM). Nothing was saved.",
+            submitted: "Save requested. Changes apply in the background.",
+        }
+    } else {
+        Labels {
+            title: WINDOW_TITLE_ZH,
+            english: "英文界面（重新打开窗口后刷新全部文案）",
+            autostart: "登录时自动启动（HKCU Run）",
+            visible: "显示任务栏摘要",
+            slots3: "任务栏摘要使用 3 格（取消勾选为 2 格）",
+            urgent: "告急服务优先占位",
+            toast: "启用 Windows Toast 通知",
+            character: "启用各服务独立 AI 娘角色",
+            quiet_enabled: "启用自定义免打扰时段",
+            refresh: "刷新间隔（秒）",
+            warning: "警告阈值（%）",
+            emergency: "紧急阈值（%）",
+            cooldown: "同级冷却（分钟）",
+            retention: "历史保留期（天）",
+            quiet_start: "免打扰开始（HH:MM）",
+            quiet_end: "免打扰结束（HH:MM）",
+            skin_note: "角色/皮肤：按服务绑定的内置 AI 娘临时占位素材（原创临时图，最终原画与动画待定稿）；外部皮肤包尚未实现（留待 5.6）。",
+            mode_note: "显示：本版仅提供智能模式；未实现的其他模式不伪装成可用功能。",
+            save: "保存",
+            close: "关闭",
+            invalid: "设置无效（请检查阈值倒置、范围或 HH:MM），未保存任何更改。",
+            submitted: "已提交保存，更改在后台写入。",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Controls {
+    pub english: Rect,
+    pub autostart: Rect,
+    pub visible: Rect,
+    pub slots3: Rect,
+    pub urgent: Rect,
+    pub toast: Rect,
+    pub character: Rect,
+    pub quiet_enabled: Rect,
+    pub refresh_label: Rect,
+    pub refresh_edit: Rect,
+    pub warning_label: Rect,
+    pub warning_edit: Rect,
+    pub emergency_label: Rect,
+    pub emergency_edit: Rect,
+    pub cooldown_label: Rect,
+    pub cooldown_edit: Rect,
+    pub retention_label: Rect,
+    pub retention_edit: Rect,
+    pub quiet_start_label: Rect,
+    pub quiet_start_edit: Rect,
+    pub quiet_end_label: Rect,
+    pub quiet_end_edit: Rect,
+    pub skin_note: Rect,
+    pub mode_note: Rect,
+    pub notice: Rect,
+    pub save: Rect,
+    pub close: Rect,
+}
+
+pub fn layout(client_w: i32, client_h: i32, dpi: u32) -> Controls {
+    let pad = scale(PAD_DIP, dpi);
+    let gap = scale(GAP_DIP, dpi);
+    let row = scale(ROW_DIP, dpi);
+    let check_row = scale(CHECK_ROW_DIP, dpi);
+    let button_h = scale(BUTTON_HEIGHT_DIP, dpi);
+    let button_w = scale(BUTTON_WIDTH_DIP, dpi);
+    let left_w = scale(LEFT_WIDTH_DIP, dpi).min((client_w - pad * 2 - gap).max(1));
+    let right_x = pad + left_w + gap;
+    let right_w = (client_w - pad - right_x).max(1);
+    let label_w = scale(LABEL_WIDTH_DIP, dpi).min((right_w - gap - 1).max(1));
+    let edit_x = right_x + label_w + gap;
+    let edit_w = (right_x + right_w - edit_x).max(1);
+    let left = |index: i32, h: i32| -> Rect {
+        let top = pad + index * (check_row + gap / 2);
+        Rect::new(pad, top, pad + left_w, top + h)
+    };
+    let mut field_index = 0;
+    let mut field = || -> (Rect, Rect) {
+        let top = pad + field_index * row;
+        field_index += 1;
+        (
+            Rect::new(right_x, top, right_x + label_w, top + row - gap),
+            Rect::new(edit_x, top, edit_x + edit_w, top + row - gap),
+        )
+    };
+    let (refresh_label, refresh_edit) = field();
+    let (warning_label, warning_edit) = field();
+    let (emergency_label, emergency_edit) = field();
+    let (cooldown_label, cooldown_edit) = field();
+    let (retention_label, retention_edit) = field();
+    let (quiet_start_label, quiet_start_edit) = field();
+    let (quiet_end_label, quiet_end_edit) = field();
+    let notes_top = pad + 7 * row + gap;
+    let notes_w = (client_w - pad * 2).max(1);
+    let skin_note = Rect::new(pad, notes_top, pad + notes_w, notes_top + scale(46, dpi));
+    let mode_note = Rect::new(
+        pad,
+        skin_note.bottom + gap,
+        pad + notes_w,
+        skin_note.bottom + gap + scale(34, dpi),
+    );
+    let buttons_top = (client_h - pad - button_h).max(pad);
+    let notice = Rect::new(
+        pad,
+        mode_note.bottom + gap,
+        pad + notes_w,
+        (buttons_top - gap).max(mode_note.bottom + gap + 1),
+    );
+    let save = Rect::new(
+        (client_w - pad - button_w * 2 - gap).max(pad),
+        buttons_top,
+        (client_w - pad - button_w - gap).max(pad + button_w),
+        buttons_top + button_h,
+    );
+    let close = Rect::new(
+        save.right + gap,
+        buttons_top,
+        (save.right + gap + button_w).min(client_w - pad),
+        buttons_top + button_h,
+    );
+    Controls {
+        english: left(0, check_row),
+        autostart: left(1, check_row),
+        visible: left(2, check_row),
+        slots3: left(3, check_row),
+        urgent: left(4, check_row),
+        toast: left(5, check_row),
+        character: left(6, check_row),
+        quiet_enabled: left(7, check_row),
+        refresh_label,
+        refresh_edit,
+        warning_label,
+        warning_edit,
+        emergency_label,
+        emergency_edit,
+        cooldown_label,
+        cooldown_edit,
+        retention_label,
+        retention_edit,
+        quiet_start_label,
+        quiet_start_edit,
+        quiet_end_label,
+        quiet_end_edit,
+        skin_note,
+        mode_note,
+        notice,
+        save,
+        close,
+    }
+}
+
+struct Handles {
+    english: HWND,
+    autostart: HWND,
+    visible: HWND,
+    slots3: HWND,
+    urgent: HWND,
+    toast: HWND,
+    character: HWND,
+    quiet_enabled: HWND,
+    refresh_label: HWND,
+    refresh_edit: HWND,
+    warning_label: HWND,
+    warning_edit: HWND,
+    emergency_label: HWND,
+    emergency_edit: HWND,
+    cooldown_label: HWND,
+    cooldown_edit: HWND,
+    retention_label: HWND,
+    retention_edit: HWND,
+    quiet_start_label: HWND,
+    quiet_start_edit: HWND,
+    quiet_end_label: HWND,
+    quiet_end_edit: HWND,
+    skin_note: HWND,
+    mode_note: HWND,
+    notice: HWND,
+    save: HWND,
+    close: HWND,
+}
+
+impl Handles {
+    fn all(&self) -> [HWND; 27] {
+        [
+            self.english,
+            self.autostart,
+            self.visible,
+            self.slots3,
+            self.urgent,
+            self.toast,
+            self.character,
+            self.quiet_enabled,
+            self.refresh_label,
+            self.refresh_edit,
+            self.warning_label,
+            self.warning_edit,
+            self.emergency_label,
+            self.emergency_edit,
+            self.cooldown_label,
+            self.cooldown_edit,
+            self.retention_label,
+            self.retention_edit,
+            self.quiet_start_label,
+            self.quiet_start_edit,
+            self.quiet_end_label,
+            self.quiet_end_edit,
+            self.skin_note,
+            self.mode_note,
+            self.notice,
+            self.save,
+            self.close,
+        ]
+    }
+}
+
+struct State {
+    settings: Settings,
+    preferences: Preferences,
+    refresh_seconds: u32,
+    language: Language,
+    dirty: bool,
+    notice: String,
+}
+
+struct Shared {
+    state: RefCell<State>,
+    tray_hwnd: HWND,
+    requests: Rc<RefCell<Vec<Request>>>,
+    handles: Handles,
+    font: HFONT,
+    dpi: Cell<u32>,
+    centered: Cell<bool>,
+}
+
+pub struct SettingsWindow {
+    hwnd: HWND,
+    shared: Rc<Shared>,
+}
+
+impl SettingsWindow {
+    pub fn create(tray_hwnd: HWND, requests: Rc<RefCell<Vec<Request>>>) -> Option<Rc<Self>> {
+        let module = unsafe { GetModuleHandleW(null()) };
+        if module.is_null() {
+            return None;
+        }
+        let dpi = normalize_dpi(unsafe { GetDpiForSystem() });
+        let class_name = wide(CLASS_NAME);
+        let title = wide(WINDOW_TITLE_ZH);
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: module,
+            hIcon: null_mut(),
+            hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
+            hbrBackground: (COLOR_BTNFACE + 1) as usize as *mut c_void,
+            lpszMenuName: null(),
+            lpszClassName: class_name.as_ptr(),
+            hIconSm: null_mut(),
+        };
+        let _ = unsafe { RegisterClassExW(&class) };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                0,
+                0,
+                scale(WIDTH_DIP, dpi),
+                scale(HEIGHT_DIP, dpi),
+                null_mut(),
+                null_mut(),
+                module,
+                null(),
+            )
+        };
+        if hwnd.is_null() {
+            return None;
+        }
+        let labels = labels(Language::ZhCn);
+        let mut client: RECT = unsafe { std::mem::zeroed() };
+        if unsafe { GetClientRect(hwnd, &mut client) } == 0 {
+            unsafe { DestroyWindow(hwnd) };
+            return None;
+        }
+        let controls = layout(client.right.max(1), client.bottom.max(1), dpi);
+        let mut handles: Vec<HWND> = Vec::with_capacity(28);
+        let mut make =
+            |class: &str, text: &str, id: i32, style: u32, rect: Rect, ex_style: u32| -> HWND {
+                let class_w = wide(class);
+                let text_w = wide(text);
+                let handle = unsafe {
+                    CreateWindowExW(
+                        ex_style,
+                        class_w.as_ptr(),
+                        text_w.as_ptr(),
+                        style,
+                        rect.left,
+                        rect.top,
+                        rect.width().max(1),
+                        rect.height().max(1),
+                        hwnd,
+                        id as usize as *mut c_void,
+                        module,
+                        null_mut(),
+                    )
+                };
+                handles.push(handle);
+                handle
+            };
+        let check = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX;
+        let edit = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32;
+        let label = WS_CHILD | WS_VISIBLE | SS_NOPREFIX;
+        let button = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32;
+        let _ = make(
+            "BUTTON",
+            labels.english,
+            ID_ENGLISH,
+            check,
+            controls.english,
+            0,
+        );
+        let _ = make(
+            "BUTTON",
+            labels.autostart,
+            ID_AUTOSTART,
+            check,
+            controls.autostart,
+            0,
+        );
+        let _ = make(
+            "BUTTON",
+            labels.visible,
+            ID_VISIBLE,
+            check,
+            controls.visible,
+            0,
+        );
+        let _ = make(
+            "BUTTON",
+            labels.slots3,
+            ID_SLOTS3,
+            check,
+            controls.slots3,
+            0,
+        );
+        let _ = make(
+            "BUTTON",
+            labels.urgent,
+            ID_URGENT,
+            check,
+            controls.urgent,
+            0,
+        );
+        let _ = make("BUTTON", labels.toast, ID_TOAST, check, controls.toast, 0);
+        let _ = make(
+            "BUTTON",
+            labels.character,
+            ID_CHARACTER,
+            check,
+            controls.character,
+            0,
+        );
+        let _ = make(
+            "BUTTON",
+            labels.quiet_enabled,
+            ID_QUIET_ENABLED,
+            check,
+            controls.quiet_enabled,
+            0,
+        );
+        let _ = make(
+            "STATIC",
+            labels.refresh,
+            ID_REFRESH_LABEL,
+            label,
+            controls.refresh_label,
+            0,
+        );
+        let _ = make(
+            "EDIT",
+            "180",
+            ID_REFRESH_EDIT,
+            edit,
+            controls.refresh_edit,
+            0,
+        );
+        let _ = make(
+            "STATIC",
+            labels.warning,
+            ID_WARNING_LABEL,
+            label,
+            controls.warning_label,
+            0,
+        );
+        let _ = make(
+            "EDIT",
+            "20",
+            ID_WARNING_EDIT,
+            edit,
+            controls.warning_edit,
+            0,
+        );
+        let _ = make(
+            "STATIC",
+            labels.emergency,
+            ID_EMERGENCY_LABEL,
+            label,
+            controls.emergency_label,
+            0,
+        );
+        let _ = make(
+            "EDIT",
+            "5",
+            ID_EMERGENCY_EDIT,
+            edit,
+            controls.emergency_edit,
+            0,
+        );
+        let _ = make(
+            "STATIC",
+            labels.cooldown,
+            ID_COOLDOWN_LABEL,
+            label,
+            controls.cooldown_label,
+            0,
+        );
+        let _ = make(
+            "EDIT",
+            "30",
+            ID_COOLDOWN_EDIT,
+            edit,
+            controls.cooldown_edit,
+            0,
+        );
+        let _ = make(
+            "STATIC",
+            labels.retention,
+            ID_RETENTION_LABEL,
+            label,
+            controls.retention_label,
+            0,
+        );
+        let _ = make(
+            "EDIT",
+            "30",
+            ID_RETENTION_EDIT,
+            edit,
+            controls.retention_edit,
+            0,
+        );
+        let _ = make(
+            "STATIC",
+            labels.quiet_start,
+            ID_QUIET_START_LABEL,
+            label,
+            controls.quiet_start_label,
+            0,
+        );
+        let _ = make(
+            "EDIT",
+            "22:00",
+            ID_QUIET_START_EDIT,
+            edit,
+            controls.quiet_start_edit,
+            0,
+        );
+        let _ = make(
+            "STATIC",
+            labels.quiet_end,
+            ID_QUIET_END_LABEL,
+            label,
+            controls.quiet_end_label,
+            0,
+        );
+        let _ = make(
+            "EDIT",
+            "07:00",
+            ID_QUIET_END_EDIT,
+            edit,
+            controls.quiet_end_edit,
+            0,
+        );
+        let _ = make(
+            "STATIC",
+            labels.skin_note,
+            ID_SKIN_NOTE,
+            label,
+            controls.skin_note,
+            0,
+        );
+        let _ = make(
+            "STATIC",
+            labels.mode_note,
+            ID_MODE_NOTE,
+            label,
+            controls.mode_note,
+            0,
+        );
+        let notice_style = WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE | ES_READONLY;
+        let _ = make("EDIT", "", ID_NOTICE, notice_style, controls.notice, 0);
+        let _ = make("BUTTON", labels.save, ID_SAVE, button, controls.save, 0);
+        let _ = make("BUTTON", labels.close, ID_CLOSE, button, controls.close, 0);
+        if handles.len() != 27 || handles.iter().any(|handle| handle.is_null()) {
+            unsafe { DestroyWindow(hwnd) };
+            return None;
+        }
+        let handles = Handles {
+            english: handles[0],
+            autostart: handles[1],
+            visible: handles[2],
+            slots3: handles[3],
+            urgent: handles[4],
+            toast: handles[5],
+            character: handles[6],
+            quiet_enabled: handles[7],
+            refresh_label: handles[8],
+            refresh_edit: handles[9],
+            warning_label: handles[10],
+            warning_edit: handles[11],
+            emergency_label: handles[12],
+            emergency_edit: handles[13],
+            cooldown_label: handles[14],
+            cooldown_edit: handles[15],
+            retention_label: handles[16],
+            retention_edit: handles[17],
+            quiet_start_label: handles[18],
+            quiet_start_edit: handles[19],
+            quiet_end_label: handles[20],
+            quiet_end_edit: handles[21],
+            skin_note: handles[22],
+            mode_note: handles[23],
+            notice: handles[24],
+            save: handles[25],
+            close: handles[26],
+        };
+        let font = unsafe { create_font(scale(FONT_DIP, dpi), 400) };
+        if !font.is_null() {
+            for control in handles.all() {
+                unsafe { SendMessageW(control, WM_SETFONT, font as usize, 1) };
+            }
+        }
+        let shared = Rc::new(Shared {
+            state: RefCell::new(State {
+                settings: Settings::default(),
+                preferences: Preferences::default(),
+                refresh_seconds: 180,
+                language: Language::ZhCn,
+                dirty: false,
+                notice: String::new(),
+            }),
+            tray_hwnd,
+            requests,
+            handles,
+            font,
+            dpi: Cell::new(dpi),
+            centered: Cell::new(false),
+        });
+        let window = Rc::new(Self {
+            hwnd,
+            shared: Rc::clone(&shared),
+        });
+        unsafe {
+            let raw = Rc::into_raw(shared);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+        }
+        Some(window)
+    }
+
+    pub fn show(
+        &self,
+        settings: &Settings,
+        preferences: &Preferences,
+        refresh_seconds: u32,
+        notice: &str,
+    ) {
+        {
+            let mut state = self.shared.state.borrow_mut();
+            state.settings = settings.clone();
+            state.preferences = preferences.clone();
+            state.refresh_seconds = refresh_seconds;
+            state.language = settings.language;
+            state.dirty = false;
+            state.notice = notice.to_owned();
+        }
+        apply_labels(self.hwnd, &self.shared);
+        populate(self.hwnd, &self.shared);
+        if !self.shared.centered.replace(true) {
+            let dpi = self.shared.dpi.get();
+            let size = (scale(WIDTH_DIP, dpi), scale(HEIGHT_DIP, dpi));
+            let (x, y) = primary_monitor()
+                .map(|info| {
+                    (
+                        info.work.left + ((info.work.width() - size.0) / 2).max(0),
+                        info.work.top + ((info.work.height() - size.1) / 2).max(0),
+                    )
+                })
+                .unwrap_or((0, 0));
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    x,
+                    y,
+                    size.0,
+                    size.1,
+                    SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
+        }
+        unsafe {
+            ShowWindow(self.hwnd, SW_SHOWNORMAL);
+            SetForegroundWindow(self.hwnd);
+        }
+    }
+
+    /// 后台保存结果与设置变化后更新提示和语言；不覆盖正在编辑的字段。
+    pub fn update(&self, panel: &Panel, settings: &Settings) {
+        if unsafe { IsWindowVisible(self.hwnd) } == 0 {
+            return;
+        }
+        let (language_changed, notice) = {
+            let mut state = self.shared.state.borrow_mut();
+            let changed = state.language != settings.language && !state.dirty;
+            if changed {
+                state.language = settings.language;
+            }
+            state.notice = panel.notice.clone();
+            (changed, panel.notice.clone())
+        };
+        if language_changed {
+            apply_labels(self.hwnd, &self.shared);
+        }
+        set_text(self.shared.handles.notice, &notice);
+    }
+
+    pub fn set_notice(&self, notice: Option<String>) {
+        let text = notice.unwrap_or_default();
+        self.shared.state.borrow_mut().notice = text.clone();
+        set_text(self.shared.handles.notice, &text);
+    }
+
+    pub fn destroy(&self) {
+        unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+fn set_text(hwnd: HWND, text: &str) {
+    let text = wide(text);
+    unsafe { SetWindowTextW(hwnd, text.as_ptr()) };
+}
+
+fn get_text(hwnd: HWND) -> String {
+    let mut buffer = vec![0u16; 256];
+    let len = unsafe { GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buffer[..len as usize])
+        .trim()
+        .to_owned()
+}
+
+fn checked(hwnd: HWND) -> bool {
+    unsafe { SendMessageW(hwnd, BM_GETCHECK, 0, 0) as usize == BST_CHECKED }
+}
+
+fn set_checked(hwnd: HWND, on: bool) {
+    unsafe {
+        SendMessageW(hwnd, BM_SETCHECK, if on { BST_CHECKED } else { 0 }, 0);
+    }
+}
+
+fn apply_labels(hwnd: HWND, shared: &Shared) {
+    let language = shared.state.borrow().language;
+    let text = labels(language);
+    let handles = &shared.handles;
+    for (control, value) in [
+        (handles.english, text.english),
+        (handles.autostart, text.autostart),
+        (handles.visible, text.visible),
+        (handles.slots3, text.slots3),
+        (handles.urgent, text.urgent),
+        (handles.toast, text.toast),
+        (handles.character, text.character),
+        (handles.quiet_enabled, text.quiet_enabled),
+        (handles.refresh_label, text.refresh),
+        (handles.warning_label, text.warning),
+        (handles.emergency_label, text.emergency),
+        (handles.cooldown_label, text.cooldown),
+        (handles.retention_label, text.retention),
+        (handles.quiet_start_label, text.quiet_start),
+        (handles.quiet_end_label, text.quiet_end),
+        (handles.skin_note, text.skin_note),
+        (handles.mode_note, text.mode_note),
+        (handles.save, text.save),
+        (handles.close, text.close),
+    ] {
+        set_text(control, value);
+    }
+    let title = wide(text.title);
+    unsafe { SetWindowTextW(hwnd, title.as_ptr()) };
+}
+
+fn minutes_text(minute: u16) -> String {
+    format!("{:02}:{:02}", minute / 60, minute % 60)
+}
+
+fn parse_minutes(raw: &str) -> Option<u16> {
+    let (hour, minute) = raw.trim().split_once(':')?;
+    let hour = hour.parse::<u16>().ok()?;
+    let minute = minute.parse::<u16>().ok()?;
+    (hour < 24 && minute < 60).then_some(hour * 60 + minute)
+}
+
+fn populate(hwnd: HWND, shared: &Shared) {
+    let state = shared.state.borrow();
+    let handles = &shared.handles;
+    set_checked(handles.english, state.language == Language::EnUs);
+    set_checked(handles.autostart, state.settings.autostart);
+    set_checked(handles.visible, state.preferences.visible);
+    set_checked(handles.slots3, state.preferences.slots == 3);
+    set_checked(handles.urgent, state.preferences.urgent_first);
+    set_checked(handles.toast, state.settings.alerts.toast_enabled);
+    set_checked(handles.character, state.settings.alerts.character_enabled);
+    set_checked(
+        handles.quiet_enabled,
+        state.settings.alerts.quiet_hours.enabled,
+    );
+    set_text(handles.refresh_edit, &state.refresh_seconds.to_string());
+    set_text(
+        handles.warning_edit,
+        &state.settings.alerts.warning_percent.to_string(),
+    );
+    set_text(
+        handles.emergency_edit,
+        &state.settings.alerts.emergency_percent.to_string(),
+    );
+    set_text(
+        handles.cooldown_edit,
+        &state.settings.alerts.cooldown_minutes.to_string(),
+    );
+    set_text(
+        handles.retention_edit,
+        &state.settings.history_retention_days.to_string(),
+    );
+    set_text(
+        handles.quiet_start_edit,
+        &minutes_text(state.settings.alerts.quiet_hours.start_minute),
+    );
+    set_text(
+        handles.quiet_end_edit,
+        &minutes_text(state.settings.alerts.quiet_hours.end_minute),
+    );
+    set_text(handles.notice, &state.notice);
+    let _ = hwnd;
+}
+
+fn handle_save(shared: &Shared) {
+    let language = shared.state.borrow().language;
+    let text = labels(language);
+    let handles = &shared.handles;
+    let (current_settings, current_prefs, current_refresh) = {
+        let state = shared.state.borrow();
+        (
+            state.settings.clone(),
+            state.preferences.clone(),
+            state.refresh_seconds,
+        )
+    };
+    let mut form = SettingsForm::from_parts(&current_settings, &current_prefs, current_refresh);
+    form.language = if checked(handles.english) {
+        Language::EnUs
+    } else {
+        Language::ZhCn
+    };
+    form.autostart = checked(handles.autostart);
+    form.summary_visible = checked(handles.visible);
+    form.summary_slots = if checked(handles.slots3) { 3 } else { 2 };
+    form.urgent_first = checked(handles.urgent);
+    form.toast_enabled = checked(handles.toast);
+    form.character_enabled = checked(handles.character);
+    form.quiet_hours_enabled = checked(handles.quiet_enabled);
+    let Some(refresh) = get_text(handles.refresh_edit).parse::<u32>().ok() else {
+        set_text(handles.notice, text.invalid);
+        return;
+    };
+    let Some(warning) = get_text(handles.warning_edit).parse::<u32>().ok() else {
+        set_text(handles.notice, text.invalid);
+        return;
+    };
+    let Some(emergency) = get_text(handles.emergency_edit).parse::<u32>().ok() else {
+        set_text(handles.notice, text.invalid);
+        return;
+    };
+    let Some(cooldown) = get_text(handles.cooldown_edit).parse::<u32>().ok() else {
+        set_text(handles.notice, text.invalid);
+        return;
+    };
+    let Some(retention) = get_text(handles.retention_edit).parse::<u32>().ok() else {
+        set_text(handles.notice, text.invalid);
+        return;
+    };
+    let Some(quiet_start) = parse_minutes(&get_text(handles.quiet_start_edit)) else {
+        set_text(handles.notice, text.invalid);
+        return;
+    };
+    let Some(quiet_end) = parse_minutes(&get_text(handles.quiet_end_edit)) else {
+        set_text(handles.notice, text.invalid);
+        return;
+    };
+    form.refresh_seconds = refresh;
+    form.warning_percent = warning;
+    form.emergency_percent = emergency;
+    form.cooldown_minutes = cooldown;
+    form.history_retention_days = retention;
+    form.quiet_start_minute = quiet_start;
+    form.quiet_end_minute = quiet_end;
+    if !form.validate() {
+        set_text(handles.notice, text.invalid);
+        return;
+    }
+    {
+        let mut state = shared.state.borrow_mut();
+        state.dirty = false;
+        state.notice = text.submitted.to_owned();
+    }
+    set_text(handles.notice, text.submitted);
+    post_request(
+        shared.tray_hwnd,
+        &shared.requests,
+        Request::SaveSettings(Box::new(form)),
+    );
+}
+
+fn handle_dirty(shared: &Shared, id: i32) {
+    let mut state = shared.state.borrow_mut();
+    state.dirty = true;
+    if id == ID_ENGLISH {
+        state.language = if checked(shared.handles.english) {
+            Language::EnUs
+        } else {
+            Language::ZhCn
+        };
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Shared };
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    unsafe { Rc::increment_strong_count(ptr) };
+    let shared = unsafe { Rc::from_raw(ptr) };
+    match msg {
+        WM_COMMAND => {
+            let id = (wparam & 0xFFFF) as i32;
+            let code = ((wparam >> 16) & 0xFFFF) as u32;
+            if code == BN_CLICKED {
+                match id {
+                    ID_SAVE => handle_save(&shared),
+                    ID_CLOSE => {
+                        unsafe { ShowWindow(hwnd, SW_HIDE) };
+                    }
+                    ID_ENGLISH => {
+                        handle_dirty(&shared, id);
+                        apply_labels(hwnd, &shared);
+                    }
+                    _ => handle_dirty(&shared, id),
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            unsafe { ShowWindow(hwnd, SW_HIDE) };
+            0
+        }
+        WM_DESTROY => {
+            let font = shared.font;
+            if !font.is_null() {
+                unsafe { DeleteObject(font) };
+            }
+            let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Shared };
+            if !raw.is_null() {
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    drop(Rc::from_raw(raw));
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "opens a real Windows settings window without modifying user settings"]
+    fn desktop_settings_smoke() {
+        let queue = Rc::new(RefCell::new(Vec::new()));
+        let window = SettingsWindow::create(null_mut(), queue.clone()).unwrap();
+        window.show(&Settings::default(), &Preferences::default(), 300, "");
+        let h = &window.shared.handles;
+        assert_eq!(get_text(h.refresh_edit), "300");
+        set_checked(h.english, true);
+        unsafe {
+            SendMessageW(window.hwnd, WM_COMMAND, ID_ENGLISH as usize, 0);
+        }
+        assert_eq!(get_text(h.save), labels(Language::EnUs).save);
+        set_text(h.warning_edit, "0");
+        handle_save(&window.shared);
+        assert!(queue.borrow().is_empty());
+        set_text(h.warning_edit, "40");
+        set_text(h.emergency_edit, "10");
+        set_text(h.retention_edit, "30");
+        handle_save(&window.shared);
+        assert!(
+            matches!(queue.borrow().as_slice(),[Request::SaveSettings(form)] if form.language==Language::EnUs && form.warning_percent==40 && form.history_retention_days==30)
+        );
+        window.destroy();
+    }
+    #[test]
+    fn layout_keeps_all_controls_inside_client_at_common_dpis() {
+        for dpi in [96, 120, 144, 168] {
+            let w = scale(WIDTH_DIP, dpi);
+            let h = scale(HEIGHT_DIP, dpi);
+            let c = layout(w, h, dpi);
+            let client = Rect::new(0, 0, w, h);
+            for rect in [
+                c.english,
+                c.autostart,
+                c.visible,
+                c.slots3,
+                c.urgent,
+                c.toast,
+                c.character,
+                c.quiet_enabled,
+                c.refresh_label,
+                c.refresh_edit,
+                c.warning_label,
+                c.warning_edit,
+                c.emergency_label,
+                c.emergency_edit,
+                c.cooldown_label,
+                c.cooldown_edit,
+                c.retention_label,
+                c.retention_edit,
+                c.quiet_start_label,
+                c.quiet_start_edit,
+                c.quiet_end_label,
+                c.quiet_end_edit,
+                c.skin_note,
+                c.mode_note,
+                c.notice,
+                c.save,
+                c.close,
+            ] {
+                assert!(client.contains(rect), "dpi {dpi}: {rect:?}");
+                assert!(!rect.is_empty(), "dpi {dpi}: {rect:?}");
+            }
+            assert!(c.save.right <= c.close.left);
+            assert!(c.skin_note.bottom <= c.mode_note.top);
+            assert!(c.mode_note.bottom <= c.notice.top);
+            assert!(c.notice.bottom <= c.save.top);
+        }
+    }
+
+    #[test]
+    fn labels_are_bilingual_and_do_not_offer_unimplemented_skins() {
+        let zh = labels(Language::ZhCn);
+        let en = labels(Language::EnUs);
+        assert_ne!(zh.title, en.title);
+        assert!(zh.skin_note.contains("AI 娘"));
+        assert!(zh.skin_note.contains("外部皮肤包尚未实现"));
+        assert!(en.skin_note.contains("AI-girl"));
+        assert!(en.skin_note.contains("not implemented"));
+        assert!(zh.mode_note.contains("仅提供智能模式"));
+        assert!(en.mode_note.contains("smart mode only"));
+        assert_eq!(parse_minutes("22:00"), Some(1320));
+        assert_eq!(parse_minutes("7:5"), Some(425));
+        assert_eq!(parse_minutes("24:00"), None);
+        assert_eq!(minutes_text(1320), "22:00");
+    }
+}

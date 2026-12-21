@@ -6,6 +6,10 @@
 #[cfg(windows)]
 mod autostart;
 #[cfg(windows)]
+mod character;
+#[cfg(windows)]
+mod character_window;
+#[cfg(windows)]
 mod details;
 #[cfg(windows)]
 mod icon;
@@ -17,6 +21,8 @@ mod lifecycle;
 mod menu;
 #[cfg(windows)]
 mod overlay;
+#[cfg(windows)]
+mod settings_window;
 #[cfg(windows)]
 mod tray;
 
@@ -59,7 +65,9 @@ impl fmt::Display for TrayError {
 impl std::error::Error for TrayError {}
 
 use agentmochi_core::{
+    alerts::EventKind,
     model::{Account, Provider},
+    settings::{Language, Settings, SettingsForm},
     summary::{Preferences, Summary},
 };
 
@@ -70,6 +78,7 @@ pub struct Panel {
     pub preferences: Preferences,
     pub rows: Vec<Detail>,
     pub notice: String,
+    pub language: Language,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +91,26 @@ pub struct Detail {
     pub confirmation: Option<String>,
 }
 
+/// 提醒事件到托盘 UI 的安全载荷：角色由 provider 决定，账号标签在标题/正文中。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiEvent {
+    pub account_id: u64,
+    pub provider: Provider,
+    pub kind: EventKind,
+    pub title: String,
+    pub body: String,
+    pub language: Language,
+}
+
+/// 只有额度首次进入预警或风险升级（含预测慌张）才弹 AI 娘；
+/// 恢复与查询异常只更新摘要/明细（并可走独立 Toast 渠道），不弹角色。
+pub fn event_shows_character(kind: EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Sleepy | EventKind::Wilted | EventKind::Panic
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Refresh(Account),
@@ -89,6 +118,14 @@ pub enum Action {
     Slots(u8),
     Urgent(bool),
     Visible(bool),
+    SelectViewAccount(Account),
+    ApplySettings(Box<SettingsForm>),
+    /// 静音指定账号的提醒（默认一小时）。
+    MuteAlerts {
+        provider: Provider,
+        account_id: u64,
+        seconds: i64,
+    },
 }
 
 /// 托盘单实例成功后可启动的后台任务；由 CLI 注入，退出清理时调用 stop。
@@ -108,6 +145,51 @@ pub trait TrayBackground {
     /// 当前任务栏摘要；默认空摘要（不显示摘要窗）。
     fn summary(&self) -> agentmochi_core::summary::Summary {
         Default::default()
+    }
+    /// 当前本地设置的内存快照；默认返回安全默认值。
+    fn settings(&self) -> Settings {
+        Settings::default()
+    }
+    /// 当前配置的刷新间隔（秒），供设置窗口展示。
+    fn refresh_seconds(&self) -> u32 {
+        180
+    }
+    /// 取出待展示的提醒事件；默认无事件。
+    fn take_events(&self) -> Vec<UiEvent> {
+        Vec::new()
+    }
+}
+
+/// 前台是否全屏（由覆盖窗的同一判定逻辑提供）。
+pub fn desktop_fullscreen() -> bool {
+    #[cfg(windows)]
+    {
+        overlay::desktop_fullscreen()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// 系统勿扰/专注/演示/锁屏等禁止通知状态。
+pub fn desktop_dnd() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::{
+            QUNS_ACCEPTS_NOTIFICATIONS, QUNS_APP, SHQueryUserNotificationState,
+        };
+        let mut state: i32 = 0;
+        // SAFETY: SHQueryUserNotificationState writes the enum value to the valid pointer.
+        let hr = unsafe { SHQueryUserNotificationState(&mut state) };
+        if hr < 0 {
+            return false;
+        }
+        !matches!(state, QUNS_ACCEPTS_NOTIFICATIONS | QUNS_APP)
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 

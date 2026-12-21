@@ -1,13 +1,17 @@
 use agentmochi_adapters::HttpTransport;
+use agentmochi_cli::accounts;
 use agentmochi_cli::addkey::{KEY_SERVICE_LIST, is_key_service, providers_text};
 use agentmochi_cli::balance::run_balance;
 use agentmochi_cli::{
+    cache,
     claude::{bridge_sample, read_claude_quota},
     codex::{StdCodexFactory, codex_notice, run_codex_quota},
+    copilot::{SdkCopilotRuntime, notice as copilot_notice},
     monitor,
     quota::{QuotaError, now_unix},
     records,
-    refresh::{EMPTY_HINT, load_config, run_refresh},
+    refresh::{EMPTY_HINT, load_config, run_refresh_ext},
+    settings as settings_cli,
     status::run_status,
     summary,
 };
@@ -35,7 +39,7 @@ const USAGE: &str = "AgentMochi • Windows
   agentmochi balance <account-id> [--account]
   agentmochi claude-bridge <account-id>
   agentmochi quota <account-id> [--codex-exe <绝对 codex.exe 路径>]
-  agentmochi refresh [<account-id>] [--codex-exe <绝对 codex.exe 路径>]
+  agentmochi refresh [<account-id>] [--codex-exe <绝对 codex.exe 路径>] [--copilot-runtime <绝对 copilot-runtime.exe 路径>]
   agentmochi status --json
   agentmochi monitor enable <account-id>
   agentmochi monitor disable <account-id>
@@ -43,6 +47,19 @@ const USAGE: &str = "AgentMochi • Windows
   agentmochi history <account-id> --json
   agentmochi diagnostics --json
   agentmochi tray
+  agentmochi settings show [--json]
+  agentmochi settings set <键> <值>
+  agentmochi settings export <文件>
+  agentmochi settings import <文件>
+  agentmochi settings cleanup
+  agentmochi account add <服务> <标签> [--enabled]
+  agentmochi account list
+  agentmochi account rename <账号 ID> <标签>
+  agentmochi account enable <账号 ID>
+  agentmochi account disable <账号 ID>
+  agentmochi account default <服务> <账号 ID>
+  agentmochi account delete <账号 ID>
+  agentmochi history clear <账号 ID>
   agentmochi summary show | hide
   agentmochi summary slots <2|3>
   agentmochi summary pins [服务名...最多 2 个]
@@ -51,7 +68,8 @@ providers 列出九家服务及支持范围，不需要本地配置。
 add-key 仅支持 DeepSeek、Kimi、OpenRouter、智谱 GLM 的已启用账号，复用 credential set 的
 DPAPI 保存流程；密钥只在交互终端隐藏输入，不接受命令行或管道传入。
 refresh 默认刷新全部启用账号；Claude 只重读本地样本；Codex 需要显式绝对路径并在交互终端
-确认且不落盘；余额与 GLM 逐一授权后各请求一次固定地址。非交互时不联网、不解密。
+确认且不落盘；GitHub Copilot 需要显式 --copilot-runtime 并在交互终端确认，通过官方 SDK
+account.getQuota 查询并保存安全快照；余额与 GLM 逐一授权后各请求一次固定地址。非交互时不联网、不解密。
 status --json 绝对只读：不联网、不读取凭据、不启动进程，只读配置与本地样本/快照。
 refresh 与 status 的标准输出为单一 JSON，诊断只写标准错误；退出码 0 成功，
 1 全部失败或参数错误，2 部分失败。
@@ -70,6 +88,11 @@ tray 启动通知区域托盘入口并在单实例成功后运行已授权账号
 凭据、不联网，已授权账号按配置间隔采集。
 summary 独立保存任务栏偏好，默认可见、三格抢位、告急优先；只读写本地 summary.json，
 不读取凭据、不联网，也不展示别名或密钥；pins 不带服务名时清空置顶，服务名见 providers。
+settings 保存中英文、提醒阈值、皮肤选择、历史保留期等本地偏好，并导入导出无凭据配置；
+导入不会复制凭据、授权、本地路径或登录自启，也不会启用账号。
+account 管理本地账号：添加分配永不复用的新 ID，启用默认不授予后台监控；disable 撤销
+后台授权并丢弃迟到结果；default 仅切换麻薯查看账号，不改变第三方登录、配置或计费。
+account delete 与 history clear 需要交互确认，删除会清理该账号本地凭据、历史、授权和缓存。
 history <账号 ID> --json 与 diagnostics --json 只读本地 SQLite，默认保留历史 30 天、
 诊断 7 天，单次最多 500 条；输出重新校验安全字段，不读取凭据或联网。";
 
@@ -248,15 +271,18 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         ["refresh", rest @ ..] => {
             let args = parse_refresh_args(rest)?;
             let transport = HttpTransport::new().map_err(|_| "无法初始化 HTTPS 客户端")?;
-            let outcome = run_refresh(
+            let outcome = run_refresh_ext(
                 &root,
                 &store,
                 args.target,
                 args.codex_exe,
+                args.copilot_runtime,
                 &transport,
                 &confirm_balance,
                 &confirm_codex,
+                &confirm_copilot,
                 &StdCodexFactory,
+                &SdkCopilotRuntime,
                 &now_unix,
             )?;
             println!("{}", outcome.report.to_json()?);
@@ -291,6 +317,86 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         ["summary", rest @ ..] => {
             let message = summary::run_command(&root, rest)?;
             println!("{message}");
+        }
+        ["settings", rest @ ..] => {
+            let message = settings_cli::run_command(&root, rest, now_unix())?;
+            println!("{message}");
+        }
+        ["account", "add", provider, alias, rest @ ..] => {
+            let enabled = match rest {
+                [] => false,
+                ["--enabled"] => true,
+                _ => return Err("用法：agentmochi account add <服务> <标签> [--enabled]".into()),
+            };
+            let provider = accounts::parse_account_provider(provider)?;
+            let account = accounts::add(&root, &store, provider, alias, enabled)?;
+            println!(
+                "已添加账号 #{}（{}，{}，{}）",
+                account.id,
+                cache::provider_segment(account.provider),
+                account.alias,
+                if account.enabled {
+                    "已启用"
+                } else {
+                    "已禁用"
+                }
+            );
+        }
+        ["account", "list"] => {
+            println!("{}", accounts::list_text(&store, &root)?);
+        }
+        ["account", "rename", id, alias] => {
+            let id = id.parse::<u64>().map_err(|_| "账号 ID 无效")?;
+            let account = accounts::rename(&store, id, alias)?;
+            println!("账号 #{} 已重命名为 {}", account.id, account.alias);
+        }
+        ["account", "enable", id] => {
+            let id = id.parse::<u64>().map_err(|_| "账号 ID 无效")?;
+            println!("{}", accounts::set_enabled(&root, &store, id, true)?);
+        }
+        ["account", "disable", id] => {
+            let id = id.parse::<u64>().map_err(|_| "账号 ID 无效")?;
+            println!("{}", accounts::set_enabled(&root, &store, id, false)?);
+        }
+        ["account", "default", provider, id] => {
+            let provider = accounts::parse_account_provider(provider)?;
+            let id = id.parse::<u64>().map_err(|_| "账号 ID 无效")?;
+            println!("{}", accounts::set_default(&root, &store, provider, id)?);
+        }
+        ["account", "delete", id] => {
+            let id = id.parse::<u64>().map_err(|_| "账号 ID 无效")?;
+            let report = accounts::delete(&root, &store, id, &confirm_account_delete, now_unix())?;
+            println!(
+                "已删除账号 #{}（{}）：清理 {} 条历史与诊断，凭据{}，后台授权{}，默认摘要绑定{}",
+                report.account_id,
+                cache::provider_segment(report.provider),
+                report.history_deleted,
+                if report.credential_removed {
+                    "已删除"
+                } else {
+                    "原本不存在"
+                },
+                if report.monitor_revoked {
+                    "已撤销"
+                } else {
+                    "原本未启用"
+                },
+                if report.default_view_cleared {
+                    "已清除"
+                } else {
+                    "未设置"
+                }
+            );
+        }
+        ["account", ..] => {
+            return Err(
+                "用法：agentmochi account add|list|rename|enable|disable|default|delete".into(),
+            );
+        }
+        ["history", "clear", id] => {
+            let id = id.parse::<u64>().map_err(|_| "账号 ID 无效")?;
+            let deleted = accounts::clear_history(&root, &store, id, &confirm_clear_history)?;
+            println!("已清空账号 #{id} 的 {deleted} 条历史与诊断记录");
         }
         ["history", id, "--json"] => {
             let id = id.parse::<u64>().map_err(|_| "账号 ID 无效")?;
@@ -345,23 +451,35 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
 struct RefreshArgs<'a> {
     target: Option<u64>,
     codex_exe: Option<&'a str>,
+    copilot_runtime: Option<&'a str>,
 }
 
 fn parse_refresh_args<'a>(args: &[&'a str]) -> Result<RefreshArgs<'a>, Box<dyn Error>> {
-    const USAGE: &str = "用法：agentmochi refresh [<账号 ID>] [--codex-exe <绝对 codex.exe 路径>]";
+    const USAGE: &str = "用法：agentmochi refresh [<账号 ID>] [--codex-exe <绝对 codex.exe 路径>] [--copilot-runtime <绝对 copilot-runtime.exe 路径>]";
     let mut target = None;
     let mut codex_exe = None;
+    let mut copilot_runtime = None;
     let mut index = 0;
     while index < args.len() {
         match args[index] {
             "--codex-exe" => {
-                if codex_exe.is_some() {
+                if codex_exe.is_some() || copilot_runtime.is_some() {
                     return Err(USAGE.into());
                 }
                 let Some(path) = args.get(index + 1) else {
                     return Err(USAGE.into());
                 };
                 codex_exe = Some(*path);
+                index += 2;
+            }
+            "--copilot-runtime" => {
+                if copilot_runtime.is_some() || codex_exe.is_some() {
+                    return Err(USAGE.into());
+                }
+                let Some(path) = args.get(index + 1) else {
+                    return Err(USAGE.into());
+                };
+                copilot_runtime = Some(*path);
                 index += 2;
             }
             value if value.starts_with('-') => return Err(USAGE.into()),
@@ -374,7 +492,11 @@ fn parse_refresh_args<'a>(args: &[&'a str]) -> Result<RefreshArgs<'a>, Box<dyn E
             }
         }
     }
-    Ok(RefreshArgs { target, codex_exe })
+    Ok(RefreshArgs {
+        target,
+        codex_exe,
+        copilot_runtime,
+    })
 }
 
 fn confirm_credential(account: &Account, write: bool) -> bool {
@@ -416,9 +538,39 @@ fn confirm_codex(account: &Account, exe: &Path) -> bool {
         && answer.trim().eq_ignore_ascii_case("y")
 }
 
+fn confirm_copilot(account: &Account, runtime: &Path) -> bool {
+    eprintln!("{}", copilot_notice(account, runtime));
+    eprint!("确认以上别名、当前 GitHub Copilot 登录和 runtime 路径？[y/N] ");
+    let mut answer = String::new();
+    io::stderr().flush().is_ok()
+        && io::stdin().is_terminal()
+        && io::stdin().read_line(&mut answer).is_ok()
+        && answer.trim().eq_ignore_ascii_case("y")
+}
+
 fn confirm_monitor(account: &Account, notice: &str) -> bool {
     eprintln!("{notice}");
     eprint!("确认授权账号 #{} 的后台监控？[y/N] ", account.id);
+    let mut answer = String::new();
+    io::stderr().flush().is_ok()
+        && io::stdin().is_terminal()
+        && io::stdin().read_line(&mut answer).is_ok()
+        && answer.trim().eq_ignore_ascii_case("y")
+}
+
+fn confirm_account_delete(account: &Account, prompt: &str) -> bool {
+    eprintln!("{prompt}");
+    eprint!("确认删除账号 #{}（{}）？[y/N] ", account.id, account.alias);
+    let mut answer = String::new();
+    io::stderr().flush().is_ok()
+        && io::stdin().is_terminal()
+        && io::stdin().read_line(&mut answer).is_ok()
+        && answer.trim().eq_ignore_ascii_case("y")
+}
+
+fn confirm_clear_history(account: &Account, prompt: &str) -> bool {
+    eprintln!("{prompt}");
+    eprint!("确认清空账号 #{} 的历史？[y/N] ", account.id);
     let mut answer = String::new();
     io::stderr().flush().is_ok()
         && io::stdin().is_terminal()

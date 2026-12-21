@@ -10,9 +10,10 @@ use agentmochi_core::{
     config::{Config, ConfigError, ConfigStore},
     model::{Account, Provider},
     scheduler::{AccountSchedule, AttemptOutcome},
+    settings::{Settings, SettingsStore, localized},
     summary::{MAX_PINS, MAX_SLOTS, MIN_SLOTS, Summary},
 };
-use agentmochi_windows::{Action, Panel};
+use agentmochi_windows::{Action, Panel, UiEvent};
 use std::{
     collections::HashSet,
     error::Error,
@@ -707,6 +708,9 @@ pub struct MonitorService {
     settings_done: Option<std::sync::mpsc::Receiver<()>>,
     settings_handle: Option<JoinHandle<()>>,
     refresh_pending: Arc<Mutex<HashSet<u64>>>,
+    settings: Arc<RwLock<Settings>>,
+    refresh_seconds: Arc<RwLock<u32>>,
+    events: Arc<Mutex<Vec<UiEvent>>>,
 }
 
 /// 摘要后台只读本地文件，按固定间隔刷新，退出时由通道立即唤醒。
@@ -744,6 +748,9 @@ impl MonitorService {
             settings_done: None,
             settings_handle: None,
             refresh_pending: Arc::new(Mutex::new(HashSet::new())),
+            settings: Arc::new(RwLock::new(Settings::default())),
+            refresh_seconds: Arc::new(RwLock::new(180)),
+            events: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -756,17 +763,38 @@ impl MonitorService {
         let stop = Arc::clone(&self.summary_stop);
         let panel = Arc::clone(&self.panel);
         let notice = Arc::clone(&self.notice);
+        let settings_slot = Arc::clone(&self.settings);
+        let refresh_slot = Arc::clone(&self.refresh_seconds);
         let (wake_tx, wake_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         self.summary_wake = Some(wake_tx);
         self.summary_done = Some(done_rx);
         self.summary_handle = Some(std::thread::spawn(move || {
+            let _ = crate::settings::cleanup_history(&root, crate::quota::now_unix());
             loop {
                 let text = match notice.lock() {
                     Ok(guard) => guard.clone(),
                     Err(poisoned) => poisoned.into_inner().clone(),
                 };
-                let next = crate::panel::build_panel(&root, crate::quota::now_unix(), &text);
+                let settings = SettingsStore::new(&root).load_or_default();
+                let refresh_seconds = ConfigStore::new(&root)
+                    .load()
+                    .map(|config| config.refresh_seconds)
+                    .unwrap_or(180);
+                match refresh_slot.write() {
+                    Ok(mut slot) => *slot = refresh_seconds,
+                    Err(poisoned) => *poisoned.into_inner() = refresh_seconds,
+                }
+                let next = crate::panel::build_panel_with_settings(
+                    &root,
+                    crate::quota::now_unix(),
+                    &text,
+                    &settings,
+                );
+                match settings_slot.write() {
+                    Ok(mut slot) => *slot = settings,
+                    Err(poisoned) => *poisoned.into_inner() = settings,
+                }
                 match panel.write() {
                     Ok(mut slot) => *slot = next,
                     Err(poisoned) => *poisoned.into_inner() = next,
@@ -790,6 +818,7 @@ impl MonitorService {
         let root = self.root.clone();
         let stop = Arc::clone(&self.stop);
         let injected = self.transport.clone();
+        let events_slot = Arc::clone(&self.events);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         self.done = Some(done_rx);
         self.handle = Some(std::thread::spawn(move || {
@@ -835,6 +864,7 @@ impl MonitorService {
                             let task_root = root.clone();
                             let task_transport = Arc::clone(&transport);
                             let task_stop = Arc::clone(&stop);
+                            let task_events = Arc::clone(&events_slot);
                             tasks.spawn_blocking(move || {
                                 if !task_stop.load(Ordering::SeqCst) {
                                     let now = || crate::quota::now_unix();
@@ -845,6 +875,12 @@ impl MonitorService {
                                         &now,
                                         task_transport.as_ref(),
                                     );
+                                    let events = crate::risk::process_account_alert(
+                                        &task_root, &account, true,
+                                    );
+                                    if !events.is_empty() {
+                                        push_events(&task_events, events);
+                                    }
                                 }
                                 account.id
                             });
@@ -880,6 +916,7 @@ impl MonitorService {
         let notice = Arc::clone(&self.notice);
         let wake = self.summary_wake.clone();
         let injected = self.transport.clone();
+        let events_slot = Arc::clone(&self.events);
         self.action_tx = Some(tx);
         self.action_done = Some(done_rx);
         self.action_handle = Some(std::thread::spawn(move || {
@@ -910,6 +947,10 @@ impl MonitorService {
                             Err(poisoned) => {
                                 poisoned.into_inner().remove(&account.id);
                             }
+                        }
+                        let events = crate::risk::process_account_alert(&root, &account, true);
+                        if !events.is_empty() {
+                            push_events(&events_slot, events);
                         }
                         message
                     }
@@ -1095,6 +1136,65 @@ fn apply_setting(root: &Path, action: Action) -> String {
                 "任务栏摘要已隐藏".to_owned()
             }
         }
+        Action::SelectViewAccount(account) => {
+            let store = ConfigStore::new(root);
+            let Ok(config) = store.load() else {
+                return "无法读取本地配置".to_owned();
+            };
+            let Some(current) = config
+                .accounts
+                .iter()
+                .find(|candidate| candidate.id == account.id)
+            else {
+                return format!("找不到账号 #{}", account.id);
+            };
+            if current != &account || !account.enabled {
+                return format!("账号 #{} 已变更或未启用，未切换查看账号", account.id);
+            }
+            let language = SettingsStore::new(root).load_or_default().language;
+            if SettingsStore::new(root)
+                .update(|settings| {
+                    settings.set_default_account(account.provider, account.id);
+                })
+                .is_err()
+            {
+                return "无法写入本地设置".to_owned();
+            }
+            return localized(
+                language,
+                &format!(
+                    "已切换查看账号为 #{}（{}）：仅改变麻薯的摘要与默认查看对象，不改变第三方登录、配置或计费账号。",
+                    account.id, account.alias
+                ),
+                &format!(
+                    "Switched view account to #{} ({}): only changes what AgentMochi shows; third-party login, config and billing are unchanged.",
+                    account.id, account.alias
+                ),
+            );
+        }
+        Action::ApplySettings(form) => {
+            let language = form.language;
+            return match crate::settings::apply_settings_form(root, &form, crate::quota::now_unix())
+            {
+                Ok(_) => localized(language, "设置已保存", "Settings saved"),
+                Err(error) => format!("{error}"),
+            };
+        }
+        Action::MuteAlerts {
+            provider,
+            account_id,
+            seconds,
+        } => {
+            let language = SettingsStore::new(root).load_or_default().language;
+            if crate::risk::mute_account(root, provider, account_id, seconds) {
+                return localized(
+                    language,
+                    &format!("账号 #{account_id} 的提醒已静音"),
+                    &format!("Alerts muted for account #{account_id}"),
+                );
+            }
+            return "无法写入本地提醒状态".to_owned();
+        }
         Action::Refresh(_) => return String::new(),
     };
     if changed && crate::summary::save_preferences(root, &preferences).is_err() {
@@ -1124,6 +1224,20 @@ impl agentmochi_windows::TrayBackground for MonitorService {
         match self.panel.read() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn settings(&self) -> Settings {
+        match self.settings.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn refresh_seconds(&self) -> u32 {
+        match self.refresh_seconds.read() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
         }
     }
 
@@ -1213,5 +1327,19 @@ impl agentmochi_windows::TrayBackground for MonitorService {
         {
             let _ = handle.join();
         }
+    }
+
+    fn take_events(&self) -> Vec<UiEvent> {
+        match self.events.lock() {
+            Ok(mut events) => std::mem::take(&mut *events),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        }
+    }
+}
+
+fn push_events(slot: &Mutex<Vec<UiEvent>>, events: Vec<UiEvent>) {
+    match slot.lock() {
+        Ok(mut queue) => queue.extend(events),
+        Err(poisoned) => poisoned.into_inner().extend(events),
     }
 }

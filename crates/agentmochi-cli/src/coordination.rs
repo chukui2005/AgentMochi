@@ -199,6 +199,10 @@ pub fn remove_schedule(root: &Path, provider: Provider, account_id: u64) {
     let _ = fs::remove_file(schedule_path(root, provider, account_id));
 }
 
+pub fn remove_marker(root: &Path, provider: Provider, account_id: u64) {
+    let _ = fs::remove_file(marker_path(root, provider, account_id));
+}
+
 /// 一次查询的对外结果（不含别名与账号标签），可在并发调用间共享。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
