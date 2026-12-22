@@ -11,14 +11,14 @@ use windows_sys::Win32::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNA, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_ERASEBKGND,
 };
-pub(crate) const BG: u32 = 0x211810;
-pub(crate) const SURFACE: u32 = 0x30241b;
-const FIELD: u32 = 0x433528;
-const INK: u32 = 0xf9f4ed;
-const MUTED: u32 = 0xcbbba6;
-const MINT: u32 = 0xcde665;
-const SIDE: u32 = 0x2a1e16;
-const ACTIVE: u32 = 0x494331;
+pub(crate) const BG: u32 = 0xfcf4f2;
+pub(crate) const SURFACE: u32 = 0xffffff;
+const FIELD: u32 = 0xf8f1ee;
+const INK: u32 = 0x3b2520;
+const MUTED: u32 = 0x7a6159;
+const ACCENT: u32 = 0xda5668;
+const SIDE: u32 = 0xfdf0ed;
+const ACTIVE: u32 = 0xf9dfde;
 
 pub(super) fn select_page(hwnd: HWND, shared: &Shared, page: i32) {
     shared.page.set(page);
@@ -84,7 +84,7 @@ pub(crate) fn action(item: &DRAWITEMSTRUCT, font: HFONT, dpi: u32, bg: u32, prim
             if pressed {
                 MUTED
             } else if primary {
-                MINT
+                ACCENT
             } else {
                 FIELD
             },
@@ -128,7 +128,7 @@ pub(super) fn paint(
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
                 let (bg, fg) = match GetDlgCtrlID(lp as HWND) {
                     ID_MODE_NOTE => (BG, MUTED),
-                    ID_NOTICE => (BG, MINT),
+                    ID_NOTICE => (BG, ACCENT),
                     _ if msg == WM_CTLCOLORSTATIC => (SURFACE, INK),
                     _ => (FIELD, INK),
                 };
@@ -153,8 +153,8 @@ pub(super) fn paint(
                     },
                     SIDE,
                 );
-                rounded(dc, rect(27, 34, 51, 58), px(24), MINT);
-                rounded(dc, rect(27, 45, 51, 57), px(9), MINT);
+                rounded(dc, rect(27, 34, 51, 58), px(24), ACCENT);
+
                 for x in [34, 41] {
                     rounded(dc, rect(x, 44, x + 3, 49), px(3), BG);
                 }
@@ -244,7 +244,7 @@ pub(super) fn paint(
                     );
                 }
                 if page == 3 {
-                    for (i, c) in [MINT, 0x73c5ff, 0x847aff].into_iter().enumerate() {
+                    for (i, c) in [ACCENT, 0x2379ce, 0x5940d4].into_iter().enumerate() {
                         let x = 302 + i as i32 * 182;
                         rounded(dc, rect(x - 32, 136, x + 32, 200), px(64), BG);
                         rounded(dc, rect(x - 19, 151, x + 19, 185), px(32), c);
@@ -293,7 +293,7 @@ pub(super) fn paint(
                     if active || item.itemState & ODS_SELECTED != 0 {
                         rounded(dc, r, px(16), ACTIVE);
                     }
-                    let fg = if active { MINT } else { MUTED };
+                    let fg = if active { ACCENT } else { MUTED };
                     let font = CreateFontW(
                         -px(17),
                         0,
@@ -327,7 +327,7 @@ pub(super) fn paint(
                         fg,
                     );
                     if item.itemState & ODS_FOCUS != 0 {
-                        rounded(dc, rect(4, 12, 7, 30), px(3), MINT);
+                        rounded(dc, rect(4, 12, 7, 30), px(3), ACCENT);
                     }
                 } else {
                     action(
@@ -355,6 +355,9 @@ use windows_sys::Win32::UI::{
 
 pub(crate) fn rounded(dc: HDC, r: RECT, d: i32, color: u32) {
     unsafe {
+        if crate::native::round_dc(dc, r, d, color).is_ok() {
+            return;
+        }
         let brush = CreateSolidBrush(color);
         let old = SelectObject(dc, brush);
         let pen = SelectObject(dc, GetStockObject(NULL_PEN));
@@ -429,7 +432,7 @@ unsafe extern "system" fn switch_proc(
                 "⌄",
                 px(17),
                 600,
-                if GetFocus() == hwnd { MINT } else { MUTED },
+                if GetFocus() == hwnd { ACCENT } else { MUTED },
             );
             RestoreDC(dc, saved);
             if msg == WM_PAINT {
@@ -449,7 +452,7 @@ unsafe extern "system" fn switch_proc(
                 bottom: y + px(19),
             },
             px(19),
-            if on { MINT } else { 0x75614e },
+            if on { ACCENT } else { 0xbcaea9 },
         );
         let k = x + px(if on { 17 } else { 2 });
         rounded(
@@ -461,7 +464,7 @@ unsafe extern "system" fn switch_proc(
                 bottom: y + px(17),
             },
             px(15),
-            if on { BG } else { INK },
+            SURFACE,
         );
         if GetFocus() == hwnd {
             DrawFocusRect(dc, &r);
@@ -482,9 +485,9 @@ unsafe extern "system" fn switch_proc(
     }
 }
 
-pub(crate) fn dark_title(hwnd: HWND) {
+pub(crate) fn light_title(hwnd: HWND) {
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-    let enable = 1i32;
+    let enable = 0i32;
     unsafe {
         DwmSetWindowAttribute(
             hwnd,

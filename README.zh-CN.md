@@ -1,6 +1,6 @@
 # AgentMochi 麻薯
 
-[English](README.md) · [产品需求](docs/README.md) · [构建与测试](docs/build.md) · [开发进度](openspec/changes/add-agentmochi-windows-mvp/tasks.md)
+[English](README.md) · [产品需求](docs/README.md) · [构建与测试](docs/build.md) · [开发进度](openspec/changes/add-agentmochi-windows-mvp/tasks.md) · [原生界面预览](docs/reviews/native-ui/README.md)
 
 AgentMochi 是 Windows x64 上的 AI 额度工具。双击 `agentmochi.exe` 打开仪表盘，或运行 `agentmochi tray` 静默启动[托盘](docs/tray.md)。支持悬停查看[额度摘要](docs/summary.md)、左键打开仪表盘并进入[账号明细](docs/panel.md)、右键刷新指定账号，以及从托盘或摘要打开[设置与账号管理](docs/settings.md)。确认一次刷新不会启用后台采集。
 

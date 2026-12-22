@@ -22,6 +22,8 @@ mod lifecycle;
 #[cfg(windows)]
 mod menu;
 #[cfg(windows)]
+mod native;
+#[cfg(windows)]
 mod overlay;
 #[cfg(windows)]
 mod settings_window;

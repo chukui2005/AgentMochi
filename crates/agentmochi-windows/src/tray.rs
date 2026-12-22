@@ -60,7 +60,7 @@ const WINDOW_TITLE: &str = "AgentMochi Tray";
 /// `Local\` 命名空间按登录会话隔离。
 const INSTANCE_MUTEX: &str = r"Local\AgentMochi.Tray";
 const TRAY_ICON_ID: u32 = 1;
-const CALLBACK_MESSAGE: u32 = WM_APP + 1;
+pub(crate) const CALLBACK_MESSAGE: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
 const RETRY_INTERVAL_MS: u32 = 500;
 const MAX_SHELL_ATTEMPTS: u32 = 20;
@@ -259,10 +259,14 @@ pub fn run(
             {
                 use windows_sys::Win32::UI::{
                     Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_SHIFT},
-                    WindowsAndMessaging::{GetNextDlgTabItem, GetParent},
+                    WindowsAndMessaging::{
+                        GWL_STYLE, GetNextDlgTabItem, GetParent, GetWindowLongW, WS_CHILD,
+                    },
                 };
                 let parent = GetParent(msg.hwnd);
-                if !parent.is_null() {
+                // GetParent returns the owner for a popup. Its own Tab handler
+                // must receive the key; only dialog children participate here.
+                if !parent.is_null() && GetWindowLongW(msg.hwnd, GWL_STYLE) as u32 & WS_CHILD != 0 {
                     let next = GetNextDlgTabItem(
                         parent,
                         msg.hwnd,
@@ -541,11 +545,7 @@ fn refresh_summary(runtime: &TrayRuntime) {
     };
     let ball = panel.preferences.mode == agentmochi_core::summary::SummaryMode::Ball
         && panel.preferences.visible;
-    let summary = if ball {
-        Default::default()
-    } else {
-        panel.summary.clone()
-    };
+    let summary = panel.summary.clone();
     // 克隆窗口引用后释放借用，避免 Win32 调用期间仍持有 RefCell 借用。
     let window = runtime.overlay.borrow().clone();
     let hint = match window.as_ref() {
@@ -569,7 +569,7 @@ fn refresh_summary(runtime: &TrayRuntime) {
     if !ui_events.is_empty() {
         handle_ui_events(runtime, &settings, ui_events);
     }
-    set_tray_hint(runtime, hint);
+    set_tray_hint(runtime, hint && !ball);
     update_ball(runtime, ball.then_some(&panel));
 }
 
@@ -847,6 +847,25 @@ fn update_ball(runtime: &TrayRuntime, panel: Option<&Panel>) {
         (cell, tip)
     });
     if *runtime.ball_state.borrow() == state {
+        return;
+    }
+    // A countdown or alias can change without changing any icon pixels.
+    let cached = runtime.ball_icon.get();
+    let same_pixels =
+        |cell: &Option<agentmochi_core::summary::Cell>| cell.as_ref().map(|v| (v.percent, v.tone));
+    if let Some((cell, tip)) = &state
+        && !cached.is_null()
+        && runtime
+            .ball_state
+            .borrow()
+            .as_ref()
+            .is_some_and(|(old, _)| same_pixels(old) == same_pixels(cell))
+    {
+        let mut data = unsafe { notify_data(runtime.hwnd, cached, tip) };
+        data.uFlags = NIF_TIP;
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0 {
+            runtime.ball_state.replace(state);
+        }
         return;
     }
     let (handle, tip) = if let Some((cell, tip)) = &state {

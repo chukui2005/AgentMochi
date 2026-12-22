@@ -296,6 +296,42 @@ pub fn layout_for_mode(
         return None;
     }
     let dpi = normalize_dpi(dpi);
+    if mode == SummaryMode::Ball {
+        // Stay on the work-area side of the taskbar, never on Explorer controls.
+        let mut work = work;
+        match edge {
+            Edge::Bottom => work.bottom = work.bottom.min(monitor.bottom - thickness),
+            Edge::Top => work.top = work.top.max(monitor.top + thickness),
+            Edge::Left => work.left = work.left.max(monitor.left + thickness),
+            Edge::Right => work.right = work.right.min(monitor.right - thickness),
+        }
+        let size = scale(36, dpi);
+        let gap = scale(8, dpi);
+        let x = if edge == Edge::Left {
+            work.left + gap
+        } else {
+            work.right - size - gap
+        };
+        let y = if edge == Edge::Top {
+            work.top + gap
+        } else {
+            work.bottom - size - gap
+        };
+        let card = Rect::new(x, y, x + size, y + size);
+        if !work.contains(card) || !monitor.contains(card) || summary.cells.len() != 1 {
+            return None;
+        }
+        return Some(Layout {
+            window: card,
+            cells: vec![CellBox {
+                card,
+                mark: card,
+                text: card,
+                bar: None,
+            }],
+            folded: None,
+        });
+    }
     let quiet_dot = mode == SummaryMode::Quiet
         && summary.cells.len() == 1
         && summary.cells[0].mark == QUIET_DOT_MARK;
@@ -709,6 +745,24 @@ fn place(summary: &Summary, mode: SummaryMode, dpi: u32) -> Placement {
         return Placement::Unavailable;
     };
     let thickness = taskbar_thickness(taskbar, edge);
+    if mode == SummaryMode::Ball
+        && (thickness < scale(16, dpi)
+            || !monitor.monitor.contains(taskbar)
+            || unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(FindWindowW(
+                    wide("AgentMochiDashboard").as_ptr(),
+                    null(),
+                )) != 0
+            }
+            || !unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(FindWindowW(
+                    wide("Shell_TrayWnd").as_ptr(),
+                    null(),
+                )) != 0
+            })
+    {
+        return Placement::Hide;
+    }
     match layout_for_mode(
         summary,
         mode,
@@ -929,7 +983,8 @@ impl Overlay {
         let dpi = self.dpi();
         let mode = panel.preferences.mode;
         let placement = place(summary, mode, dpi);
-        let mode_changed = self.shared.state.borrow().mode != mode;
+        let previous_mode = self.shared.state.borrow().mode;
+        let mode_changed = previous_mode != mode;
         // 悬停期间冻结整份快照与位置：不换格也不换账号，避免与原布局和提示错位。
         // 隐藏、全屏或找不到安全位置优先，仍按常规路径清空悬停并隐藏。
         if matches!(placement, Placement::Show(..)) && self.frozen() && !mode_changed {
@@ -1015,6 +1070,20 @@ impl Overlay {
         if mode_changed {
             self.hide_tooltip();
         }
+        if mode_changed && (previous_mode == SummaryMode::Ball || mode == SummaryMode::Ball) {
+            // Switching from colour-key transparency to per-pixel alpha requires resetting WS_EX_LAYERED.
+            unsafe {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    GWL_EXSTYLE, GetWindowLongW, SetWindowLongW,
+                };
+                let style = GetWindowLongW(self.hwnd, GWL_EXSTYLE);
+                SetWindowLongW(self.hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED as i32));
+                SetWindowLongW(self.hwnd, GWL_EXSTYLE, style);
+                if mode != SummaryMode::Ball {
+                    SetLayeredWindowAttributes(self.hwnd, KEY_COLOR, 255, LWA_COLORKEY);
+                }
+            }
+        }
         if start_fade {
             unsafe {
                 if SetTimer(self.hwnd, FADE_TIMER_ID, FADE_STEP_MS, None) == 0 {
@@ -1046,10 +1115,21 @@ impl Overlay {
                         return true;
                     }
                 }
+                if mode == SummaryMode::Ball
+                    && (reposition || repaint || visibility_changed || mode_changed)
+                {
+                    let side = layout.window.width();
+                    if !crate::icon::orb(summary.cells.first(), side as u32).is_ok_and(|pixels| {
+                        crate::character_window::present_orb(self.hwnd, side, &pixels)
+                    }) {
+                        self.hide();
+                        return true;
+                    }
+                }
                 if visibility_changed {
                     unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
                 }
-                if repaint || reposition {
+                if mode != SummaryMode::Ball && (repaint || reposition) {
                     unsafe { InvalidateRect(self.hwnd, null(), 0) };
                 }
                 false
@@ -1802,6 +1882,18 @@ unsafe extern "system" fn wnd_proc(
             clear_hover(&shared);
             0
         }
+        WM_LBUTTONUP | WM_RBUTTONUP if shared.state.borrow().mode == SummaryMode::Ball => {
+            unsafe {
+                PostMessageW(
+                    shared.tray_hwnd,
+                    crate::tray::CALLBACK_MESSAGE,
+                    1,
+                    msg as isize,
+                );
+            }
+            0
+        }
+        WM_LBUTTONDOWN if shared.state.borrow().mode == SummaryMode::Ball => 0,
         WM_LBUTTONDOWN => {
             unsafe { handle_left_down(hwnd, &shared, lparam) };
             0
@@ -1859,6 +1951,10 @@ unsafe fn paint(hwnd: HWND, state: &State) {
         unsafe { EndPaint(hwnd, &ps) };
         return;
     };
+    if state.mode == SummaryMode::Ball {
+        unsafe { EndPaint(hwnd, &ps) };
+        return;
+    }
     let origin = layout.window;
     let client = Rect::new(0, 0, origin.width(), origin.height());
     let dpi = state.dpi;
@@ -2177,6 +2273,42 @@ mod tests {
         layout(summary, dpi, monitor(), work(), edge, TASKBAR)
     }
 
+    #[test]
+    fn quota_orb_respects_work_area_and_scaled_hit_targets() {
+        let s = summary(vec![cell("DS", "45%", Some(45), Tone::Green)], 0);
+        for dpi in [96, 120, 144, 192] {
+            for edge in [Edge::Bottom, Edge::Left, Edge::Right, Edge::Top] {
+                let l = layout_for_mode(
+                    &s,
+                    SummaryMode::Ball,
+                    dpi,
+                    monitor(),
+                    monitor(),
+                    edge,
+                    TASKBAR,
+                )
+                .unwrap();
+                assert_eq!(l.window.width(), scale(36, dpi));
+                assert_eq!(hit_test(&l, 10, 10), Hit::Cell(0));
+                assert!(monitor().contains(l.window));
+                if edge == Edge::Bottom {
+                    assert!(l.window.bottom <= monitor().bottom - TASKBAR)
+                }
+            }
+        }
+        assert!(
+            layout_for_mode(
+                &s,
+                SummaryMode::Ball,
+                96,
+                monitor(),
+                Rect::new(0, 0, 10, 10),
+                Edge::Bottom,
+                TASKBAR
+            )
+            .is_none()
+        );
+    }
     #[test]
     fn layout_hugs_bottom_work_area_edge_and_orders_cells() {
         let s = summary(

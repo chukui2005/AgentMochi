@@ -236,7 +236,7 @@ impl Details {
             return None;
         }
         let list = child(hwnd, "LISTBOX", "", ID_LIST, listbox_style(), 0);
-        crate::settings_window::style::dark_title(hwnd);
+        crate::settings_window::style::light_title(hwnd);
         let body = child(hwnd, "EDIT", "", ID_BODY, body_style(), 0);
         let refresh = child(hwnd, "BUTTON", REFRESH_LABEL, ID_REFRESH, button_style(), 0);
         let same_provider = child(
@@ -404,7 +404,11 @@ fn listbox_style() -> u32 {
 }
 
 fn body_style() -> u32 {
-    WS_CHILD | WS_VISIBLE | WS_VSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32
+    WS_CHILD
+        | WS_VISIBLE
+        | WS_TABSTOP
+        | WS_VSCROLL
+        | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32
 }
 
 fn button_style() -> u32 {
@@ -784,7 +788,7 @@ unsafe extern "system" fn wnd_proc(
     };
     match msg {
         WM_ERASEBKGND => 1,
-        WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX => colors(wparam as HDC, SURFACE, 0xf9f4ed),
+        WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX => colors(wparam as HDC, SURFACE, 0x3b2520),
         WM_DRAWITEM if lparam != 0 => {
             let item = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
             if item.CtlID == ID_LIST as u32 {
@@ -794,7 +798,7 @@ unsafe extern "system" fn wnd_proc(
                 let on = item.itemState & ODS_SELECTED != 0;
                 fill(item.hDC, r, SURFACE);
                 if on {
-                    rounded(item.hDC, r, scale(14, dpi), 0x494331);
+                    rounded(item.hDC, r, scale(14, dpi), 0xf9dfde);
                 }
                 if let Ok(state) = shared.state.try_borrow()
                     && let Some(label) = state.listed_labels.get(item.itemID as usize)
@@ -808,8 +812,13 @@ unsafe extern "system" fn wnd_proc(
                         label,
                         scale(14, dpi),
                         500,
-                        if on { 0xcde665 } else { 0xf9f4ed },
+                        if on { 0xda5668 } else { 0x3b2520 },
                     );
+                }
+                if item.itemState & windows_sys::Win32::UI::Controls::ODS_FOCUS != 0 {
+                    unsafe {
+                        windows_sys::Win32::Graphics::Gdi::DrawFocusRect(item.hDC, &r);
+                    }
                 }
                 return 1;
             }
@@ -851,7 +860,7 @@ unsafe extern "system" fn wnd_proc(
                 },
                 px(21),
                 600,
-                0xf9f4ed,
+                0x3b2520,
             );
             for b in [c.list, c.body] {
                 rounded(
@@ -969,6 +978,7 @@ mod tests {
         let body = body_style();
         assert_ne!(body & (ES_MULTILINE as u32), 0);
         assert_ne!(body & (ES_READONLY as u32), 0);
+        assert_ne!(body & WS_TABSTOP, 0);
         assert_ne!(body & (ES_AUTOVSCROLL as u32), 0);
 
         assert_ne!(body & WS_VSCROLL, 0);

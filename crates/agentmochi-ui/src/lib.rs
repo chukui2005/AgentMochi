@@ -37,7 +37,7 @@ impl Series {
             .ok()
             .filter(|v| v.is_finite())
     }
-    fn title(&self, en: bool) -> String {
+    pub fn title(&self, en: bool) -> String {
         match (self.label.as_str(), en) {
             ("Balance", false) => "可用余额".into(),
             ("Credits", false) => "积分".into(),
@@ -52,7 +52,7 @@ impl Series {
     }
 }
 impl Board {
-    fn resets(&self, at: i64) -> Vec<(i64, &Entry, &Series)> {
+    pub fn resets(&self, at: i64) -> Vec<(i64, &Entry, &Series)> {
         let mut events = vec![];
         for e in &self.entries {
             for s in &e.series {
@@ -68,7 +68,7 @@ impl Board {
 pub fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
-fn time(t: i64) -> String {
+pub fn time(t: i64) -> String {
     local_time(t, &Local)
 }
 fn local_time<T: chrono::TimeZone>(t: i64, zone: &T) -> String
@@ -233,7 +233,7 @@ fn area(p: &Painter, points: &[Pos2], color: C) {
     p.add(Shape::mesh(mesh));
 }
 
-fn range(points: &[(i64, f64)]) -> (f64, f64) {
+pub fn range(points: &[(i64, f64)]) -> (f64, f64) {
     points
         .iter()
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), (_, v)| {

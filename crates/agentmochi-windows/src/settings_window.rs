@@ -502,7 +502,7 @@ impl SettingsWindow {
         if hwnd.is_null() {
             return None;
         }
-        style::dark_title(hwnd);
+        style::light_title(hwnd);
         let labels = labels(Language::ZhCn);
         let mut client: RECT = unsafe { std::mem::zeroed() };
         if unsafe { GetClientRect(hwnd, &mut client) } == 0 {

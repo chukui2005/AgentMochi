@@ -1,4 +1,6 @@
-//! One short-lived egui popup on the tray thread. Only the loader touches disk.
+//! One short-lived native popup on the tray thread. Only the loader touches disk.
+mod transition;
+mod view;
 use crate::{
     interact::{Request, View},
     overlay,
@@ -23,7 +25,13 @@ use windows_sys::Win32::{
 struct Popup {
     tray: HWND,
     requests: Rc<RefCell<Vec<Request>>>,
-    ui: Dashboard,
+    board: Option<Board>,
+    fallback: Option<Dashboard>,
+    id: Option<u64>,
+    en: bool,
+    view: view::ViewState,
+    previous: Vec<u8>,
+    transition: Option<transition::Transition>,
     rx: Receiver<Board>,
     _cancel: mpsc::Sender<()>,
     scale: f32,
@@ -103,12 +111,18 @@ pub fn show(
             DestroyWindow(hwnd);
             return false;
         }
-        let ui = Dashboard::new(id, en);
+
         STATE.with(|s| {
             s.replace(Some(Popup {
                 tray,
                 requests,
-                ui,
+                view: view::ViewState::new(id, en),
+                previous: vec![],
+                transition: None,
+                fallback: None,
+                board: None,
+                id,
+                en,
                 rx,
                 _cancel: cancel,
                 scale,
@@ -139,6 +153,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_KEYDOWN if wp == 27 => {
                 DestroyWindow(hwnd);
             }
+            WM_KEYDOWN if matches!(wp, 9 | 13 | 32 | 37 | 39) => {
+                STATE.with(|s| {
+                    if let Some(p) = s.borrow_mut().as_mut() {
+                        p.view.key(
+                            wp,
+                            windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(16) < 0,
+                        )
+                    }
+                });
+                InvalidateRect(hwnd, null_mut(), 0);
+            }
             WM_ACTIVATE if wp & 65535 == 0 => {
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
             }
@@ -150,11 +175,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     };
 
                     match p.rx.try_recv() {
-                        Ok(data) => p.ui.board = Some(data),
-                        Err(mpsc::TryRecvError::Disconnected) => {
-                            p.ui.board = Some(Board::default())
-                        }
-                        _ => return p.ui.board.is_some(),
+                        Ok(data) => p.board = Some(data),
+                        Err(mpsc::TryRecvError::Disconnected) => p.board = Some(Board::default()),
+                        _ => return p.board.is_some(),
                     }
                     true
                 });
@@ -170,7 +193,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 // WM_MOUSELEAVE
                 STATE.with(|s| {
                     if let Some(p) = s.borrow_mut().as_mut() {
-                        p.ui.events.push(Event::PointerGone);
+                        p.view.pointer = None;
+                        if let Some(ui) = p.fallback.as_mut() {
+                            ui.events.push(Event::PointerGone);
+                        }
                     }
                 });
                 InvalidateRect(hwnd, null_mut(), 0);
@@ -193,14 +219,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             lp as i16 as f32 / p.scale,
                             (lp >> 16) as i16 as f32 / p.scale,
                         );
-                        p.ui.events.push(Event::PointerMoved(pos));
-                        if msg != WM_MOUSEMOVE {
-                            p.ui.events.push(Event::PointerButton {
-                                pos,
-                                button: PointerButton::Primary,
-                                pressed: msg == WM_LBUTTONDOWN,
-                                modifiers: Modifiers::NONE,
-                            });
+                        p.view.pointer = Some([pos.x, pos.y]);
+                        p.view.mouse(msg, [pos.x, pos.y]);
+                        if let Some(ui) = p.fallback.as_mut() {
+                            ui.events.push(Event::PointerMoved(pos));
+                            if msg != WM_MOUSEMOVE {
+                                ui.events.push(Event::PointerButton {
+                                    pos,
+                                    button: PointerButton::Primary,
+                                    pressed: msg == WM_LBUTTONDOWN,
+                                    modifiers: Modifiers::NONE,
+                                });
+                            }
                         }
                     }
                 });
@@ -218,7 +248,24 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 STATE.with(|s| {
                     if let Some(p) = s.borrow_mut().as_mut() {
                         let (w, h) = (p.w, p.h);
-                        let action = p.ui.frame(w as usize, h as usize, p.scale);
+                        let animate = p.view.changing()
+                            && !p.previous.is_empty()
+                            && transition::Transition::enabled();
+                        let frame = p.view.render(p.board.as_ref(), w as u32, h as u32, p.scale);
+                        let (action, pixels) = match &frame {
+                            Ok((action, bytes)) => {
+                                p.fallback = None;
+                                (*action, bytes.as_ptr())
+                            }
+                            Err(_) => {
+                                let ui =
+                                    p.fallback.get_or_insert_with(|| Dashboard::new(p.id, p.en));
+                                ui.board = p.board.take();
+                                let action = ui.frame(w as usize, h as usize, p.scale);
+                                p.board = ui.board.take();
+                                (action, ui.pixels.as_ptr().cast::<u8>())
+                            }
+                        };
                         let bmi = BITMAPINFO {
                             bmiHeader: BITMAPINFOHEADER {
                                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -240,10 +287,25 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             0,
                             0,
                             h as u32,
-                            p.ui.pixels.as_ptr().cast(),
+                            pixels.cast(),
                             &bmi,
                             DIB_RGB_COLORS,
                         );
+                        if let Ok((_, bytes)) = frame {
+                            if animate {
+                                if p.transition.is_none() {
+                                    p.transition = transition::Transition::new(hwnd).ok();
+                                }
+                                if p.transition.as_ref().is_some_and(|fx| {
+                                    fx.fade(w as u32, h as u32, &p.previous).is_err()
+                                }) {
+                                    p.transition = None;
+                                }
+                            }
+                            p.previous = bytes;
+                        } else {
+                            p.previous.clear()
+                        }
                         if action != Action::None {
                             PostMessageW(hwnd, WM_CLOSE, 0, 0);
                         }

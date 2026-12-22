@@ -282,6 +282,35 @@ fn in_rounded_rect(
     dx * dx + dy * dy <= r * r
 }
 
+pub(crate) fn present_orb(hwnd: HWND, side: i32, pixels: &[u8]) -> bool {
+    if !(1..=512).contains(&side) || pixels.len() != 4 * (side * side) as usize {
+        return false;
+    }
+    let Some(mut s) = Surface::create(side, side) else {
+        return false;
+    };
+    s.pixels_mut(pixels.len()).copy_from_slice(pixels);
+    let size = windows_sys::Win32::Foundation::SIZE { cx: side, cy: side };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    unsafe {
+        UpdateLayeredWindow(
+            hwnd,
+            null_mut(),
+            null(),
+            &size,
+            s.hdc,
+            &POINT { x: 0, y: 0 },
+            0,
+            &blend,
+            ULW_ALPHA,
+        ) != 0
+    }
+}
 struct Surface {
     hdc: HDC,
     bitmap: *mut c_void,

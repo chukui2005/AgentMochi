@@ -1,4 +1,4 @@
-//! Tray glyphs, supersampled in premultiplied BGRA.
+//! Direct2D quota glyphs with a supersampled GDI fallback. Both output premultiplied BGRA.
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::*;
 pub const ICON_SIZE: usize = 32;
@@ -73,7 +73,7 @@ fn digits(n: u8) -> Vec<u8> {
 pub fn render_bgra() -> Vec<u8> {
     ball(None)
 }
-pub fn ball(cell: Option<&agentmochi_core::summary::Cell>) -> Vec<u8> {
+fn fallback(cell: Option<&agentmochi_core::summary::Cell>) -> Vec<u8> {
     use agentmochi_core::summary::Tone;
     let pct = cell.and_then(|c| c.percent).map(|n| n.min(100));
     let color = match cell.map(|v| v.tone) {
@@ -187,5 +187,72 @@ mod tests {
                 .any(|p| (1..255).contains(&p[3]))
         );
         assert_ne!(pixel_at(&pixels, 13, 16), pixel_at(&pixels, 16, 16));
+    }
+}
+pub fn ball(cell: Option<&agentmochi_core::summary::Cell>) -> Vec<u8> {
+    orb(cell, ICON_SIZE as u32).unwrap_or_else(|_| fallback(cell))
+}
+pub(crate) fn orb(
+    cell: Option<&agentmochi_core::summary::Cell>,
+    size: u32,
+) -> windows::core::Result<Vec<u8>> {
+    use agentmochi_core::summary::Tone;
+    let pct = cell.and_then(|c| c.percent).map(|n| n.min(100));
+    let (top, base) = match cell.map(|c| c.tone) {
+        Some(Tone::Red) => (0xee526d, 0xaf1247),
+        Some(Tone::Yellow) => (0xe48a23, 0xa94a09),
+        Some(Tone::Gray) => (0x818da8, 0x48536d),
+        _ => (0x8676fa, 0x4933c7),
+    };
+    crate::native::paint(size, size, size as f32 / 32., |c| {
+        c.gradient([0., 0., 32., 32.], 16., 0xdadfff, top)?;
+        let inner = [1.3, 1.3, 29.4, 29.4];
+        c.gradient(inner, 14.7, 0x465177, 0x1e2545)?;
+        if let Some(n) = pct {
+            let h = 29.4 * n as f32 / 100.;
+            if n > 0 {
+                c.clip([0., 30.7 - h, 32., h], || {
+                    c.gradient(inner, 14.7, top, base)
+                })?;
+            }
+            c.text(
+                [0., -0.7, 32., 32.],
+                n.to_string(),
+                if n == 100 { 14. } else { 20. },
+                0xffffff,
+                0,
+                true,
+            )?;
+        } else {
+            c.gradient(inner, 14.7, top, base)?;
+            for x in [10., 18.] {
+                c.fill([x, 11., 4., 10.], 2., 0xffffff)
+            }
+        }
+        Ok(())
+    })
+}
+#[cfg(test)]
+#[test]
+fn native_levels() {
+    use agentmochi_core::summary::{Cell, Tone};
+    let mut prev = vec![];
+    let mut samples = vec![];
+    for tone in [Tone::Green, Tone::Yellow, Tone::Red, Tone::Gray] {
+        for percent in [None, Some(0), Some(8), Some(50), Some(76), Some(100)] {
+            let cell = Cell {
+                mark: String::new(),
+                text: String::new(),
+                tone,
+                percent,
+            };
+            let p = orb(Some(&cell), 32).unwrap();
+            assert_ne!(prev, p);
+            prev = p.clone();
+            samples.extend(p);
+        }
+    }
+    if let Some(path) = std::env::var_os("MOCHI_TEST_SWATCHES") {
+        std::fs::write(path, samples).unwrap()
     }
 }

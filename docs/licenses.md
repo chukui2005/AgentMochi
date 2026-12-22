@@ -2,6 +2,10 @@
 
 工作区五个包均为 Apache-2.0。0.0.1 无第三方 Cargo 依赖。Rust 工具链与系统 SDK 由构建环境提供。
 
+## Windows 原生界面
+
+根据 Cargo.lock，新增 windows 0.62.2、windows-numerics 0.3.1、windows-collections 0.3.2、windows-future 0.3.2、windows-threading 0.2.1，均声明 MIT OR Apache-2.0。
+
 ## 0.0.7 Windows x64
 
 按 Cargo.lock 和 cargo metadata 的 Windows MSVC 解析结果列出直接与传递依赖，包含构建依赖。以下为各包声明的许可表达式。

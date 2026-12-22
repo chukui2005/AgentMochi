@@ -116,7 +116,18 @@ def preview(base):
             USER.PostMessageW(dashboard, 0x10, 0, 0)
             time.sleep(0.5)
             USER.PostMessageW(host, 0x8001, 1, 0x202)  # tray left button up
-            wait_for(proc, "AgentMochiDashboard")
+            dashboard = wait_for(proc, "AgentMochiDashboard")
+            time.sleep(1.4)
+            # Tab to the timeline, then settings. No mouse position or screen DPI assumptions.
+            for key in (9, 9, 13):
+                USER.PostMessageW(dashboard, 0x100, key, 0)
+                time.sleep(0.15)
+            settings = wait_for(proc, "AgentMochiSettings")
+            for page, control in enumerate((10, 31, 6, 26)):
+                USER.SendMessageW(USER.GetDlgItem(settings, 50 + page), 0xF5, 0, 0)
+                if not USER.IsWindowVisible(USER.GetDlgItem(settings, control)):
+                    raise RuntimeError(f"设置页面 {page + 1} 的控件不可见")
+            USER.PostMessageW(settings, 0x10, 0, 0)
         else:
             input("当前为虚构账号预览。按回车关闭演示并清理临时数据。")
     finally:
