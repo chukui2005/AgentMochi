@@ -1,62 +1,44 @@
-# AgentMochi · 麻薯｜Windows 版产品需求
+# AgentMochi 文档 · Documentation
 
-**评审稿 · 0.1.0**　[版本路线图](../ROADMAP.md) · [系统托盘](tray.md) · [任务栏摘要](summary.md) · [账号明细](panel.md) · [设置与账号](settings.md) · [后台采集与历史](monitor.md) · [风险与提醒](alerts.md) · [精灵](characters.md) · [换肤指南](skins.md) · [Copilot 接入](copilot.md) · [原始简报](agentmochi-requirements.md) · [提案](../openspec/changes/add-agentmochi-windows-mvp/proposal.md) · [设计](../openspec/changes/add-agentmochi-windows-mvp/design.md) · [开发任务](../openspec/changes/add-agentmochi-windows-mvp/tasks.md) · [接入核验](providers.md) · [发布验收](acceptance.md)
+[中文首页](../README.zh-CN.md) · [English home](../README.md) · [Quick start in English](getting-started.md) · [Windows x64 downloads](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.20)
 
-**接入调研更新（2026-12-16）**　[九家官网与开源实现对照](provider-research.md)记录了可用来源和验证顺序。硅基流动中国站旧接口已停服，Cursor 个人额度来源待确认。原稿的接入路径和排期需结合调研结果评估。
+**v0.0.20 为开发预发布。** 第一次使用请看[图文上手指南](getting-started.zh-CN.md)。这里把当前操作说明、提供商核验、版本记录和早期设计分开，便于按问题查找。
 
-## 精灵提醒
+## 使用 AgentMochi
 
-“麻薯”是 AgentMochi 的中文昵称。额度提醒采用社区常见的模型娘化表达，角色按需绑定。优先采用项目负责人认可、有社区二创参考的模型形象。缺少对应参考时保留服务标识和文字提醒，不为凑齐服务数量自创角色。用户从造型认出是哪家服务，从动作判断发生了什么，再从文字核对账号和额度。角色为非官方形象。只有额度首次进入预警或风险升级时，才在屏幕右下角的可用工作区显示对应精灵，避开任务栏。播放一次，5 秒内淡出并完全隐藏，不抢焦点，不保留静帧或待机循环。首次采样仅建立基线，连续同级读数、恢复和普通查询异常均不弹角色。详见[角色设计与素材边界](ai-characters.md)。
+| 我想做什么 | 对应说明 |
+| --- | --- |
+| 安装、校验下载文件、更新或回退 | [首次使用](getting-started.zh-CN.md) · [分发与校验](releases/distribution.md) |
+| 添加第一个账号、测试连接、开启后台查询 | [连接服务](getting-started.zh-CN.md#连接服务) · [设置与账号管理](settings.md) · [后台采集与历史](monitor.md) |
+| 看懂任务栏图标、开启登录自启 | [任务栏用量环和多格模式](summary.md) · [托盘、自动隐藏与自启](tray.md) |
+| 看趋势、核对账号、处理提醒 | [账号详情](panel.md) · [风险与提醒](alerts.md) · [订阅和隐私模式](releases/v0.0.18.md) |
+| 统计 Token、查看服务状态 | [导入日报](getting-started.zh-CN.md#查看每日-token-用量) · [统计口径与格式](releases/v0.0.19.md) |
+| 管理本机数据和素材 | [配置与凭据](local-data.md) · [精灵提醒](characters.md) · [本地皮肤](skins.md) |
 
-## 产品判断
+## 服务来源与限制
 
-值得做。最有价值的时刻是开发者准备开始一次长任务，想知道当前账号的额度能否撑到下次重置。把短周期、周额度和 API 余额放在一起有用，前提是用户知道读数属于哪个账号、何时更新、为什么告急。
+[九家服务核验表](providers.md)区分已实现的查询路径、真实账号对账和仍无可信来源的服务。中转站与导入的用量报告单独统计。以下为技术说明，图形界面操作请先看[连接服务](getting-started.zh-CN.md#连接服务)。
 
-**建议先验证一条完整体验。** 用一个订阅账号和一个余额账号做原型，先跑通采集、任务栏摘要常显、告急、查看原因和恢复。再用九家真实账号验证覆盖面。这样能提前发现任务栏空间、信息误读和动画打扰问题。九家稳定版目标保持不变。
+- [Claude Code 状态栏桥接和 Codex](quota.md) · [GitHub Copilot](copilot.md)
+- [DeepSeek、Kimi、OpenRouter](balance.md) · [智谱 GLM 与 CLI](cli.md)
+- [New API、One API、Sub2API 和自定义站点](releases/v0.0.17.md) · [接口调研记录](provider-research.md)
 
-## 一次典型使用
+## 版本与验收 · Releases
 
-1. 开发者添加工作订阅与个人 API 账号，在授权前看到数据来源与访问范围。首次刷新失败时看到原因和重试入口。
-2. 工作账号短周期剩 62%，周额度剩 18%。任务栏显示周额度 18%。悬停可见两个窗口及重置时间。
-3. 个人 API 余额从 ¥12 跌至 ¥4，越过用户设置的 ¥5 警告线。此时两个账号都在告急，首格显示“2 个告急”。只有本次越过阈值的账号触发对应的精灵提醒。
-4. 点击展开后，用户看到两条不同原因。用户可以查看备用账号、去服务方处理或静音。切换查看不会改变编程工具实际使用的账号。
-5. 充值到账后，余额告警解除，周额度仍保留。等新样本证实周额度也恢复后，任务栏回到原顺序。
+| 版本 | 变化 | 验收范围 |
+| --- | --- | --- |
+| [v0.0.20](releases/v0.0.20.md) | 安装、更新与回退 · Setup and updates | 当前用户安装与便携包，干净系统验收待完成 |
+| [v0.0.19](releases/v0.0.19.md) | Token 统计与服务状态 · Usage reports | 本地日报、单次站点查询和状态页入口 |
+| [v0.0.18](releases/v0.0.18.md) | 用量节奏、订阅与隐私 · Pace, plans and privacy | 本机订阅记录，按币种核算 |
+| [v0.0.17](releases/v0.0.17.md) | 中转站与自定义查询 · Relays | 对指定站点手动发起只读查询 |
+| [v0.0.16](releases/v0.0.16.md) | 连接与授权 · Connections | 本机识别、单次测试、独立后台授权 |
 
-## 评审结论与建议
+这五版均为开发预发布。覆盖预览版需要至少 7 家真实账号通过，稳定版要求 9 家全部通过，并完成联合验收与契约冻结。已发布版本、下一步计划和测试证据分别见[版本记录](../CHANGELOG.md)、[路线图](../ROADMAP.md)和[发布验收表](acceptance.md)。
 
-| 议题 | 本稿采用的规则 | 依据 |
-|---|---|---|
-| 发布 | 7 家实测通过可发覆盖预览版，9 家通过才发 0.1.0 | 本次确认 |
-| 置顶冲突 | 默认告急优先，必要时临时替换，解除后恢复 | 本次确认 |
-| 账号切换 | 0.0.18 仅切换麻薯查看对象。外部配置写入单独评审 | 分析建议，避免误改计费账号和中断会话 |
-| 阈值 | 统一按剩余值，20% 和 5% 含边界。已用 90% 等价于剩余 10% | 分析建议，消除方向歧义 |
-| 预测 | 早于重置用完归紧急，仍显示真实剩余。过期值不参与计算 | 分析建议，解决原稿两级重复 |
-| 提醒与计数 | 首次采样只建立基线，告急按账号计，折叠按服务计 | 分析建议，减少启动打扰 |
-| 默认参数 | 刷新 3 分钟，超过两周期过期，预测观察 30 分钟，冷却 30 分钟 | 待通过试用校准 |
+## 开发与维护 · Development
 
-## 按用户问题查规格
+- [Windows 构建与测试](build.md) · [打包与更新清单](../packaging/README.md) · [第三方依赖](licenses.md) · [许可证](../LICENSE)
+- [界面规范](../DESIGN.md) · [OpenSpec 开发任务](../openspec/changes/add-agentmochi-windows-mvp/tasks.md) · [开发交接](agent/collaboration.md)
+- [产品评审稿](product-review.md) · [原始需求简报](agentmochi-requirements.md) · [角色设计与素材边界](ai-characters.md) · [历次评审记录](reviews/)
 
-| 用户问题 | 行为规格 | 原稿章节 |
-|---|---|---|
-| 哪个数字可信，失败后怎么办？ | [额度快照](../openspec/changes/add-agentmochi-windows-mvp/specs/quota-snapshots/spec.md) | 4.1、5.3 |
-| 密钥放在哪，换账号影响谁？ | [账号与隐私](../openspec/changes/add-agentmochi-windows-mvp/specs/account-privacy/spec.md) | 4.5、5.2 |
-| 哪家会出现在任务栏？ | [六种显示模式](../openspec/changes/add-agentmochi-windows-mvp/specs/taskbar-display/spec.md) | 4.2、4.3 |
-| 何时提醒，怎样避免打扰？ | [风险和精灵提醒](../openspec/changes/add-agentmochi-windows-mvp/specs/quota-alerts/spec.md) | 4.4、4.6 |
-| 如何查趋势、设参数、接脚本？ | [仪表盘和 CLI](../openspec/changes/add-agentmochi-windows-mvp/specs/usage-reporting/spec.md) | 4.3、4.7、4.8 |
-
-## 版本边界
-
-按[原稿 §7](agentmochi-requirements.md)逐个发布可运行的 0.0.x 增量，保留标签、CHANGELOG 与预发布记录。早期工程构建明确标注实际覆盖。0.1.0 冻结配置和 CLI 契约。0.1.x 优先修复适配问题。
-
-0.2.0 候选包括外部账号切换、故障转移、悬浮球、主题、热键和更多服务。0.3.0 再评估社区适配器 SDK。1.0 无固定日期。暂不做移动端、跨平台客户端、云同步、遥测或请求代理。
-
-竞品规模、名称可用性、接口支持和性能排名均未核实。首发前确认许可证、素材授权与分发渠道。公开宣传仅使用可复现数据。
-
-## 维护方式
-
-在 Git 仓库根目录执行。开发进度以本仓库的 OpenSpec 任务表为准。外部 docs 目录是迁移前的备份。
-
-```powershell
-openspec list --json
-openspec validate add-agentmochi-windows-mvp --strict
-```
+早期设计和历史截图用于解释当时的选择。当前公开包的入口、服务范围与素材以本版使用指南和发布说明为准。

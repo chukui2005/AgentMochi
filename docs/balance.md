@@ -1,6 +1,10 @@
 # 单账号余额查询（0.0.3）
 
-[返回需求导读](README.md) · [接口调研](provider-research.md) · [核验表](providers.md)
+[图形界面接入指南](getting-started.zh-CN.md#连接服务) · [连接与授权](settings.md) · [服务核验表](providers.md)
+
+以下是命令行和数据格式参考。日常添加账号和测试连接可直接在设置中完成。
+
+[接口调研](provider-research.md) · [核验表](providers.md)
 
 0.0.3 只做一件事：用户执行 `balance <id>`，在得知**服务与目标地址**并确认后，才解密该启用账号的本机 DPAPI 密钥，向固定的官方地址发起**一次** HTTPS GET。不轮询、不写历史、不做全量 `status`。
 

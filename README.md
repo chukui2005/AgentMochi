@@ -1,32 +1,80 @@
-# AgentMochi
+<p align="center">
+  <img src="docs/assets/readme/agentmochi.svg" width="72" height="72" alt="AgentMochi" />
+</p>
 
-**Windows x64 development pre-release** · [v0.0.20 downloads](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.20) · [Install and verify](docs/releases/distribution.md) · [Connection guide](docs/releases/v0.0.16.md)
+<h1 align="center">AgentMochi</h1>
 
-Choose per-user Setup or extract the portable ZIP into a separate folder. Exit the old tray instance before switching. **Settings → Updates** verifies signed releases and lets you opt into daily checks. Files only download on request. No Windows Authenticode certificate.
+<p align="center">
+  <strong>See how much AI quota you have left and when it resets, right on the Windows taskbar.</strong>
+</p>
 
-[Relay queries](docs/releases/v0.0.17.md) · [Usage pace, plans and privacy](docs/releases/v0.0.18.md) · [Token totals and service health](docs/releases/v0.0.19.md) · [What's new](docs/releases/v0.0.20.md)
+<p align="center">English · <a href="README.zh-CN.md">简体中文</a></p>
 
-In **Settings → Add account**, save a local account. Open **Connections** to verify the target or local executable and authorize one test. Background monitoring and **General → Start when I sign in** are separate opt-ins. Development packages use text marks and exclude external HD artwork.
+<p align="center">
+  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.20/AgentMochi-v0.0.20-windows-x64-setup.exe"><strong>Download for Windows x64</strong></a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.20/AgentMochi-v0.0.20-windows-x64.zip">Portable ZIP</a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.20">v0.0.20&nbsp;pre-release</a>
+  · <a href="docs/getting-started.md">Quick start</a>
+</p>
 
-[简体中文](README.zh-CN.md) · [Build](docs/build.md) · [OpenSpec tasks](openspec/changes/add-agentmochi-windows-mvp/tasks.md)
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="docs/assets/readme/dashboard-en.webp" />
+    <source media="(prefers-reduced-motion: no-preference)" srcset="docs/assets/readme/workflow-en.webp" />
+    <img src="docs/assets/readme/overview-en.webp" width="920" alt="Claude Code has 72% left in the five-hour window and 49% left this week. The dashboard plots remaining quota over time." />
+  </picture>
+</p>
 
-AgentMochi is a Windows x64 quota monitor. Double-click agentmochi.exe to open the dashboard or start the [tray](docs/tray.md) with `agentmochi tray`. Click the [quota ball](docs/summary.md) for trends and resets, then open [account details](docs/panel.md) for individual readings. Right-click for the tray menu. Open [settings and account management](docs/settings.md) from the tray or summary menu. Confirming a single refresh does not enable background monitoring.
+<p align="center">
+  <sub>Taskbar and dashboard with sample data · <a href="docs/assets/readme/workflow-en.webp">Watch the walkthrough</a> · <a href="docs/assets/readme/overview-en.webp">Still image</a></sub>
+</p>
 
-[Sprites](docs/ai-characters.md) appear briefly in the lower-right corner only when a quota alert starts or escalates. AgentMochi is independent of the providers.
+Before a long coding session, hover over the ring to check your limits. Click to switch between **Claude Code**, **OpenAI Codex** and **GitHub Copilot**, or check a **DeepSeek API** balance. AgentMochi is a Windows utility built in Rust with egui.
 
-The strip reads local data. To opt in to [background refresh and history](docs/monitor.md) for an existing account such as 7, confirm `agentmochi monitor enable 7` in a terminal. Run `agentmochi monitor disable 7` to revoke access. See the [roadmap](ROADMAP.md) for upcoming features.
+## Get your first reading
 
-0.0.12 adds [risk forecasts and alerts](docs/alerts.md) and per-service [sprites](docs/characters.md) with [local skins](docs/skins.md). Toast and sprite channels can be disabled independently.
+1. Quit any earlier tray instance. Run **Setup** (4.16 MiB) and open AgentMochi from Start, or extract the **ZIP** (5.44 MiB) and open `agentmochi.exe`.
+2. For English, open **设置 → 通用**, select **English** and save. Select **Add account**, pick a service and give it a local name, such as `Work`. Enter a key only for a key-based service.
+3. Open **Settings → Connections**. Check the destination or signed-in app, then authorize one test. Enable background monitoring separately where available.
 
-See [unified CLI commands and GLM Coding Plan usage](docs/cli.md). Use `agentmochi providers` to check coverage and `agentmochi status --json` to read local snapshots. See [Claude Code and Codex](docs/quota.md) for subscription setup. Run `agentmochi --help` for commands. Offline tests use simulated responses. Live account validation is pending.
+**Development pre-release.** The provider integrations have been tested with offline samples. [Live account checks](docs/providers.md) are at **0 of 9**. Windows may show an unknown publisher. Compare your download with [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.20/SHA256SUMS) using the [verification guide](docs/getting-started.md#verify-a-download).
 
-[Local data guide](docs/local-data.md) · [Balance queries](docs/balance.md)
+## What you can check
 
-Build with stable Rust (MSVC) and Visual Studio C++ Build Tools with the Windows SDK.
+| Source | Reading | How it updates |
+| --- | --- | --- |
+| Claude Code | Five-hour and weekly limits, reset times | Configure the `statusLine` bridge, then read local samples |
+| OpenAI Codex | Quota windows and available credits | One-time check with your signed-in `codex.exe` |
+| GitHub Copilot | Plan allowances and reset date | One-time check with a compatible `copilot-runtime.exe` |
+| DeepSeek · Kimi (Moonshot AI) | API balances by currency | Test a saved key or opt in to monitoring |
+| Zhipu GLM | Personal Coding Plan usage in China | Read the plan's reported units with a saved key |
+| OpenRouter | Key limit, with account credits queried separately | Key limit by default, account query via CLI |
+| New API · One API · Sub2API · Custom HTTPS | Relay balance or quota in the site's units | Review the destination and refresh manually |
+
+Cursor and SiliconFlow China support local entries only. [Connection instructions and limitations](docs/getting-started.md#connect-a-service)
+
+## Plan the next session
+
+- **Find the next reset.** The 24-hour timeline puts upcoming resets in local time. Compare quota spent with time elapsed in each window.
+- **Track token usage.** Import a `ccusage` daily JSON report for 7- and 30-day totals. Missing days and zero-use days stay distinct. [See a report](docs/assets/readme/usage-en.webp)
+- **Keep track of renewals.** Record monthly or yearly subscriptions, see costs by currency and get a reminder before renewal.
+- **Share your screen.** Privacy mode hides account names and amounts in the dashboard, taskbar and new alerts.
+
+## Control what runs
+
+**Settings → General → Start when I sign in** starts the tray app. Background queries and daily update checks each have their own permission. Windows DPAPI protects saved keys for your user account. Setup and ZIP share a local profile. Switching the displayed account leaves the provider's login and billing unchanged.
+
+Public builds use service initials. External HD sprite packs are separate. AgentMochi is an independent project with no affiliation to the listed providers.
+
+## Documentation and development
+
+[User guide](docs/getting-started.md) · [Install, update and roll back](docs/releases/distribution.md) · [Documentation index](docs/README.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md)
+
+On Windows x64 with the Rust stable MSVC toolchain, Visual Studio C++ Build Tools and the Windows SDK, run the following from the repository root.
 
 ```powershell
-cargo build --workspace --release --locked
+cargo build --release --workspace --locked --features agentmochi-windows/text-marks
 .\target\release\agentmochi.exe --version
 ```
 
-[Apache-2.0](LICENSE) · [Dependency licenses](docs/licenses.md)
+[Build and test](docs/build.md) · [Report a problem](https://github.com/chukui2005/AgentMochi/issues) · [Apache-2.0 license](LICENSE) · [Third-party notices](docs/licenses.md)

@@ -1,6 +1,21 @@
 # Windows 构建
 
-使用 Windows 10/11 x64，安装 Visual Studio Build Tools 的“使用 C++ 的桌面开发”和 Windows SDK。通过 rustup 安装 stable-x86_64-pc-windows-msvc 及 rustfmt、clippy。验证环境为 Rust 1.99.1。
+[文档目录](README.md) · [用户安装与校验](releases/distribution.md) · [打包说明](../packaging/README.md)
+
+## Build the public edition
+
+On Windows x64, install the stable Rust MSVC toolchain, Visual Studio C++ Build Tools and the Windows SDK. Run these commands in PowerShell from the repository root. The `text-marks` feature selects service initials. The build requires no account or external sprite files.
+
+```powershell
+cargo build --release --workspace --locked --features agentmochi-windows/text-marks
+.\target\release\agentmochi.exe --version
+```
+
+公开包使用服务缩写。运行 `.\target\release\agentmochi.exe` 打开主面板。要查看本地快照，可加 `status --json`。输出可能含有别名，反馈问题时先脱敏。
+
+## 本地检查与测试
+
+使用 Windows 10/11 x64，安装 Visual Studio Build Tools 的“使用 C++ 的桌面开发”和 Windows SDK。通过 rustup 安装 stable-x86_64-pc-windows-msvc 及 rustfmt、clippy。
 
 在仓库根目录打开 PowerShell。第一次下载依赖需要联网，无需提供服务账号。
 
@@ -12,4 +27,4 @@ cargo build --release --workspace --locked
 .\target\release\agentmochi.exe --version
 ```
 
-命令应依次成功，最后输出 AgentMochi 和 Cargo.toml 工作区版本号。CI 在 Windows 运行同一组检查。清洁构建可在全新的源码副本运行上述命令，避免复用 target 产物。
+最后一条命令应打印 AgentMochi 和工作区版本号。[Windows CI](../.github/workflows/windows.yml) 在干净的 runner 上执行格式、静态检查、测试和默认构建。发布时另行开启上方的 `text-marks` 功能。

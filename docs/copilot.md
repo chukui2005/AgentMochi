@@ -1,12 +1,16 @@
 # GitHub Copilot 额度读取（0.0.11）
 
-[返回需求导读](README.md) · [统一命令](cli.md) · [核验表](providers.md) · [调研复核](provider-research.md#github-copilot任务-210)
+[图形界面接入指南](getting-started.zh-CN.md#连接服务) · [连接与授权](settings.md) · [服务核验表](providers.md)
+
+以下是命令行和数据格式参考。日常添加账号和测试连接可直接在设置中完成。
+
+[统一命令](cli.md) · [核验表](providers.md) · [调研复核](provider-research.md#github-copilot任务-210)
 
 Task 2.10 接入官方 GitHub Copilot SDK 的 `account.getQuota`。离线测试全部使用虚构样例与模拟 Runtime 工厂，不计真实账号对账；真实 Copilot 账号仍需按[核验表](providers.md)补充证据。
 
 ## 运行时要求
 
-官方 `copilot-sdk` Rust 包（本项目锁定 `2.0.16-preview.5`，MIT，Rust 1.94+）默认在构建时下载并内嵌原生 Copilot Runtime。为避免构建期网络下载、不可审计的二进制膨胀和离线构建失败，本项目只启用 SDK 的 `runtime` 特性并在 `.cargo/config.toml` 设置 `COPILOT_SKIP_CLI_DOWNLOAD=1`。运行时需要用户显式提供来自官方 [Copilot CLI releases](https://github.com/github/copilot-cli/releases) 发布包中、与 SDK 版本兼容的 `copilot-runtime.exe`（Windows 平台 prebuild），并通过参数传入绝对路径。
+官方 `copilot-sdk` Rust 包（本项目锁定 `2.0.16-preview.5`，MIT，Rust 1.94+）默认在构建时下载并内嵌原生 Copilot Runtime。为避免构建期网络下载、不可审计的二进制膨胀和离线构建失败，本项目只启用 SDK 的 `runtime` 特性并在 `.cargo/config.toml` 设置 `COPILOT_SKIP_CLI_DOWNLOAD=1`。运行时需要用户显式提供来自官方 [Copilot CLI releases](https://github.com/github/copilot-cli/releases) 发布包中、与 SDK 版本兼容的 `copilot-runtime.exe`（Windows 平台 prebuild），在连接页核对完整路径。使用 CLI 时通过参数传入绝对路径。
 
 SDK 使用当前本机 GitHub Copilot CLI/Runtime 已登录的账号（或用户在 SDK 外部配置的环境变量/OAuth/BYOK），AgentMochi 不读取、不保存 GitHub 凭据、OAuth 令牌、会话正文或 Runtime 日志，也不保存 `copilot-runtime.exe` 路径。
 

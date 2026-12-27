@@ -1,6 +1,10 @@
 # Claude Code 与 Codex 额度读取（0.0.4）
 
-[返回需求导读](README.md) · [接口调研](provider-research.md) · [核验表](providers.md) · [余额查询](balance.md)
+[图形界面接入指南](getting-started.zh-CN.md#连接服务) · [连接与授权](settings.md) · [服务核验表](providers.md)
+
+以下是命令行和数据格式参考。日常添加账号和测试连接可直接在设置中完成。
+
+[接口调研](provider-research.md) · [核验表](providers.md) · [余额查询](balance.md)
 
 0.0.4 增加两个本地额度命令：
 
@@ -46,8 +50,8 @@
 ```powershell
 [Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)
 $raw = [Console]::In.ReadToEnd()
-# 桥接静默写入白名单样本；它不输出任何内容。
-$raw | & "D:\AgentMochi\AgentMochi\target\release\agentmochi.exe" claude-bridge 1 | Out-Null
+# 安装版默认路径。便携版请换为实际路径，账号编号 1 请换为连接页所选的本地编号。
+$raw | & "$env:LOCALAPPDATA\Programs\AgentMochi\agentmochi.exe" claude-bridge 1 | Out-Null
 # 用新进程把 JSON 送到原脚本的标准输入，保留其输出。
 $raw | pwsh -NoProfile -File "C:\Users\me\.claude\existing-statusline.ps1"
 ```

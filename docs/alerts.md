@@ -1,6 +1,8 @@
 # 风险预测、告警与精灵提醒（0.0.12）
 
-[返回需求导读](README.md) · [精灵说明](ai-characters.md) · [角色接入实现](characters.md) · [设置](settings.md) · [任务栏摘要](summary.md) · [账号明细](panel.md)
+以下保留早期版本的实现与验收记录。公开包的外置素材范围和高清格式见[当前皮肤指南](skins.md)。
+
+[文档目录](README.md) · [精灵说明](ai-characters.md) · [角色接入实现](characters.md) · [设置](settings.md) · [任务栏摘要](summary.md) · [账号明细](panel.md)
 
 本版覆盖任务 5.3、5.4 和 5.5。系统通知与角色的剩余验收项见[集中复核记录](reviews/v0.0.12.md)。功能包括按账号/指标/单位/周期隔离的预测、统一风险判定、去重与冷却、系统 Toast 和按服务绑定的精灵。摘要、明细、Toast 与角色使用同一份 `RiskAssessment`，不各自计算阈值。
 

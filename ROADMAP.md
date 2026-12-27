@@ -1,8 +1,8 @@
 # AgentMochi 版本路线图
 
-精灵高清重制（本地记录）已完成本地验证。开发预发布包默认使用文字标记，高清皮肤单独加载。每版以独立 Git 标签和校验文件发布，保持用户正在运行的版本不变。
+[当前公开版本 v0.0.20](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.20) 属于 Windows x64 开发预发布。使用方法见[上手指南](docs/getting-started.zh-CN.md)。公开包以服务缩写显示用量环，外置高清皮肤单独加载。
 
-版本顺序以本表为准，完成状态以 [OpenSpec 任务表](openspec/changes/add-agentmochi-windows-mvp/tasks.md) 和 [验收记录](docs/reviews/) 为准。任务号按功能分组，不能用编号推断开发顺序。原始需求简报保留历史设想。任务栏厂商 Logo 环与液态玻璃（本地记录）正在开发，尚未分配版本。调整版本顺序前先征得项目负责人确认，再同步这两份文件。
+下表按交付顺序列出各版本。完成状态见 [OpenSpec 任务表](openspec/changes/add-agentmochi-windows-mvp/tasks.md)、[服务核验表](docs/providers.md)和[联合验收记录](docs/acceptance.md)。任务编号按功能分组。早期设计保留在[产品评审稿](docs/product-review.md)。
 
 | 版本 | 交付范围 | OpenSpec |
 | --- | --- | --- |

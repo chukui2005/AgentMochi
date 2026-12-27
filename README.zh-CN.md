@@ -1,27 +1,80 @@
-# AgentMochi
+<p align="center">
+  <img src="docs/assets/readme/agentmochi.svg" width="72" height="72" alt="AgentMochi" />
+</p>
 
-**Windows x64 开发预发布** · [下载 v0.0.20](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.20) · [安装、校验和回退](docs/releases/distribution.md) · [图形化接入](docs/releases/v0.0.16.md)
+<h1 align="center">AgentMochi</h1>
 
-安装版从开始菜单打开，便携版解压到独立目录。切换前请先退出旧托盘实例。在「设置 → 更新」手动检查或开启每日检查。下载需要确认，程序会校验清单签名和文件摘要。本版没有 Windows Authenticode 证书。
+<p align="center">
+  <strong>还剩多少 AI 额度，什么时候重置？在 Windows 任务栏看一眼就知道。</strong>
+</p>
 
-[中转站](docs/releases/v0.0.17.md) · [用量节奏、订阅和隐私](docs/releases/v0.0.18.md) · [Token 统计与服务状态](docs/releases/v0.0.19.md) · [更新说明](docs/releases/v0.0.20.md)
+<p align="center"><a href="README.md">English</a> · 简体中文</p>
 
-在「设置 → 添加账号」保存本地账号，再到「连接与授权」确认目标地址或本机程序并测试。后台监控和「通用 → 登录 Windows 时启动」分别开启。公开包使用服务缩写，不附带外置高清皮肤。
+<p align="center">
+  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.20/AgentMochi-v0.0.20-windows-x64-setup.exe"><strong>下载 Windows x64 安装版</strong></a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.20/AgentMochi-v0.0.20-windows-x64.zip">便携版 ZIP</a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.20">v0.0.20&nbsp;开发预发布</a>
+  · <a href="docs/getting-started.zh-CN.md">快速上手</a>
+</p>
 
-[English](README.md) · [产品需求](docs/README.md) · [构建与测试](docs/build.md) · [开发进度](openspec/changes/add-agentmochi-windows-mvp/tasks.md) · [原生界面预览](docs/reviews/native-ui/README.md)
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="docs/assets/readme/dashboard-zh.webp" />
+    <source media="(prefers-reduced-motion: no-preference)" srcset="docs/assets/readme/workflow-zh.webp" />
+    <img src="docs/assets/readme/overview-zh.webp" width="920" alt="Claude Code 的 5 小时额度剩余 72%，周额度剩余 49%。面板显示了额度变化趋势和下次重置时间。" />
+  </picture>
+</p>
 
-AgentMochi 是 Windows x64 上的 AI 额度工具。双击 `agentmochi.exe` 打开仪表盘，或运行 `agentmochi tray` 静默启动[托盘](docs/tray.md)。支持悬停查看[额度摘要](docs/summary.md)、左键打开仪表盘并进入[账号明细](docs/panel.md)、右键刷新指定账号，以及从托盘或摘要打开[设置与账号管理](docs/settings.md)。确认一次刷新不会启用后台采集。
+<p align="center">
+  <sub>任务栏与面板并排演示，数据为虚构 · <a href="docs/assets/readme/workflow-zh.webp">查看操作演示</a> · <a href="docs/assets/readme/overview-zh.webp">查看静态图</a></sub>
+</p>
 
-[精灵提醒](docs/ai-characters.md) 为各家模型设计独立的拟人形象，仅在额度预警或升级时于屏幕右下角短暂出现。项目与各服务商无官方关联。
+准备让编程助手跑一个长任务？鼠标悬停在用量环上，先看还剩多少、何时重置。单击打开面板，切换查看 **Claude Code、OpenAI Codex、GitHub Copilot** 的额度，或核对 **DeepSeek API** 余额。AgentMochi 使用 Rust 与 egui 开发。
 
-摘要读取本地数据。[后台采集与历史](docs/monitor.md)需另行授权。以已配置的账号 7 为例，在交互终端确认 `agentmochi monitor enable 7` 后启用，运行 `agentmochi monitor disable 7` 撤销。v0.0.12 起提供[风险预测与提醒](docs/alerts.md)，并按服务绑定独立的 [精灵](docs/characters.md)，可[安装本地皮肤](docs/skins.md)。后续安排见[路线图](ROADMAP.md)。
+## 第一次查看额度
 
-查看[统一命令和智谱 GLM 套餐用量](docs/cli.md)。使用 `agentmochi providers` 查看支持范围，使用 `agentmochi status --json` 读取本地快照。订阅账号配置见 [Claude Code 和 Codex](docs/quota.md)。已完成模拟测试，真实账号尚待对账。
+1. 先从托盘退出旧版。运行**安装版**（4.16 MiB）后从开始菜单打开，或解压**便携版**（5.44 MiB）并双击 `agentmochi.exe`。
+2. 点击**添加账号**，选择服务，取个容易辨认的名字，例如「工作」。使用密钥的服务还需填写 API Key。
+3. 打开**设置 → 连接与授权**，核对目标地址或本机登录账号，授权测试一次。需要自动采集时，再单独开启该账号的后台监控。
 
-[本地配置](docs/local-data.md) · [余额查询](docs/balance.md) · [协作规范](docs/agent/collaboration.md)
+**当前为开发预发布。** 接入逻辑已用离线样本测试，[真实账号对账](docs/providers.md)进度为 **0/9**。Windows 可能提示未知发布者，请按[校验步骤](docs/getting-started.zh-CN.md#校验下载文件)核对 [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.20/SHA256SUMS)。
+
+## 哪些数据能查
+
+| 服务 | 可查看的内容 | 数据从哪里来 |
+| --- | --- | --- |
+| Claude Code | 5 小时、7 天额度和重置时间 | 配置 `statusLine` 桥接后，读取本机样本 |
+| OpenAI Codex | 各时间窗口的剩余额度、积分 | 用已登录的 `codex.exe` 单次查询 |
+| GitHub Copilot | 套餐剩余量、重置日期 | 用兼容的 `copilot-runtime.exe` 单次查询 |
+| DeepSeek、Kimi（月之暗面） | 各币种的 API 余额 | 使用已保存的密钥测试，可另行开启监控 |
+| 智谱 GLM | 中国站个人版 Coding Plan 用量 | 通过密钥查询，保留套餐原始单位 |
+| OpenRouter | 单个 Key 的限额、账号点数 | 默认查询 Key，账号点数可用命令行单独查询 |
+| New API、One API、Sub2API、自定义 HTTPS | 中转站余额或额度，按站点单位显示 | 每次核对目标后手动刷新 |
+
+Cursor 和硅基流动中国站目前仅支持本地账号记录。详见[逐项接入说明](docs/getting-started.zh-CN.md#连接服务)。
+
+## 安排下一次任务
+
+- **等哪一个账号重置？** 时间线按本地时间排列未来 24 小时的重置点。用量节奏会对比已用额度和已过时间。
+- **最近用了多少 Token？** 导入 `ccusage` 每日 JSON 报告，查看 7 天和 30 天汇总。[日报](docs/releases/statistics.png)中，缺报与实际用量为零分开标记。
+- **下次什么时候续费？** 记录月付或年付订阅，按币种查看月均开销，提前收到续费提醒。
+- **马上要共享屏幕？** 开启隐私模式，在任务栏、面板和新提醒中隐藏账号名称与金额。
+
+## 自启与数据
+
+**设置 → 通用 → 登录 Windows 时启动**控制托盘自启。后台监控和每日更新检查各自开启。密钥由当前 Windows 用户的 DPAPI 保护，安装版与便携版共用本机数据。切换查看账号只影响面板显示，服务商的登录和扣费账号保持原样。
+
+公开包使用服务缩写，高清精灵皮肤需另行加载。AgentMochi 是独立项目，与所列服务商无官方关联。
+
+## 文档与开发
+
+[使用指南](docs/getting-started.zh-CN.md) · [安装、更新与回退](docs/releases/distribution.md) · [文档目录](docs/README.md) · [路线图](ROADMAP.md) · [版本记录](CHANGELOG.md)
+
+在 Windows x64 上准备 Rust stable MSVC 工具链、Visual Studio C++ 生成工具和 Windows SDK，然后从仓库根目录运行以下命令。
 
 ```powershell
-cargo run --locked -- --version
+cargo build --release --workspace --locked --features agentmochi-windows/text-marks
+.\target\release\agentmochi.exe --version
 ```
 
-[Apache-2.0 许可证](LICENSE) · [依赖清单](docs/licenses.md)
+[构建与测试](docs/build.md) · [反馈问题](https://github.com/chukui2005/AgentMochi/issues) · [Apache-2.0 许可证](LICENSE) · [第三方声明](docs/licenses.md)

@@ -1,8 +1,12 @@
 # 本地配置、凭据与额度样本
 
+[图形界面接入指南](getting-started.zh-CN.md#连接服务) · [连接与授权](settings.md) · [服务核验表](providers.md)
+
+以下是命令行和数据格式参考。日常添加账号和测试连接可直接在设置中完成。
+
 v0.0.20 的[更新记录与下载目录](releases/distribution.md)独立于账号配置。自动检查默认关闭。卸载保留用户数据，回退程序不会还原旧配置。中转站的站点凭据、本地用量日报和订阅见[设置指南](settings.md)。
 
-在 PowerShell 中运行 [构建步骤](build.md) 后可试用以下命令。此处的配置和凭据命令均不联网。自 0.0.3 起，[余额查询](balance.md)需要单独授权联网。只有显式执行 init 才创建配置。重复初始化不会覆盖已有文件。
+在 PowerShell 中运行 [构建步骤](build.md) 后可试用以下命令。此处的配置和凭据命令均不联网。自 0.0.3 起，[余额查询](balance.md)需要单独授权联网。命令行初次建档可显式执行 `init`。重复初始化不会覆盖已有文件。
 
 ```powershell
 $mochi = ".\target\release\agentmochi.exe"
