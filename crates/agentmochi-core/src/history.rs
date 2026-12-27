@@ -284,7 +284,38 @@ impl HistoryStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let Some(mut conn) = self.open_read()? else {
+        self.reader()?
+            .latest_samples(provider, account_id, limit, now_unix)
+    }
+
+    /// Reuse one read-only handle for one dashboard load. No transaction survives
+    /// an individual query, so rendering and metric parsing cannot block writers.
+    pub fn reader(&self) -> Result<HistoryReader, HistoryError> {
+        Ok(HistoryReader {
+            conn: self.open_read()?,
+            options: self.options,
+        })
+    }
+}
+
+pub struct HistoryReader {
+    conn: Option<Connection>,
+    options: HistoryOptions,
+}
+impl HistoryReader {
+    pub fn latest_samples(
+        &mut self,
+        provider: Provider,
+        account_id: u64,
+        limit: usize,
+        now_unix: i64,
+    ) -> Result<Vec<Sample>, HistoryError> {
+        validate_account(account_id)?;
+        validate_time(now_unix)?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(conn) = &mut self.conn else {
             return Ok(Vec::new());
         };
         let tx = conn
@@ -296,7 +327,7 @@ impl HistoryStore {
         let limit = limit.min(MAX_QUERY_LIMIT);
         let cutoff = retention_cutoff(now_unix, self.options.history_retention_days());
         let mut statement = tx
-            .prepare(
+            .prepare_cached(
                 "SELECT provider, account_id, sampled_unix, metrics_json FROM samples \
                  WHERE provider = ?1 AND account_id = ?2 AND sampled_unix >= ?3 AND sampled_unix <= ?4 \
                  ORDER BY sampled_unix DESC, id DESC",
@@ -318,7 +349,8 @@ impl HistoryStore {
         }
         Ok(samples)
     }
-
+}
+impl HistoryStore {
     /// 按账号读取 `[since_unix, until_unix]` 内保留期的有效样本，按时间升序。
     /// 用于风险预测回放；缺库或尚未初始化时返回空且不创建文件。
     pub fn range_samples(
@@ -917,5 +949,87 @@ mod tests {
             i64::MAX - 30 * SECONDS_PER_DAY
         );
         assert_eq!(retention_cutoff(i64::MIN, 30), i64::MIN);
+    }
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+    const SAMPLE: &str = r#"[{"kind":"balance","currency":"CNY","available":"0.31"}]"#;
+    #[test]
+    fn one_handle_keeps_query_boundaries_limits_and_writer_access() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = HistoryStore::new(tmp.path());
+        assert!(
+            store
+                .reader()
+                .unwrap()
+                .latest_samples(Provider::Kimi, 1, 168, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!store.path().exists());
+        for (i, p) in Provider::ALL.into_iter().enumerate() {
+            store.record_sample(p, i as u64 + 1, 10, SAMPLE).unwrap();
+        }
+        let mut db = store.reader().unwrap();
+        for (i, p) in Provider::ALL.into_iter().enumerate() {
+            let id = i as u64 + 1;
+            assert_eq!(
+                db.latest_samples(p, id, 168, 10).unwrap(),
+                store.latest_samples(p, id, 168, 10).unwrap()
+            );
+            assert!(db.latest_samples(p, id + 1, 168, 10).unwrap().is_empty());
+            assert!(db.latest_samples(p, id, 168, 9).unwrap().is_empty());
+            assert!(db.latest_samples(p, 0, 168, 10).is_err());
+        }
+        store.record_sample(Provider::Kimi, 1, 11, SAMPLE).unwrap();
+        assert_eq!(
+            db.latest_samples(Provider::Kimi, 1, 1, 11).unwrap()[0].sampled_unix,
+            11
+        );
+    }
+    #[test]
+    #[ignore = "local comparative performance measurement"]
+    fn compare_dashboard_read_cost() {
+        use std::time::Instant;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = HistoryStore::new(tmp.path());
+        for (i, p) in Provider::ALL.into_iter().enumerate() {
+            for tick in 0..12 {
+                store
+                    .record_sample(p, i as u64 + 1, 10 + tick, SAMPLE)
+                    .unwrap();
+            }
+        }
+        let mut old = vec![];
+        let mut batch = vec![];
+        for round in 0..51 {
+            for cached in [round % 2 == 0, round % 2 != 0] {
+                let start = Instant::now();
+                let mut handle = cached.then(|| store.reader().unwrap());
+                let mut count = 0;
+                for (i, p) in Provider::ALL.into_iter().enumerate() {
+                    let id = i as u64 + 1;
+                    let rows = match &mut handle {
+                        Some(db) => db.latest_samples(p, id, 168, 42),
+                        None => store.latest_samples(p, id, 168, 42),
+                    }
+                    .unwrap();
+                    count += std::hint::black_box(rows).len();
+                }
+                drop(handle);
+                assert_eq!(count, 108);
+                if round != 0 {
+                    if cached { &mut batch } else { &mut old }.push(start.elapsed().as_micros());
+                }
+            }
+        }
+        old.sort();
+        batch.sort();
+        println!(
+            "9 accounts x 12 samples, n=50: separate median {} us p90 {} us, shared median {} us p90 {} us",
+            old[24], old[44], batch[24], batch[44]
+        );
     }
 }

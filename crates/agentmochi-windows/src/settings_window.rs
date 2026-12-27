@@ -2,6 +2,7 @@
 mod connections;
 mod onboarding;
 mod relays;
+mod statistics;
 mod subscriptions;
 use crate::{interact::Request, panels::*, tray::post_request};
 use agentmochi_core::{
@@ -29,7 +30,7 @@ pub(crate) fn service_name(provider: Provider) -> &'static str {
 
 const WINDOW_TITLE_ZH: &str = "AgentMochi 设置";
 const WINDOW_TITLE_EN: &str = "AgentMochi Settings";
-const PAGES: [(&str, &str, &str, &str); 8] = [
+const PAGES: [(&str, &str, &str, &str); 9] = [
     (
         "通用",
         "General",
@@ -77,6 +78,12 @@ const PAGES: [(&str, &str, &str, &str); 8] = [
         "Subscriptions",
         "记录费用和下一次续费日期。这里只修改本机记录。",
         "Track costs and the next renewal. Changes stay on this PC.",
+    ),
+    (
+        "用量统计",
+        "Usage",
+        "查看 Token 日报、站点用量和服务状态。",
+        "Review daily tokens, relay usage and service status.",
     ),
 ];
 
@@ -306,6 +313,7 @@ pub struct Draft {
     connections: connections::Form,
     relays: relays::Form,
     plans: subscriptions::Form,
+    statistics: statistics::Form,
     skin_jobs: Vec<std::thread::JoinHandle<()>>,
     form: SettingsForm,
     refresh: String,
@@ -340,6 +348,8 @@ pub enum Command {
     Connect(u64),
     Add(Provider),
     Browse(Provider),
+    ImportDaily,
+    Status(Provider),
 }
 impl Draft {
     fn new(f: SettingsForm, notice: &str) -> Self {
@@ -349,6 +359,7 @@ impl Draft {
             connections: Default::default(),
             relays: Default::default(),
             plans: Default::default(),
+            statistics: Default::default(),
             skin_jobs: Vec::new(),
             refresh: f.refresh_seconds.to_string(),
             retention: f.history_retention_days.to_string(),
@@ -489,6 +500,7 @@ impl SettingsWindow {
         draft.connections.service = Some(services.connector);
         draft.relays.service = Some(services.relays);
         draft.plans.service = Some(services.plans);
+        draft.statistics.service = Some(services.statistics);
         self.state.replace(draft);
         self.recall(page);
     }
@@ -519,6 +531,7 @@ impl SettingsWindow {
         draft.connections.finish();
         draft.relays.finish();
         draft.plans.finish();
+        draft.statistics.finish();
         for work in draft.skin_jobs.drain(..) {
             let _ = work.join();
         }
@@ -574,9 +587,9 @@ impl SettingsWindow {
         self.redraw();
     }
 }
-fn language_choice(ui: &mut Ui, current: &mut Language, language: Language, label: &str) {
+fn choice<T: PartialEq>(ui: &mut Ui, current: &mut T, value: T, label: &str) {
     // The default selectable adds a stroke only on hover, changing its measured width.
-    let selected = *current == language;
+    let selected = *current == value;
     let inverse = selected && crate::glass::contrast();
     let mut button = Button::new(RichText::new(label).color(if inverse { PAPER } else { INK }))
         .selected(selected)
@@ -599,7 +612,7 @@ fn language_choice(ui: &mut Ui, current: &mut Language, language: Language, labe
         );
     }
     if response.clicked() {
-        *current = language;
+        *current = value;
     }
 }
 
@@ -645,13 +658,27 @@ impl Content for Draft {
                 Symbol::Connect,
                 Symbol::Relay,
                 Symbol::Calendar,
+                Symbol::Stats,
             ];
             for (i, ((zh, eng, ..), symbol)) in PAGES.iter().zip(symbols).enumerate() {
+                if i == 4 {
+                    u.add_space(6.);
+                    let (r, _) = u.allocate_exact_size(
+                        vec2(u.available_width(), 1.),
+                        agentmochi_ui::egui::Sense::hover(),
+                    );
+                    u.painter()
+                        .hline(r.shrink2(vec2(12., 0.)).x_range(), r.center().y, (1., LINE));
+                    u.add_space(6.);
+                }
                 if nav(u, if en { eng } else { zh }, i == self.page, Some(symbol)) && self.page != i
                 {
                     self.account.clear_key();
                     if self.page == 6 {
                         self.relays.clear();
+                    }
+                    if i == 8 && !private {
+                        self.statistics.open();
                     }
                     if i == 7 && !private {
                         self.plans.open();
@@ -698,6 +725,9 @@ impl Content for Draft {
         if self.page == 5 {
             return self.connections.draw(ui, en);
         }
+        if self.page == 8 {
+            return self.statistics.draw(ui, en);
+        }
         if self.page == 7 {
             return self.plans.draw(ui, en);
         }
@@ -712,8 +742,8 @@ impl Content for Draft {
                             u.set_height(ROW);
                             u.label(if en { "Language" } else { "界面语言" });
                             u.with_layout(Layout::right_to_left(Align::Center), |u| {
-                                language_choice(u, &mut f.language, Language::EnUs, "English");
-                                language_choice(u, &mut f.language, Language::ZhCn, "简体中文");
+                                choice(u, &mut f.language, Language::EnUs, "English");
+                                choice(u, &mut f.language, Language::ZhCn, "简体中文");
                             });
                         });
                         toggle(u, t.autostart, &mut f.autostart);
@@ -864,6 +894,17 @@ impl Content for Draft {
                 let mut draft = w.state.borrow_mut();
                 draft.account.prepare(provider);
                 draft.page = 4;
+            }
+            Command::ImportDaily => {
+                if let Some(path) = skin_menu::pick_file(w.hwnd, "JSON (*.json)\0*.json\0") {
+                    w.state.borrow_mut().statistics.preview(path.into());
+                }
+            }
+            Command::Status(provider) => {
+                if !statistics::open_status(w.hwnd, provider) {
+                    w.state.borrow_mut().statistics.link_error = true;
+                    w.redraw();
+                }
             }
             Command::Browse(provider) => {
                 let filter = match provider {

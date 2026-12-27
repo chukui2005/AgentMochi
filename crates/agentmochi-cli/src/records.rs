@@ -148,7 +148,14 @@ pub fn query_history(
 ) -> Result<HistoryReport, HistoryError> {
     let limit = limit.clamp(1, MAX_QUERY_LIMIT);
     let samples = store(root).latest_samples(provider, account_id, limit, now_unix)?;
-    let mut views = Vec::new();
+    Ok(report(provider, account_id, samples))
+}
+pub(crate) fn report(
+    provider: Provider,
+    account_id: u64,
+    samples: Vec<agentmochi_core::history::Sample>,
+) -> HistoryReport {
+    let mut views = Vec::with_capacity(samples.len());
     for sample in samples {
         let Ok(metrics) = serde_json::from_str::<Vec<SafeMetric>>(&sample.metrics_json) else {
             continue;
@@ -161,12 +168,12 @@ pub fn query_history(
             metrics,
         });
     }
-    Ok(HistoryReport {
+    HistoryReport {
         schema_version: HISTORY_SCHEMA_VERSION,
         provider,
         account_id,
         samples: views,
-    })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

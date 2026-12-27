@@ -15,3 +15,4 @@ pub mod settings;
 pub mod subscriptions;
 pub mod summary;
 pub mod transfer;
+pub mod usage;

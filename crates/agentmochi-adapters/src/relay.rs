@@ -4,6 +4,7 @@ use crate::transport::{MAX_BODY_BYTES, read_limited};
 use agentmochi_core::{
     accounts::validate_alias,
     relay::{Kind, Problem, Reading, Site},
+    usage::{Count, SiteUsage},
 };
 use reqwest::{
     Url,
@@ -199,12 +200,16 @@ impl Get for Web {
     }
 }
 
-fn probe(site: &Site, key: &[u8], client: &impl Get) -> Result<Reading> {
+fn getter<'a>(
+    site: &'a Site,
+    key: &'a [u8],
+    client: &'a impl Get,
+) -> Result<impl Fn(&str) -> Result<Value> + 'a> {
     let origin = validate(site)?;
     if key.is_empty() || key.len() > 2048 || !key.iter().all(u8::is_ascii_graphic) {
         return Err(Problem::Key);
     }
-    let get = |path: &str| -> Result<Value> {
+    let get = move |path: &str| -> Result<Value> {
         let mut target = origin.clone();
         if !path.is_empty() {
             target.set_path(path)
@@ -240,6 +245,11 @@ fn probe(site: &Site, key: &[u8], client: &impl Get) -> Result<Reading> {
         }
         Ok(v)
     };
+    Ok(get)
+}
+
+fn probe(site: &Site, key: &[u8], client: &impl Get) -> Result<Reading> {
+    let get = getter(site, key, client)?;
     let read = |kind| -> Result<Reading> {
         let (value, unit, unlimited) = match kind {
             Kind::NewApi => {
@@ -317,9 +327,7 @@ fn probe(site: &Site, key: &[u8], client: &impl Get) -> Result<Reading> {
     Err(Problem::Unsupported)
 }
 
-/// Call only after confirming the full site and allowed paths in the UI.
-pub fn query(site: &Site, key: &[u8]) -> Result<Reading> {
-    validate(site)?;
+fn web() -> Result<Web> {
     let client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -327,14 +335,67 @@ pub fn query(site: &Site, key: &[u8]) -> Result<Reading> {
         .https_only(true)
         .build()
         .map_err(|_| Problem::Network)?;
-    probe(
-        site,
-        key,
-        &Web {
-            client,
-            deadline: Instant::now() + Duration::from_secs(15),
-        },
-    )
+    Ok(Web {
+        client,
+        deadline: Instant::now() + Duration::from_secs(15),
+    })
+}
+/// Call only after confirming the full site and allowed paths in the UI.
+pub fn query(site: &Site, key: &[u8]) -> Result<Reading> {
+    validate(site)?;
+    probe(site, key, &web()?)
+}
+fn site_usage(site: &Site, key: &[u8], client: &impl Get) -> Result<SiteUsage> {
+    if !matches!(site.kind, Kind::Sub2Api | Kind::Auto) {
+        return Err(Problem::Unsupported);
+    }
+    let data = getter(site, key, client)?(SUB)?;
+    if !matches!(
+        data["mode"].as_str(),
+        Some("quota_limited" | "unrestricted")
+    ) {
+        return Err(Problem::Unsupported);
+    }
+    if data["isValid"] == false {
+        return Err(Problem::Auth);
+    }
+    let part = |name: &str| -> Result<Option<Count>> {
+        let value = &data["usage"][name];
+        if value.is_null() {
+            return Ok(None);
+        }
+        let total_tokens = value["total_tokens"].as_u64().ok_or(Problem::BadResponse)?;
+        let optional = |key: &str| -> Result<Option<u64>> {
+            if value[key].is_null() {
+                Ok(None)
+            } else {
+                value[key].as_u64().map(Some).ok_or(Problem::BadResponse)
+            }
+        };
+        let result = Count {
+            total_tokens,
+            input_tokens: optional("input_tokens")?,
+            output_tokens: optional("output_tokens")?,
+        };
+        if result.valid() {
+            Ok(Some(result))
+        } else {
+            Err(Problem::BadResponse)
+        }
+    };
+    let usage = SiteUsage {
+        today: part("today")?,
+        total: part("total")?,
+    };
+    if usage.today.is_none() && usage.total.is_none() {
+        return Err(Problem::Unsupported);
+    }
+    Ok(usage)
+}
+/// User explicitly selected an existing Sub2API site. One GET, no discovery.
+pub fn query_usage(site: &Site, key: &[u8]) -> Result<SiteUsage> {
+    validate(site)?;
+    site_usage(site, key, &web()?)
 }
 
 #[cfg(test)]
@@ -376,6 +437,58 @@ mod tests {
             responses: rows,
         }
     }
+    #[test]
+    fn token_statistics_use_only_reported_counts_from_one_request() {
+        let f = fixture(vec![(
+            SUB,
+            200,
+            r#"{"mode":"unrestricted","remaining":6.9,"usage":{"today":{"total_tokens":1420,"input_tokens":200,"output_tokens":20,"cache_read_tokens":1200},"total":{"total_tokens":2000}}}"#,
+        )]);
+        let result = site_usage(&site(Kind::Auto), b"site-only", &f).unwrap();
+        assert_eq!(result.today.unwrap().total_tokens, 1420);
+        assert_eq!(result.total.unwrap().input_tokens, None);
+        assert_eq!(f.calls.borrow().as_slice(), [SUB]);
+        assert_eq!(
+            site_usage(&site(Kind::NewApi), b"site-only", &f),
+            Err(Problem::Unsupported)
+        );
+        assert_eq!(f.calls.borrow().len(), 1);
+    }
+    #[test]
+    fn tokens_reject_missing_counts_invalid_values_and_redirects() {
+        for (status, body, error) in [
+            (
+                200,
+                r#"{"mode":"quota_limited","remaining":2000}"#,
+                Problem::Unsupported,
+            ),
+            (
+                200,
+                r#"{"mode":"unrestricted","usage":{"today":{"total_tokens":-1}}}"#,
+                Problem::BadResponse,
+            ),
+            (
+                200,
+                r#"{"mode":"unrestricted","usage":{"today":{"total_tokens":25,"input_tokens":24,"output_tokens":4}}}"#,
+                Problem::BadResponse,
+            ),
+            (
+                200,
+                r#"{"mode":"unrestricted","usage":{"today":{"total_tokens":2.5}}}"#,
+                Problem::BadResponse,
+            ),
+            (301, "{}", Problem::Redirect),
+            (401, "{}", Problem::Auth),
+        ] {
+            let f = fixture(vec![(SUB, status, body)]);
+            assert_eq!(
+                site_usage(&site(Kind::Sub2Api), b"site-only", &f),
+                Err(error)
+            );
+            assert_eq!(f.calls.borrow().len(), 1);
+        }
+    }
+
     #[test]
     fn new_api_uses_token_scope_without_inventing_a_currency() {
         let f = fixture(vec![(

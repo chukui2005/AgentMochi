@@ -233,6 +233,26 @@ pub fn service(root: PathBuf) -> Relays {
     Arc::new(move |job| handle(&root, &slot, job, &query))
 }
 
+pub(crate) fn available_statistics(root: &Path) -> Result<Vec<Record>> {
+    Ok(Book::load(root)?
+        .list()
+        .into_iter()
+        .filter(|r| r.reading.kind == Kind::Sub2Api)
+        .collect())
+}
+pub(crate) fn query_statistics(
+    root: &Path,
+    request: &Record,
+) -> Result<agentmochi_core::usage::SiteUsage> {
+    let item = Book::load(root)?
+        .entries
+        .into_iter()
+        .find(|entry| entry.data.reading.kind == Kind::Sub2Api && entry.data == *request)
+        .ok_or(Problem::Changed)?;
+    read_key(&request.site, request.id, &item.sealed, |key| {
+        agentmochi_adapters::relay::query_usage(&request.site, key)
+    })
+}
 pub(crate) fn append_to(board: &mut Board, root: &Path, now: i64) {
     let Ok(book) = Book::load(root) else { return };
     for row in book.list() {

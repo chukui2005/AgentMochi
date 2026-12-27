@@ -158,6 +158,11 @@ pub fn load(root: &Path, urgent: &[agentmochi_core::model::Account]) -> Board {
     let mut board = Board::default();
     let mut locals = local_accounts(root, &config, now);
     crate::summary::apply_session(root, &mut locals, now, config.refresh_seconds);
+    let mut reader = if locals.is_empty() {
+        None
+    } else {
+        crate::settings::history_store(root).reader().ok()
+    };
     for local in locals {
         let a = local.account;
         let mut series: Vec<_> = match local.data {
@@ -190,10 +195,12 @@ pub fn load(root: &Path, urgent: &[agentmochi_core::model::Account]) -> Board {
                 .collect(),
             LocalData::None => vec![],
         };
-        let history = records::query_history(root, a.provider, a.id, 168, now);
-        let history_error = history.is_err();
-        if let Ok(report) = history {
-            for sample in report.samples {
+        let history = reader
+            .as_mut()
+            .and_then(|db| db.latest_samples(a.provider, a.id, 168, now).ok());
+        let history_error = history.is_none();
+        if let Some(data) = history {
+            for sample in records::report(a.provider, a.id, data).samples {
                 for m in &sample.metrics {
                     append(&mut series, metric(m), sample.sampled_unix);
                 }

@@ -13,6 +13,7 @@ pub enum Symbol {
     Connect,
     Relay,
     Calendar,
+    Stats,
     Service(&'static str),
 }
 impl Symbol {
@@ -86,6 +87,12 @@ impl Symbol {
                 ]);
                 p.line_segment([pt(5., -8.), pt(5., -2.)], stroke);
                 p.line_segment([pt(2., -5.), pt(8., -5.)], stroke);
+            }
+            Self::Stats => {
+                path(&[[-8., -7.], [-8., 7.], [8., 7.]]);
+                for (x, y) in [(-4., -1.), (0.5, -7.), (5., -4.)] {
+                    p.line_segment([pt(x, 4.), pt(x, y)], stroke);
+                }
             }
             Self::Calendar => {
                 p.rect_stroke(
