@@ -1,8 +1,8 @@
 # AgentMochi 文档 · Documentation
 
-[中文首页](../README.zh-CN.md) · [English home](../README.md) · [Quick start in English](getting-started.md) · [Windows x64 downloads](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.20)
+[中文首页](../README.zh-CN.md) · [English home](../README.md) · [Quick start in English](getting-started.md) · [Windows x64 downloads](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.21)
 
-**v0.0.20 为开发预发布。** 第一次使用请看[图文上手指南](getting-started.zh-CN.md)。这里把当前操作说明、提供商核验、版本记录和早期设计分开，便于按问题查找。
+**v0.0.21 为开发预发布。** 第一次使用请看[图文上手指南](getting-started.zh-CN.md)。这里把当前操作说明、提供商核验、版本记录和早期设计分开，便于按问题查找。
 
 ## 使用 AgentMochi
 
@@ -13,7 +13,7 @@
 | 看懂任务栏图标、开启登录自启 | [任务栏用量环和多格模式](summary.md) · [托盘、自动隐藏与自启](tray.md) |
 | 看趋势、核对账号、处理提醒 | [账号详情](panel.md) · [风险与提醒](alerts.md) · [订阅和隐私模式](releases/v0.0.18.md) |
 | 统计 Token、查看服务状态 | [导入日报](getting-started.zh-CN.md#查看每日-token-用量) · [统计口径与格式](releases/v0.0.19.md) |
-| 管理本机数据和素材 | [配置与凭据](local-data.md) · [精灵提醒](characters.md) · [本地皮肤](skins.md) |
+| 管理本机数据和素材 | [配置与凭据](local-data.md) · [精灵提醒](characters.md) · [精灵皮肤中心与本地导入](skins.md) |
 
 ## 服务来源与限制
 
@@ -27,6 +27,7 @@
 
 | 版本 | 变化 | 验收范围 |
 | --- | --- | --- |
+| [v0.0.21](releases/v0.0.21.md) | 精灵皮肤中心 · Optional sprite packs | [八套动画、自动化验收与发布清单](reviews/v0.0.21.md) |
 | [v0.0.20](releases/v0.0.20.md) | 安装、更新与回退 · Setup and updates | 当前用户安装与便携包，干净系统验收待完成 |
 | [v0.0.19](releases/v0.0.19.md) | Token 统计与服务状态 · Usage reports | 本地日报、单次站点查询和状态页入口 |
 | [v0.0.18](releases/v0.0.18.md) | 用量节奏、订阅与隐私 · Pace, plans and privacy | 本机订阅记录，按币种核算 |

@@ -198,6 +198,10 @@
 
 `Cargo.lock` 还包含按平台条件解析的传递包（如 `openssl`/`openssl-sys`、`security-framework`、`jni`、`nix`、`windows-link 0.100.0` 等），均为 MIT/Apache-2.0/ISC 等宽松许可证，构建影响与实测见[核验表](providers.md#0011-实现与核验记录2026-12-18)。
 
+## v0.0.21 精灵皮肤中心
+
+[八套动画成品与应用内缩略图](reviews/v0.0.21.md)使用项目方提供的素材制作。角色设定参考模型社区二创，包括项目方提及的 zipzippipe 作品。项目方确认这些成品可在本次发布中提供。原视频、高清帧、分层工程及参考原图未随包分发。角色与商标归各自权利人，服务商未为本项目背书。Apache-2.0 代码许可不扩大第三方素材的许可范围。
+
 ## 0.0.12 临时角色素材
 
 `crates/agentmochi-windows/assets/characters/` 下的 `.mchi` 文件和 `placeholder-contact-sheet.png` 为本次开发程序化生成的原创临时占位素材，随项目按 Apache-2.0 分发；未包含任何参考图、同人二创图或第三方角色素材。最终角色美术待设计阶段另行定稿并记录来源与授权，详见[角色接入实现](characters.md)与素材目录 `README.md`。

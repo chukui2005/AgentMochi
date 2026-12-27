@@ -11,9 +11,9 @@
 <p align="center">English · <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.20/AgentMochi-v0.0.20-windows-x64-setup.exe"><strong>Download for Windows x64</strong></a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.20/AgentMochi-v0.0.20-windows-x64.zip">Portable ZIP</a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.20">v0.0.20&nbsp;pre-release</a>
+  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/AgentMochi-v0.0.21-windows-x64-setup.exe"><strong>Download for Windows x64</strong></a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/AgentMochi-v0.0.21-windows-x64.zip">Portable ZIP</a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.21">v0.0.21&nbsp;pre-release</a>
   · <a href="docs/getting-started.md">Quick start</a>
 </p>
 
@@ -28,18 +28,24 @@
 
 <p align="center">
   <sub>A sprite appears in the bottom-right corner for five seconds when an alert fires.</sub><br />
-  <sub>Sample data · Demo skins are not bundled · <a href="docs/assets/readme/workflow-en.webp">Watch the demo</a> · <a href="docs/assets/readme/overview-en.webp">Still image</a></sub>
+  <sub>Sample data · <a href="docs/getting-started.md#try-a-sprite">Install any of eight sprites in the app</a> · <a href="docs/assets/readme/workflow-en.webp">Watch the demo</a> · <a href="docs/assets/readme/overview-en.webp">Still image</a></sub>
 </p>
 
 Before a long coding session, hover over the ring to check your limits. Click to switch between **Claude Code**, **OpenAI Codex** and **GitHub Copilot**, or check a **DeepSeek API** balance. AgentMochi is a Windows utility built in Rust with egui.
 
+## Try a sprite
+
+Open **Settings → Sprites**, choose a character and click **Install**. No account is required. Pick a yawn, slump or startle under **Preview**. Each animation disappears after five seconds.
+
+Use **Select packs** to choose several and see the total download size. With a fresh reading, AgentMochi can suggest a matching sprite locally. Installing a pack leaves your monitoring preferences unchanged. [See which services trigger alerts](docs/getting-started.md#try-a-sprite) · [View the settings screen](docs/releases/sprites-en.png)
+
 ## Get your first reading
 
-1. Quit any earlier tray instance. Run **Setup** (4.16 MiB) and open AgentMochi from Start, or extract the **ZIP** (5.44 MiB) and open `agentmochi.exe`.
+1. Quit any earlier tray instance. Run **Setup** (4.33 MiB) and open AgentMochi from Start, or extract the **ZIP** (5.63 MiB) and open `agentmochi.exe`.
 2. For English, open **设置 → 通用**, select **English** and save. Select **Add account**, pick a service and give it a local name, such as `Work`. Enter a key only for a key-based service.
 3. Open **Settings → Connections**. Check the destination or signed-in app, then authorize one test. Enable background monitoring separately where available.
 
-**Development pre-release.** The provider integrations have been tested with offline samples. [Live account checks](docs/providers.md) are at **0 of 9**. Windows may show an unknown publisher. Compare your download with [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.20/SHA256SUMS) using the [verification guide](docs/getting-started.md#verify-a-download).
+**Development pre-release.** The provider integrations have been tested with offline samples. [Live account checks](docs/providers.md) are at **0 of 9**. Windows may show an unknown publisher. Compare your download with [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/SHA256SUMS) using the [verification guide](docs/getting-started.md#verify-a-download).
 
 ## What you can check
 
@@ -66,7 +72,7 @@ Cursor and SiliconFlow China support local entries only. [Connection instruction
 
 **Settings → General → Start when I sign in** starts the tray app. Background queries and daily update checks each have their own permission. Windows DPAPI protects saved keys for your user account. Setup and ZIP share a local profile. Switching the displayed account leaves the provider's login and billing unchanged.
 
-Public builds use service initials. External HD sprite packs are separate. AgentMochi is an independent project with no affiliation to the listed providers.
+Public builds show service initials on the ring. Sprite animations download on demand. AgentMochi is an independent project with no affiliation to the listed providers.
 
 ## Documentation and development
 

@@ -1,6 +1,6 @@
 # AgentMochi 使用指南
 
-[项目首页](../README.zh-CN.md) · [English](getting-started.md) · [文档目录](README.md) · [下载 v0.0.20](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.20)
+[项目首页](../README.zh-CN.md) · [English](getting-started.md) · [文档目录](README.md) · [下载 v0.0.21](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.21)
 
 适用于 Windows 10 和 11 x64。当前是**开发预发布**。计划购买、充值或执行大任务前，请以服务商账号页的实际读数为准。
 
@@ -8,12 +8,26 @@
 
 | 选择 | 怎么打开 | 注意事项 |
 | --- | --- | --- |
-| [安装版](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.20/AgentMochi-v0.0.20-windows-x64-setup.exe) | 为当前 Windows 用户安装，从开始菜单打开 AgentMochi | 提供卸载入口 |
-| [便携版 ZIP](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.20/AgentMochi-v0.0.20-windows-x64.zip) | 解压到独立目录，双击 `agentmochi.exe` | 如果设置了登录自启，请保持目录位置不变 |
+| [安装版](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/AgentMochi-v0.0.21-windows-x64-setup.exe) | 为当前 Windows 用户安装，从开始菜单打开 AgentMochi | 提供卸载入口 |
+| [便携版 ZIP](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/AgentMochi-v0.0.21-windows-x64.zip) | 解压到独立目录，双击 `agentmochi.exe` | 如果设置了登录自启，请保持目录位置不变 |
 
 两种版本共用当前 Windows 用户的本机数据。切换版本前，右键旧版图标并选择「退出」。再次双击程序会唤回面板，关闭面板后托盘仍在运行。
 
 如需切换语言，打开「设置 → 通用 → 界面语言」，选择简体中文或 English 后保存。
+
+## 试用精灵
+
+1. 打开**设置 → 精灵**。可以先从列表选一个角色，点**安装**。无需创建账号、解压文件或点保存。
+2. 安装多套时，点**自选安装**，勾选喜欢的角色，查看总大小后点**安装所选**。也可点**选中推荐**后增减。中断后可以只重试失败项。
+3. 安装好后，点**预览**选择打哈欠、失力或惊讶。每段 5 秒、60 帧。点**管理 → 移除下载包**并确认即可释放空间，自己导入的皮肤会保留。
+
+<p align="center">
+  <img src="releases/sprites-zh.png" width="720" alt="精灵设置示例，展示推荐、安装和单套预览入口，使用模拟数据。" />
+</p>
+
+**为什么预览能播放，却没自动提醒？** 已启用监控的 Claude Code、DeepSeek 和 Kimi 可在额度进入预警或风险升级时触发。请确认「预警时显示精灵」已打开并保存。首次采样只建立基线。静音、全屏和勿扰会抑制预警。Codex 对应 ChatGPT 精灵，目前只支持单次查询。Grok、Gemini、豆包和千问目前可以手动预览。
+
+推荐只使用已有的有效读数。在隐私模式下会隐藏推荐。只有点击安装、修复或重试，才会从 GitHub 下载所选包。详见[精灵皮肤指南](skins.md)和[本版验证范围](reviews/v0.0.21.md)。
 
 ## 连接服务
 
@@ -59,10 +73,10 @@
 
 ## 校验下载文件
 
-安装器和主程序暂未使用 Windows Authenticode 证书，系统可能提示未知发布者。将 [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.20/SHA256SUMS) 和下载的包放在同一目录。需要手动核对时，在该目录打开 PowerShell 执行以下命令。便携版请替换第一行中的文件名。
+安装器和主程序暂未使用 Windows Authenticode 证书，系统可能提示未知发布者。将 [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/SHA256SUMS) 和下载的包放在同一目录。需要手动核对时，在该目录打开 PowerShell 执行以下命令。便携版请替换第一行中的文件名。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\AgentMochi-v0.0.20-windows-x64-setup.exe
+Get-FileHash -Algorithm SHA256 -LiteralPath .\AgentMochi-v0.0.21-windows-x64-setup.exe
 Get-Content -LiteralPath .\SHA256SUMS
 ```
 

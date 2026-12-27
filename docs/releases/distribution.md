@@ -1,6 +1,6 @@
 # Windows x64 分发与验证 / Distribution and verification
 
-[下载 v0.0.20](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.20) · [更新界面](v0.0.20.md) · [服务核验](../providers.md) · [维护者打包步骤](../../packaging/README.md)
+[下载 v0.0.21](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.21) · [精灵皮肤中心](v0.0.21.md) · [更新界面](v0.0.20.md) · [服务核验](../providers.md) · [维护者打包步骤](../../packaging/README.md)
 
 ## 选择安装方式
 
@@ -25,20 +25,28 @@ v0.0.20 首次提供安装器。v0.0.16–19 的 ZIP 没有安装回退记录。
 
 ```powershell
 .\agentmochi.exe update check
-.\agentmochi.exe update download 0.0.20 portable
+.\agentmochi.exe update download 0.0.21 portable
 .\agentmochi.exe update verify .\release-files
 ```
 
-首次从发布页下载请核对仓库、版本和 [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.20/SHA256SUMS)。同一下载页面提供的摘要用于核对完整性。对来自网络的包使用另一个已信任的程序或公钥验证签名。Ed25519 签名覆盖两个包的摘要，不覆盖 WinGet ZIP。当前主程序与 NSIS 文件均无 Authenticode 证书。
+首次从发布页下载请核对仓库、版本和 [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/SHA256SUMS)。同一下载页面提供的摘要用于核对完整性。对来自网络的包使用另一个已信任的程序或公钥验证签名。Ed25519 签名覆盖两个包的摘要，不覆盖 WinGet ZIP。当前主程序与 NSIS 文件均无 Authenticode 证书。
+
+## 精灵动画与发布验证
+
+从「设置 → 精灵」单独安装[八套动画](../skins.md)。更新客户端不会自动下载动画。`SHA256SUMS` 列出包括动画在内的 13 个文件的摘要。`update.json` 与 `update.sig` 仅覆盖安装器和便携 ZIP。客户端通过随程序发布的固定目录验证每个动画包的大小和 SHA-256。
+
+[v0.0.21 验收记录](../reviews/v0.0.21.md)包含 Windows CI、离线验签、成品解码和 14 个公开附件的元数据核对。本轮未做实机安装、升级回滚、真实账号预警或从公网下载成品。
 
 ## 验证记录
+
+下表的安装与回退操作来自 v0.0.20。WinGet 链接指向本次发布的本地清单。
 
 | 项目 | 当前证据 | 尚待验证 |
 | --- | --- | --- |
 | 配置 | 用 v0.0.16–19 各建两个虚构账号和 73 秒间隔。v0.0.20 只读打开时配置摘要不变，修改为 90 秒后旧版能重新读取。检查 `status --json` 顶层键 | 0.1.0 的完整 JSON 契约、用户历史和真实服务 |
 | 安装与回退 | 在当前 Windows 主机用隔离目录实跑。用旧版程序组装测试安装器，验证首次安装、同版修复、拒绝降级、锁定、强制失败恢复、一次回退和卸载。测试副本将菜单与注册表指向临时位置，确认同名外部启动项保留 | 干净 Windows 10/11 系统中的真实菜单、图形界面与卸载 |
 | 发布校验 | Rust 和 Python 分别验签。对两个包、清单和签名各翻转一位，四次均拒绝。单元测试覆盖中途取消、截断、越界及旧清单 | 未来正式安装版之间的升级 |
-| WinGet | 中英文清单经 `winget validate` 检查，逐项比对 URL 和安装器 SHA-256。[本地清单](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.20/AgentMochi-v0.0.20-winget.zip) | 未提交到公共源，不能按公共包名安装 |
+| WinGet | 中英文清单经 `winget validate` 检查，逐项比对 URL 和安装器 SHA-256。[本地清单](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/AgentMochi-v0.0.21-winget.zip) | 未提交到公共源，不能按公共包名安装 |
 | Windows 构建 | [v0.0.16](https://github.com/chukui2005/AgentMochi/actions/runs/52110359951) 暴露文件占用问题，[v0.0.17](https://github.com/chukui2005/AgentMochi/actions/runs/52112124189) 暴露高缩放图标断言问题。修复后 [v0.0.18](https://github.com/chukui2005/AgentMochi/actions/runs/52113933052) 与 [v0.0.19](https://github.com/chukui2005/AgentMochi/actions/runs/52115132289) 全流程通过 | 单屏环境未验证跨屏 DPI |
 
 ## English
@@ -47,4 +55,4 @@ Use the installer for a per-user Start menu entry or unzip the portable edition 
 
 In **Settings → Updates**, check manually or opt in to daily checks. A pinned Ed25519 key verifies versioned metadata before a user-requested download. Files are checked for size and SHA-256, then placed in `%LOCALAPPDATA%\AgentMochi\updates`. Open the folder and install manually. The three CLI examples check, download a specific verified ZIP and verify both packages offline with an already trusted binary. Use `installer` instead of `portable` for Setup.
 
-The release includes local WinGet manifests. They are validated separately and have not been submitted to the public catalog. No Authenticode certificate. Installation tests used separate directories and redirected shortcuts and registry entries. A clean Windows host, mixed-DPI screens and live provider comparisons are still pending.
+The release includes local WinGet manifests. They are validated separately and have not been submitted to the public catalog. No Authenticode certificate. The v0.0.20 installation tests used separate directories and redirected shortcuts and registry entries. The v0.0.21 checks covered automated tests, package contents and release metadata. Download the optional animations in [Settings → Sprites](../getting-started.md#try-a-sprite). A clean Windows host, mixed-DPI screens and live provider comparisons are still pending.

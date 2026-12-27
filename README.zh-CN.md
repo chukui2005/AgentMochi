@@ -11,9 +11,9 @@
 <p align="center"><a href="README.md">English</a> · 简体中文</p>
 
 <p align="center">
-  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.20/AgentMochi-v0.0.20-windows-x64-setup.exe"><strong>下载 Windows x64 安装版</strong></a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.20/AgentMochi-v0.0.20-windows-x64.zip">便携版 ZIP</a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.20">v0.0.20&nbsp;开发预发布</a>
+  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/AgentMochi-v0.0.21-windows-x64-setup.exe"><strong>下载 Windows x64 安装版</strong></a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/AgentMochi-v0.0.21-windows-x64.zip">便携版 ZIP</a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.21">v0.0.21&nbsp;开发预发布</a>
   · <a href="docs/getting-started.zh-CN.md">快速上手</a>
 </p>
 
@@ -28,18 +28,24 @@
 
 <p align="center">
   <sub>预警时，精灵会在屏幕右下角出现 5 秒。</sub><br />
-  <sub>虚构数据 · 演示皮肤需<a href="docs/skins.md">另行导入</a> · <a href="docs/assets/readme/workflow-zh.webp">看完整演示</a> · <a href="docs/assets/readme/overview-zh.webp">查看静态图</a></sub>
+  <sub>虚构数据 · <a href="docs/skins.md">八套精灵可在应用内安装</a> · <a href="docs/assets/readme/workflow-zh.webp">看完整演示</a> · <a href="docs/assets/readme/overview-zh.webp">查看静态图</a></sub>
 </p>
 
 准备让编程助手跑一个长任务？鼠标悬停在用量环上，先看还剩多少、何时重置。单击打开面板，切换查看 **Claude Code、OpenAI Codex、GitHub Copilot** 的额度，或核对 **DeepSeek API** 余额。AgentMochi 使用 Rust 与 egui 开发。
 
+## 先试试精灵
+
+打开**设置 → 精灵**，找到喜欢的角色，点**安装**。无需账号就能从**预览**中选择打哈欠、失力或惊讶。每段 5 秒，播放后精灵就会消失。
+
+**自选安装**可以一次勾选多套，下载前会显示总大小。有了有效的用量读数，应用还会推荐对应的精灵。安装皮肤不会开启后台监控。[查看八套精灵和预警支持范围](docs/skins.md) · [查看设置截图](docs/releases/sprites-zh.png)
+
 ## 第一次查看额度
 
-1. 先从托盘退出旧版。运行**安装版**（4.16 MiB）后从开始菜单打开，或解压**便携版**（5.44 MiB）并双击 `agentmochi.exe`。
+1. 先从托盘退出旧版。运行**安装版**（4.33 MiB）后从开始菜单打开，或解压**便携版**（5.63 MiB）并双击 `agentmochi.exe`。
 2. 点击**添加账号**，选择服务，取个容易辨认的名字，例如「工作」。使用密钥的服务还需填写 API Key。
 3. 打开**设置 → 连接与授权**，核对目标地址或本机登录账号，授权测试一次。需要自动采集时，再单独开启该账号的后台监控。
 
-**当前为开发预发布。** 接入逻辑已用离线样本测试，[真实账号对账](docs/providers.md)进度为 **0/9**。Windows 可能提示未知发布者，请按[校验步骤](docs/getting-started.zh-CN.md#校验下载文件)核对 [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.20/SHA256SUMS)。
+**当前为开发预发布。** 接入逻辑已用离线样本测试，[真实账号对账](docs/providers.md)进度为 **0/9**。Windows 可能提示未知发布者，请按[校验步骤](docs/getting-started.zh-CN.md#校验下载文件)核对 [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/SHA256SUMS)。
 
 ## 哪些数据能查
 
@@ -66,7 +72,7 @@ Cursor 和硅基流动中国站目前仅支持本地账号记录。详见[逐项
 
 **设置 → 通用 → 登录 Windows 时启动**控制托盘自启。后台监控和每日更新检查各自开启。密钥由当前 Windows 用户的 DPAPI 保护，安装版与便携版共用本机数据。切换查看账号只影响面板显示，服务商的登录和扣费账号保持原样。
 
-公开包使用服务缩写，高清精灵皮肤需另行加载。AgentMochi 是独立项目，与所列服务商无官方关联。
+公开包的用量环使用服务缩写。精灵动画由你按需下载。AgentMochi 是独立项目，与所列服务商无官方关联。
 
 ## 文档与开发
 

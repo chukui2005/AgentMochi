@@ -11,7 +11,7 @@ cargo build --release --workspace --locked --features agentmochi-windows/text-ma
 .\target\release\agentmochi.exe --version
 ```
 
-公开包使用服务缩写。运行 `.\target\release\agentmochi.exe` 打开主面板。要查看本地快照，可加 `status --json`。输出可能含有别名，反馈问题时先脱敏。
+公开包使用服务缩写。精灵目录和头像随程序构建，八套完整动画由用户在[设置 → 精灵](skins.md)按需安装。运行 `.\target\release\agentmochi.exe` 打开主面板。要查看本地快照，可加 `status --json`。输出可能含有别名，反馈问题时先脱敏。
 
 ## 本地检查与测试
 

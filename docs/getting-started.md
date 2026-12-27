@@ -1,6 +1,6 @@
 # AgentMochi for Windows
 
-[Home](../README.md) · [简体中文](getting-started.zh-CN.md) · [All documentation](README.md) · [Download v0.0.20](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.20)
+[Home](../README.md) · [简体中文](getting-started.zh-CN.md) · [All documentation](README.md) · [Download v0.0.21](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.21)
 
 AgentMochi runs on Windows 10 and 11 x64. The current build is a **development pre-release**. Use the provider's own account page to confirm a reading before making a purchase or planning a large job.
 
@@ -8,12 +8,26 @@ AgentMochi runs on Windows 10 and 11 x64. The current build is a **development p
 
 | Choose | Start here | Keep in mind |
 | --- | --- | --- |
-| [Setup](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.20/AgentMochi-v0.0.20-windows-x64-setup.exe) | Install for your Windows user and open **AgentMochi** from Start | Includes an uninstaller |
-| [Portable ZIP](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.20/AgentMochi-v0.0.20-windows-x64.zip) | Extract to its own folder and double-click `agentmochi.exe` | Keep this folder in place if you enable sign-in startup |
+| [Setup](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/AgentMochi-v0.0.21-windows-x64-setup.exe) | Install for your Windows user and open **AgentMochi** from Start | Includes an uninstaller |
+| [Portable ZIP](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/AgentMochi-v0.0.21-windows-x64.zip) | Extract to its own folder and double-click `agentmochi.exe` | Keep this folder in place if you enable sign-in startup |
 
 Both editions read the same Windows user profile. Quit an older copy from its right-click menu before switching. Reopening the program brings the dashboard forward. Closing the dashboard leaves the tray app running.
 
 To change the language, open **设置 → 通用** (Settings → General), select **English** and save.
+
+## Try a sprite
+
+1. Open **Settings → Sprites**, choose a character and click **Install**. You can do this before adding an account. There is no archive to extract or preference to save.
+2. For several characters, choose **Select packs**, tick the ones you want, review the total and click **Install selected**. **Recommended** selects matches for your current readings. You can adjust the list before installing.
+3. Choose **Preview → Yawn**, **Slump** or **Startle**. Each clip has 60 frames and lasts five seconds. **Manage → Remove pack** frees space and keeps imported skins.
+
+<p align="center">
+  <img src="releases/sprites-en.png" width="720" alt="Sprite settings showing recommendations, installs and previews with sample data." />
+</p>
+
+**What triggers an alert?** For monitored Claude Code, DeepSeek and Kimi accounts, check **Show sprites on alerts** and save. The first reading sets a baseline. The sprite appears when risk crosses a threshold or escalates. Full screen, mute and Do Not Disturb suppress alerts. Codex maps to ChatGPT for one-time checks. Grok, Gemini, Doubao and Qwen currently support manual previews.
+
+Suggestions use valid local readings and disappear in privacy mode. Only an install, repair or retry requests a pack from GitHub. Its filename identifies the sprite. After an interruption, use **Retry failed** to keep completed packs. [See all eight packs and sizes](releases/v0.0.21.md).
 
 ## Connect a service
 
@@ -59,10 +73,10 @@ Windows DPAPI protects stored service and relay keys for the current user. Setti
 
 ## Verify a download
 
-Windows may show an unknown publisher because these files have no Authenticode certificate. Download [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.20/SHA256SUMS) alongside the file you chose. In PowerShell in that folder, run the commands below, replacing the filename for the ZIP.
+Windows may show an unknown publisher because these files have no Authenticode certificate. Download [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/SHA256SUMS) alongside the file you chose. In PowerShell in that folder, run the commands below, replacing the filename for the ZIP.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\AgentMochi-v0.0.20-windows-x64-setup.exe
+Get-FileHash -Algorithm SHA256 -LiteralPath .\AgentMochi-v0.0.21-windows-x64-setup.exe
 Get-Content -LiteralPath .\SHA256SUMS
 ```
 
