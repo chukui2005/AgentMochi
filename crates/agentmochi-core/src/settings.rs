@@ -204,6 +204,9 @@ pub struct Settings {
     pub language: Language,
     /// 登录自启的最近已知期望状态；实际系统项由托盘以 HKCU Run 为准。
     pub autostart: bool,
+    /// Runtime copy of the local-only flag. Keep settings.json readable by older builds.
+    #[serde(skip)]
+    pub privacy: bool,
     pub alerts: AlertSettings,
     pub skin: SkinChoice,
     pub history_retention_days: u32,
@@ -219,6 +222,7 @@ impl Default for Settings {
             schema_version: SETTINGS_SCHEMA_VERSION,
             language: Language::ZhCn,
             autostart: false,
+            privacy: false,
             alerts: AlertSettings::default(),
             skin: SkinChoice::BuiltinAiCharacters,
             history_retention_days: DEFAULT_HISTORY_RETENTION_DAYS,
@@ -299,6 +303,8 @@ impl Settings {
 pub struct SettingsForm {
     pub language: Language,
     pub autostart: bool,
+    #[serde(default)]
+    pub privacy: bool,
     pub summary_visible: bool,
     pub summary_slots: u8,
     pub urgent_first: bool,
@@ -329,6 +335,7 @@ impl SettingsForm {
         Self {
             language: settings.language,
             autostart: settings.autostart,
+            privacy: settings.privacy,
             summary_visible: preferences.visible,
             summary_slots: preferences.slots,
             urgent_first: preferences.urgent_first,
@@ -388,6 +395,7 @@ impl SettingsForm {
         let mut next = settings.clone();
         next.language = self.language;
         next.autostart = self.autostart;
+        next.privacy = self.privacy;
         next.alerts.warning_percent = self.warning_percent;
         next.alerts.emergency_percent = self.emergency_percent;
         next.alerts.toast_enabled = self.toast_enabled;
@@ -456,6 +464,29 @@ impl SettingsStore {
 
     /// 读取设置；缺失返回默认值。损坏或版本不兼容时返回错误，不覆盖原文件。
     pub fn load(&self) -> Result<Settings, SettingsError> {
+        let mut loaded = self.load_main()?;
+        loaded.privacy = self.privacy();
+        Ok(loaded)
+    }
+    /// A damaged or inaccessible flag is treated as private.
+    pub fn privacy(&self) -> bool {
+        match fs::File::open(self.root.join("privacy.json")) {
+            Ok(f) => {
+                let mut value = String::new();
+                f.take(8).read_to_string(&mut value).is_err() || value != "false"
+            }
+            Err(e) => e.kind() != io::ErrorKind::NotFound,
+        }
+    }
+    pub fn set_privacy(&self, enabled: bool) -> Result<(), SettingsError> {
+        let _lock = self.lock()?;
+        crate::config::atomic_write(
+            &self.root.join("privacy.json"),
+            if enabled { b"true" } else { b"false" },
+        )?;
+        Ok(())
+    }
+    fn load_main(&self) -> Result<Settings, SettingsError> {
         let file = match fs::File::open(self.path()) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -482,7 +513,10 @@ impl SettingsStore {
 
     /// 读取设置；文件损坏时回退默认值，不改写原文件。
     pub fn load_or_default(&self) -> Settings {
-        self.load().unwrap_or_default()
+        self.load().unwrap_or_else(|_| Settings {
+            privacy: self.privacy(),
+            ..Default::default()
+        })
     }
 
     pub fn save(&self, settings: &Settings) -> Result<(), SettingsError> {
@@ -514,6 +548,7 @@ impl SettingsStore {
             .as_ref()
             .map(|(_, parsed)| parsed.clone())
             .unwrap_or_default();
+        settings.privacy = self.privacy();
         edit(&mut settings);
         if !settings.validate() {
             return Err(SettingsError::Invalid);

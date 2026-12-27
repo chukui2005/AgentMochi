@@ -37,6 +37,7 @@ pub struct Entry {
     pub stale: bool,
     pub urgent: bool,
     pub history_error: bool,
+    pub renewal_days: Option<i64>,
     pub series: Vec<Series>,
 }
 #[derive(Default)]
@@ -70,7 +71,7 @@ impl Series {
             format!("{name} ({})", self.unit)
         }
     }
-    fn is_percentage(&self) -> bool {
+    pub fn is_percentage(&self) -> bool {
         matches!(self.unit.as_str(), "%" | "raw %")
     }
 
@@ -138,6 +139,8 @@ impl Series {
     }
     pub fn title(&self, en: bool) -> String {
         match (self.label.as_str(), en) {
+            ("Private", false) => "隐私模式".into(),
+            ("Private", true) => "Privacy mode".into(),
             ("Relay", false) => "站点剩余".into(),
             ("Relay", true) => "Remaining".into(),
             ("Balance", false) => "可用余额".into(),

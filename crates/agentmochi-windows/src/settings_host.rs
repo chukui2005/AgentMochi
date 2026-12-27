@@ -46,6 +46,7 @@ pub(crate) enum Page {
 enum Input {
     Start(Box<SettingsForm>, String, Page),
     Show(Page),
+    Privacy(bool),
     Notice(String),
     Error(String),
 }
@@ -85,6 +86,7 @@ pub(crate) struct Client {
     child: Child,
     tx: SyncSender<Input>,
     pub replies: Receiver<Reply>,
+    privacy: bool,
     notice: String,
 }
 impl Client {
@@ -138,12 +140,14 @@ impl Client {
                     }
                 }
             })?;
+        let privacy = form.privacy;
         tx.try_send(Input::Start(Box::new(form), notice.clone(), accounts))
             .map_err(|_| invalid())?;
         Ok(Self {
             child,
             tx,
             replies,
+            privacy,
             notice,
         })
     }
@@ -159,7 +163,10 @@ impl Client {
             Err(mpsc::TrySendError::Disconnected(_))
         )
     }
-    pub fn update(&mut self, notice: &str) {
+    pub fn update(&mut self, notice: &str, privacy: bool) {
+        if self.privacy != privacy && self.tx.try_send(Input::Privacy(privacy)).is_ok() {
+            self.privacy = privacy;
+        }
         if self.notice != notice && self.tx.try_send(Input::Notice(notice.into())).is_ok() {
             self.notice = notice.into();
         }
@@ -237,6 +244,7 @@ pub fn run(creator: AccountCreator, mut services: crate::services::Services) -> 
                 match event {
                     Input::Show(accounts) => window.recall(accounts),
                     Input::Notice(s) => window.update_notice(&s),
+                    Input::Privacy(enabled) => window.update_privacy(enabled),
                     Input::Error(s) => window.set_notice(Some(s)),
                     Input::Start(..) => return Err(invalid()),
                 }

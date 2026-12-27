@@ -9,6 +9,28 @@ use agentmochi_core::{config::ConfigStore, model::Provider, summary::DataState};
 use agentmochi_ui::{Board, Entry, Series};
 use std::path::Path;
 
+fn redact(board: &mut Board) {
+    for e in &mut board.entries {
+        // The native header and timeline already render the numeric ID.
+        e.alias.clear();
+        e.renewal_days = None;
+        e.series.retain(|s| s.is_percentage());
+        for s in &mut e.series {
+            s.used = None;
+            if !s.key.starts_with("quota/") && !s.key.starts_with("copilot/") && s.unit != "raw %" {
+                s.label = String::new();
+            }
+        }
+        if e.series.is_empty() {
+            e.series.push(Series {
+                key: "private".into(),
+                label: "Private".into(),
+                ..Default::default()
+            });
+        }
+    }
+}
+
 fn name(p: Provider) -> &'static str {
     match p {
         Provider::ClaudeCode => "Claude Code",
@@ -190,9 +212,27 @@ pub fn load(root: &Path, urgent: &[agentmochi_core::model::Account]) -> Board {
             updated: local.observation.last_success_unix,
             stale: local.observation.state != DataState::Ok,
             history_error,
+            renewal_days: None,
         });
     }
-    crate::relays::append_to(&mut board, root, now);
+    let privacy = agentmochi_core::settings::SettingsStore::new(root).privacy();
+    if privacy {
+        redact(&mut board);
+    } else {
+        use agentmochi_core::subscriptions;
+        if let Ok(plans) = subscriptions::load(root, &config.accounts)
+            && !plans.is_empty()
+        {
+            let today = subscriptions::today();
+            for entry in &mut board.entries {
+                entry.renewal_days = plans
+                    .iter()
+                    .find(|p| p.id == entry.id)
+                    .and_then(|p| p.days(&today).ok());
+            }
+        }
+        crate::relays::append_to(&mut board, root, now);
+    }
     board
 }
 
@@ -252,5 +292,155 @@ mod tests {
         assert_eq!(series.len(), 2);
         assert_eq!(series[0].points, [(10, 62.)]);
         assert_eq!(series[1].points, [(10, 44.)]);
+    }
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+    use crate::{accounts, cache, panel, settings};
+    use agentmochi_core::{
+        settings::{Language, Settings, SettingsForm, SettingsStore},
+        subscriptions::{self, Plan, Task},
+        summary::Preferences,
+    };
+
+    #[test]
+    fn private_surfaces_hide_amounts_and_renewals_without_changing_account_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = ConfigStore::new(root);
+        let a = accounts::add(root, &store, Provider::Deepseek, "Synthetic", true).unwrap();
+        let now = agentmochi_ui::now();
+        let snapshot = cache::Snapshot {
+            status: cache::SnapshotStatus::Ok,
+            last_success_unix: Some(now),
+            last_attempt_unix: now,
+            metrics: vec![
+                serde_json::from_value(
+                    serde_json::json!({"kind":"balance","currency":"CNY","available":"37.51"}),
+                )
+                .unwrap(),
+            ],
+        };
+        assert_eq!(
+            cache::write_snapshot_locked(
+                &store,
+                root,
+                &store.load().unwrap(),
+                a.provider,
+                a.id,
+                snapshot
+            )
+            .unwrap(),
+            cache::WriteOutcome::Written
+        );
+        let p = Plan {
+            title: "Test".into(),
+            price: "31.90".into(),
+            ..Plan::new(&a)
+        };
+        subscriptions::execute(root, Task::Save { old: None, new: p }).unwrap();
+        let data = load(root, &[]);
+        assert_eq!(data.entries[0].renewal_days, Some(0));
+        assert_eq!(data.entries[0].series[0].value.as_deref(), Some("37.51"));
+        let mut f = SettingsForm::from_parts(&Settings::default(), &Preferences::default(), 180);
+        f.privacy = true;
+        assert!(
+            settings::apply_settings_form(root, &f, now)
+                .unwrap()
+                .privacy
+        );
+        let panel = panel::build_panel(root, now, "");
+        let row = &panel.rows[0];
+        assert_eq!(row.account, a);
+        assert_eq!(row.public_alias(), "••••");
+        assert!(row.confirmation.is_none() && row.hover.readings.is_empty());
+        assert!(!row.lines.join(" ").contains("37.51"));
+        assert!(
+            panel
+                .summary
+                .cells
+                .iter()
+                .all(|c| !c.text.contains("37.51"))
+        );
+        let data = load(root, &[]);
+        let e = &data.entries[0];
+        assert!(e.alias.is_empty());
+        assert_eq!(e.renewal_days, None);
+        assert_eq!(e.series[0].key, "private");
+        assert!(e.series[0].value.is_none() && e.series[0].points.is_empty());
+        f.privacy = false;
+        settings::apply_settings_form(root, &f, now).unwrap();
+        assert!(!SettingsStore::new(root).privacy());
+        let restored = load(root, &[]);
+        assert_eq!(restored.entries[0].alias, "Synthetic");
+        assert_eq!(
+            restored.entries[0].series[0].value.as_deref(),
+            Some("37.51")
+        );
+        accounts::delete(root, &store, a.id, &|_, _| true, now).unwrap();
+        assert!(subscriptions::load(root, &[a]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn privacy_survives_corrupt_settings_and_invalid_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = SettingsStore::new(root);
+        assert!(!store.privacy());
+        std::fs::write(root.join("privacy.json"), b"corrupt").unwrap();
+        assert!(store.privacy());
+        let mut f = SettingsForm::from_parts(&Settings::default(), &Preferences::default(), 180);
+        f.refresh_seconds = 0;
+        assert!(settings::apply_settings_form(root, &f, 1).is_err());
+        std::fs::write(store.path(), b"bad").unwrap();
+        assert!(store.load_or_default().privacy);
+        let mut alert = agentmochi_windows::UiEvent {
+            account_id: 12,
+            provider: Provider::Codex,
+            kind: agentmochi_core::alerts::EventKind::Panic,
+            title: "Synthetic".into(),
+            body: "USD 37.51".into(),
+            language: Language::EnUs,
+        };
+        alert.redact("Codex", Language::ZhCn);
+        assert_eq!(alert.title, "Codex");
+        assert!(!alert.body.contains("37.51"));
+    }
+
+    #[test]
+    fn privacy_retains_percentages_only_and_drops_used_amounts() {
+        let mut b = Board {
+            entries: vec![Entry {
+                id: 11,
+                alias: "Example".into(),
+                renewal_days: Some(4),
+                series: vec![
+                    Series {
+                        key: "quota/window".into(),
+                        label: "7 d".into(),
+                        unit: "%".into(),
+                        value: Some("24".into()),
+                        used: Some("11.99".into()),
+                        ..Default::default()
+                    },
+                    Series {
+                        key: "credits/x".into(),
+                        unit: "".into(),
+                        value: Some("565".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+        };
+        redact(&mut b);
+        let e = &b.entries[0];
+        assert!(e.alias.is_empty());
+        assert_eq!(e.renewal_days, None);
+        assert_eq!(e.series.len(), 1);
+        assert_eq!(e.series[0].value.as_deref(), Some("24"));
+        assert!(e.series[0].used.is_none());
     }
 }

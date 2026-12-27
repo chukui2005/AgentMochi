@@ -1348,7 +1348,13 @@ pub(crate) fn observe_account_alerts_with(
     update
         .events
         .iter()
-        .map(|event| ui_event_for(event, view, &local.account.alias, settings.language))
+        .map(|event| {
+            let mut ui = ui_event_for(event, view, &local.account.alias, settings.language);
+            if settings.privacy {
+                ui.redact(provider_display(ui.provider), settings.language);
+            }
+            ui
+        })
         .collect()
 }
 

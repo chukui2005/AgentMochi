@@ -12,6 +12,14 @@ impl<'a> Reading<'a> {
     fn new(s: &'a Series, at: i64, en: bool) -> Self {
         let tr = tr(en);
         let expired = s.reset.is_some_and(|t| t <= at);
+        if s.key == "private" {
+            return Self {
+                value: None,
+                unlimited: Some("••••"),
+                percent: None,
+                note: tr("金额已隐藏", "Amount hidden").into(),
+            };
+        }
         let unlimited = (s.unlimited && !expired).then_some(tr("不限", "Unlimited"));
         let value = s
             .value
@@ -51,6 +59,38 @@ impl<'a> Reading<'a> {
             Some(v) => format!("{v} {}", s.unit),
         }
     }
+}
+
+fn pace_note(e: &Entry, s: &Series, at: i64, en: bool) -> Option<String> {
+    if e.stale || s.unit != "%" || !s.key.starts_with("quota/") {
+        return None;
+    }
+    let sampled = e.updated?;
+    let end = s.reset?;
+    let (n, unit) = s.label.split_once(' ')?;
+    let span = n.parse::<i64>().ok()?.checked_mul(match unit {
+        "min" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        _ => return None,
+    })?;
+    let start = end.checked_sub(span)?;
+    if span <= 0 || !(start..end).contains(&sampled) || at < sampled || at >= end {
+        return None;
+    }
+    let left = s.number()?;
+    if !(0.0..=100.0).contains(&left) {
+        return None;
+    }
+    let ahead = (100. * (end - sampled) as f64 / span as f64 - left).round() as i64;
+    Some(match (ahead, en) {
+        (0, true) => "On pace for this period".into(),
+        (0, false) => "用量与周期进度持平".into(),
+        (d, true) if d > 0 => format!("{d} pp above even pace"),
+        (d, true) => format!("{} pp below even pace", -d),
+        (d, false) if d > 0 => format!("比均匀用量快 {d} 个百分点"),
+        (d, false) => format!("比均匀用量慢 {} 个百分点", -d),
+    })
 }
 
 fn fitted(c: &mut dyn Paint, value: &str, preferred: f32, max: f32) -> f32 {
@@ -162,6 +202,17 @@ impl View {
         if s.label == "Balance" {
             note.push_str(tr("  ·  暂无模型占比", "  ·  No model split"));
         }
+        if let Some(pace) = pace_note(e, s, at, self.en) {
+            note = pace
+        }
+        if let Some(days) = e.renewal_days.filter(|d| *d <= 7) {
+            note = match days {
+                0 => tr("订阅今天续费", "Subscription renews today").into(),
+                d if d < 0 => tr("续费日期已过 · 请核对", "Renewal date passed").into(),
+                d if self.en => format!("Renewal in {d} d"),
+                d => format!("订阅将在 {d} 天后续费"),
+            }
+        }
         c.text([19., 473., 255., 38.], &note, 13., INK, LEFT, false);
         let w = if self.en { 148. } else { 112. };
         self.primary(
@@ -262,6 +313,69 @@ fn rail(c: &mut dyn Paint, pct: f32, y: f32, ink: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pace_is_measured_at_the_sample_and_expires_at_reset() {
+        let mut e = Entry {
+            updated: Some(9000),
+            ..Default::default()
+        };
+        let mut s = Series {
+            key: "quota/session".into(),
+            label: "5 h".into(),
+            unit: "%".into(),
+            value: Some("35".into()),
+            reset: Some(18000),
+            ..Default::default()
+        };
+        assert_eq!(
+            pace_note(&e, &s, 10000, false).as_deref(),
+            Some("比均匀用量快 15 个百分点")
+        );
+        assert_eq!(pace_note(&e, &s, 18000, true), None);
+        assert_eq!(pace_note(&e, &s, 8999, true), None);
+        e.stale = true;
+        assert!(pace_note(&e, &s, 10000, true).is_none());
+        e.stale = false;
+        s.reset = Some(27001);
+        assert!(pace_note(&e, &s, 10000, true).is_none());
+        s.reset = Some(18000);
+        s.value = Some("60".into());
+        assert_eq!(
+            pace_note(&e, &s, 9000, true).as_deref(),
+            Some("10 pp below even pace")
+        );
+        s.value = Some("110".into());
+        assert!(pace_note(&e, &s, 9000, true).is_none());
+        s.value = None;
+        assert!(pace_note(&e, &s, 9000, true).is_none());
+        s.value = Some("0".into());
+        s.label = "unknown".into();
+        assert!(pace_note(&e, &s, 9000, true).is_none());
+    }
+    #[test]
+    fn weekly_pace_rejects_overflow_and_counters() {
+        let e = Entry {
+            updated: Some(302400),
+            ..Default::default()
+        };
+        let mut s = Series {
+            key: "quota/weekly".into(),
+            unit: "%".into(),
+            label: "7 d".into(),
+            value: Some("50".into()),
+            reset: Some(604800),
+            ..Default::default()
+        };
+        assert_eq!(
+            pace_note(&e, &s, 303000, true).as_deref(),
+            Some("On pace for this period")
+        );
+        s.unit = "USD".into();
+        assert_eq!(pace_note(&e, &s, 303000, true), None);
+        s.unit = "%".into();
+        s.label = format!("{} d", i64::MAX);
+        assert_eq!(pace_note(&e, &s, 303000, true), None);
+    }
     #[test]
     fn no_invented_proportions_or_restored_balances() {
         let mut s = Series {

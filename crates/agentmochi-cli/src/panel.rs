@@ -179,11 +179,20 @@ fn build_panel_internal(
         .map(|config| risk::assess_locals(root, config, &locals, settings, now_unix))
         .unwrap_or_default();
     let mut ball_account = None;
-    let (summary, pages) = if preferences.visible {
+    let (mut summary, pages) = if preferences.visible {
         let overrides = risk::summary_overrides(&risks);
         let labels: std::collections::BTreeMap<u64, String> = locals
             .iter()
-            .map(|local| (local.account.id, local.account.alias.clone()))
+            .map(|local| {
+                (
+                    local.account.id,
+                    if settings.privacy {
+                        format!("#{}", local.account.id)
+                    } else {
+                        local.account.alias.clone()
+                    },
+                )
+            })
             .collect();
         let input = summary_input_from_locals_with_active(&locals, active);
         let (mut summary, pages, selected) = agentmochi_core::summary::summarize_for_panel(
@@ -245,6 +254,14 @@ fn build_panel_internal(
             1,
         )
     };
+    if settings.privacy {
+        for cell in &mut summary.cells {
+            cell.text = cell
+                .percent
+                .map(|p| format!("{p}%"))
+                .unwrap_or_else(|| "•••".into());
+        }
+    }
     let rows = locals
         .iter()
         .map(|local| {
@@ -414,12 +431,25 @@ fn detail_for(
     let urgent = risk_view
         .map(|view| view.assessment.level.is_urgent() || view.assessment.auth_failed)
         .unwrap_or_else(|| is_urgent(&local.observation));
+    if settings.privacy {
+        lines.truncate(1);
+        lines.push(localized(
+            language,
+            "隐私模式已开启，已隐藏账号名称和具体读数。",
+            "Privacy mode hides names and individual readings.",
+        ));
+    }
     Detail {
+        private: settings.privacy,
         account: local.account.clone(),
         urgent,
-        hover: hover::summary(local, risk_view, now_unix, language).into(),
+        hover: if settings.privacy {
+            Default::default()
+        } else {
+            hover::summary(local, risk_view, now_unix, language).into()
+        },
         lines,
-        confirmation,
+        confirmation: if settings.privacy { None } else { confirmation },
     }
 }
 

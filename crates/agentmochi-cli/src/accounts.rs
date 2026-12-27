@@ -293,6 +293,7 @@ pub fn delete(
     claude::remove_claude_sample(root, id).map_err(|_| AccountCommandError::Io)?;
     coordination::remove_marker(root, account.provider, id);
     coordination::remove_schedule(root, account.provider, id);
+    agentmochi_core::subscriptions::forget(root, id).map_err(|_| AccountCommandError::Io)?;
     let credential = root.join("credentials").join(format!("{id}.dpapi"));
     let credential_removed = match std::fs::remove_file(&credential) {
         Ok(()) => true,

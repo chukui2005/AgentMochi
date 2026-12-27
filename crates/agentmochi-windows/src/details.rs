@@ -200,7 +200,7 @@ impl Content for Accounts {
                                 RichText::new(format!(
                                     "{}   {}",
                                     crate::settings_window::service_name(row.account.provider),
-                                    row.account.alias
+                                    row.public_alias()
                                 ))
                                 .size(19.)
                                 .color(tone),
@@ -364,6 +364,7 @@ mod tests {
             (3, Provider::Deepseek, "备用"),
         ] {
             panel.rows.push(Detail {
+                private: false,
                 account: Account {
                     id,
                     provider,

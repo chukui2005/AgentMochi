@@ -153,9 +153,7 @@ impl Form {
                             } else {
                                 u.horizontal(|u| {
                                     let width = (u.available_width() - 114.).max(80.);
-                                    if u.add(TextEdit::singleline(&mut self.path).char_limit(1024).desired_width(width).hint_text(exe).margin(Margin::symmetric(9, 5)))
-                                        .changed()
-                                    {
+                                    if u.add(TextEdit::singleline(&mut self.path).char_limit(1024).desired_width(width).hint_text(exe).margin(Margin::symmetric(9, 5))).changed() {
                                         self.report.state = State::Ready;
                                     }
                                     if u.button(tr("浏览…", "Browse…")).clicked() {

@@ -203,6 +203,7 @@ fn validate_bundle(bundle: ExportBundle) -> Result<ImportPlan, ImportError> {
         schema_version: SETTINGS_SCHEMA_VERSION,
         language: bundle.settings.language,
         autostart: bundle.settings.autostart,
+        privacy: false,
         alerts: bundle.settings.alerts,
         skin: bundle.settings.skin,
         history_retention_days: bundle.settings.history_retention_days,

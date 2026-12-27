@@ -195,7 +195,7 @@ pub fn context_for(
         RefreshPlan::Single(row) => Some(format!(
             "{}{}{}",
             if english { "Refresh (" } else { "刷新（" },
-            interact::truncate(&row.account.alias, interact::ALIAS_MAX_CHARS),
+            interact::truncate(row.public_alias(), interact::ALIAS_MAX_CHARS),
             if english { ")" } else { "）" }
         )),
         RefreshPlan::Group(_, count) => Some(if english {
@@ -328,6 +328,7 @@ mod tests {
 
     fn detail(id: u64, provider: Provider, alias: &str, urgent: bool, confirm: bool) -> Detail {
         Detail {
+            private: false,
             account: Account {
                 id,
                 provider,

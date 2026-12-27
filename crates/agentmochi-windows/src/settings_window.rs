@@ -2,6 +2,7 @@
 mod connections;
 mod onboarding;
 mod relays;
+mod subscriptions;
 use crate::{interact::Request, panels::*, tray::post_request};
 use agentmochi_core::{
     model::Provider,
@@ -28,7 +29,7 @@ pub(crate) fn service_name(provider: Provider) -> &'static str {
 
 const WINDOW_TITLE_ZH: &str = "AgentMochi 设置";
 const WINDOW_TITLE_EN: &str = "AgentMochi Settings";
-const PAGES: [(&str, &str, &str, &str); 7] = [
+const PAGES: [(&str, &str, &str, &str); 8] = [
     (
         "通用",
         "General",
@@ -70,6 +71,12 @@ const PAGES: [(&str, &str, &str, &str); 7] = [
         "Relays",
         "手动查询余额。每个站点使用独立的密钥。",
         "Check balances manually. Each site uses its own key.",
+    ),
+    (
+        "订阅",
+        "Subscriptions",
+        "记录费用和下一次续费日期。这里只修改本机记录。",
+        "Track costs and the next renewal. Changes stay on this PC.",
     ),
 ];
 
@@ -295,8 +302,10 @@ fn fixed_selectors(u: &mut Ui, selected: &mut Vec<Provider>, en: bool) {
 pub type SettingsWindow = Window<Draft>;
 pub struct Draft {
     account: onboarding::Form,
+    saved_privacy: bool,
     connections: connections::Form,
     relays: relays::Form,
+    plans: subscriptions::Form,
     skin_jobs: Vec<std::thread::JoinHandle<()>>,
     form: SettingsForm,
     refresh: String,
@@ -336,8 +345,10 @@ impl Draft {
     fn new(f: SettingsForm, notice: &str) -> Self {
         Self {
             account: Default::default(),
+            saved_privacy: f.privacy,
             connections: Default::default(),
             relays: Default::default(),
+            plans: Default::default(),
             skin_jobs: Vec::new(),
             refresh: f.refresh_seconds.to_string(),
             retention: f.history_retention_days.to_string(),
@@ -477,6 +488,7 @@ impl SettingsWindow {
         draft.account.creator = Some(creator);
         draft.connections.service = Some(services.connector);
         draft.relays.service = Some(services.relays);
+        draft.plans.service = Some(services.plans);
         self.state.replace(draft);
         self.recall(page);
     }
@@ -506,6 +518,7 @@ impl SettingsWindow {
         draft.account.finish();
         draft.connections.finish();
         draft.relays.finish();
+        draft.plans.finish();
         for work in draft.skin_jobs.drain(..) {
             let _ = work.join();
         }
@@ -533,6 +546,16 @@ impl SettingsWindow {
     #[cfg(test)]
     pub fn update(&self, panel: &crate::Panel, _settings: &Settings) {
         self.update_notice(&panel.notice);
+    }
+    pub fn update_privacy(&self, enabled: bool) {
+        let mut draft = self.state.borrow_mut();
+        draft.saved_privacy = enabled;
+        if enabled {
+            draft.account.clear_key();
+            draft.relays.clear();
+        }
+        drop(draft);
+        self.redraw();
     }
     pub fn update_notice(&self, notice: &str) {
         if !self.visible() || self.state.borrow().last_notice == notice {
@@ -611,6 +634,7 @@ impl Content for Draft {
         let f = &mut self.form;
         let en = f.language.is_en();
         let t = labels(f.language);
+        let private = f.privacy || self.saved_privacy;
         sidebar(ui, if en { "Settings" } else { "设置" }, |u| {
             let symbols = [
                 Symbol::General,
@@ -620,6 +644,7 @@ impl Content for Draft {
                 Symbol::Add,
                 Symbol::Connect,
                 Symbol::Relay,
+                Symbol::Calendar,
             ];
             for (i, ((zh, eng, ..), symbol)) in PAGES.iter().zip(symbols).enumerate() {
                 if nav(u, if en { eng } else { zh }, i == self.page, Some(symbol)) && self.page != i
@@ -628,10 +653,13 @@ impl Content for Draft {
                     if self.page == 6 {
                         self.relays.clear();
                     }
-                    if i == 6 {
+                    if i == 7 && !private {
+                        self.plans.open();
+                    }
+                    if i == 6 && !private {
                         self.relays.open(None)
                     }
-                    if i == 5 {
+                    if i == 5 && !private {
                         self.connections.inspect(None);
                     }
                     self.page = i;
@@ -639,12 +667,39 @@ impl Content for Draft {
             }
         });
         let (zh, eng, sub, desc) = PAGES[self.page];
+        if private && self.page >= 4 {
+            header(
+                ui,
+                if en { eng } else { zh },
+                if en {
+                    "Privacy mode is on."
+                } else {
+                    "隐私模式已开启。"
+                },
+            );
+            body(ui, "private-page", |u| {
+                group(u, |u| {
+                    u.label(if en {
+                        "Turn off privacy mode in General and save to manage account data."
+                    } else {
+                        "如需管理账号，请在「通用」中关闭隐私模式并保存。"
+                    });
+                    if primary(u, if en { "General" } else { "前往通用" }).clicked() {
+                        self.page = 0;
+                    }
+                });
+            });
+            return None;
+        }
         if self.page == 4 {
             return self.account.draw(ui, en);
         }
         header(ui, if en { eng } else { zh }, if en { desc } else { sub });
         if self.page == 5 {
             return self.connections.draw(ui, en);
+        }
+        if self.page == 7 {
+            return self.plans.draw(ui, en);
         }
         if self.page == 6 {
             return self.relays.draw(ui, en);
@@ -663,6 +718,16 @@ impl Content for Draft {
                         });
                         toggle(u, t.autostart, &mut f.autostart);
                         toggle(u, t.visible, &mut f.summary_visible);
+                        toggle(u, if en { "Privacy mode" } else { "隐私模式" }, &mut f.privacy);
+                        u.label(
+                            RichText::new(if en {
+                                "Hide account names, balances and billing details. Percentages stay visible."
+                            } else {
+                                "共享屏幕时隐藏账号名、金额和订阅信息，保留额度百分比。"
+                            })
+                            .size(13.)
+                            .color(SUB),
+                        );
                     });
                     group(u, |u| {
                         field(u, t.refresh, &mut self.refresh, 100.);
@@ -675,21 +740,14 @@ impl Content for Draft {
                             u.set_height(ROW);
                             u.label(t.mode);
                             u.with_layout(Layout::right_to_left(Align::Center), |u| {
-                                picker("taskbar_mode", 176., 300.)
-                                    .selected_text(mode_label(f.language, f.summary_mode))
-                                    .show_ui(u, |u| {
-                                        for m in SummaryMode::ALL {
-                                            if nav(
-                                                u,
-                                                mode_label(f.language, m),
-                                                m == f.summary_mode,
-                                                None,
-                                            ) {
-                                                f.summary_mode = m;
-                                                u.close();
-                                            }
+                                picker("taskbar_mode", 176., 300.).selected_text(mode_label(f.language, f.summary_mode)).show_ui(u, |u| {
+                                    for m in SummaryMode::ALL {
+                                        if nav(u, mode_label(f.language, m), m == f.summary_mode, None) {
+                                            f.summary_mode = m;
+                                            u.close();
                                         }
-                                    });
+                                    }
+                                });
                             });
                         });
                         toggle(u, t.urgent, &mut f.urgent_first);
@@ -699,11 +757,7 @@ impl Content for Draft {
                             f.summary_slots = if three { 3 } else { 2 };
                         }
                     });
-                    u.label(
-                        RichText::new(mode_hint(f.summary_mode, en))
-                            .size(13.)
-                            .color(SUB),
-                    );
+                    u.label(RichText::new(mode_hint(f.summary_mode, en)).size(13.).color(SUB));
                     u.add_space(8.);
                     if f.summary_mode == SummaryMode::Ball {
                         ring_legend(u, en);
@@ -715,16 +769,13 @@ impl Content for Draft {
                             fixed_selectors(u, &mut self.fixed, en);
                         });
                     }
-                    if f.summary_mode == SummaryMode::Carousel
-                        || self.repair == Some(Repair::Carousel)
-                    {
+                    if f.summary_mode == SummaryMode::Carousel || self.repair == Some(Repair::Carousel) {
                         group(u, |u| {
                             toggle(u, t.carousel_all, &mut f.carousel_all);
                             field(u, t.carousel_interval, &mut self.carousel, 100.);
                         });
                     }
-                    if f.summary_mode == SummaryMode::Active || self.repair == Some(Repair::Active)
-                    {
+                    if f.summary_mode == SummaryMode::Active || self.repair == Some(Repair::Active) {
                         group(u, |u| {
                             field(u, t.active_window, &mut self.active, 100.);
                         });
@@ -749,10 +800,7 @@ impl Content for Draft {
                     group(u, |u| {
                         toggle(u, t.character, &mut f.character_enabled);
                         u.separator();
-                        let r = u.add(
-                            Button::new(RichText::new(t.skin_note).color(INK))
-                                .min_size(vec2(u.available_width(), 44.)),
-                        );
+                        let r = u.add(Button::new(RichText::new(t.skin_note).color(INK)).min_size(vec2(u.available_width(), 44.)));
                         if r.clicked() {
                             action = Some(Command::Skin(r.rect.left_bottom()));
                         }

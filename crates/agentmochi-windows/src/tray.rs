@@ -222,6 +222,7 @@ pub fn run(
         details: RefCell::new(None),
         settings_window: RefCell::new(None),
         character: RefCell::new(None),
+        private: Cell::new(false),
         requests,
         background: RefCell::new(background),
         background_started: Cell::new(false),
@@ -377,6 +378,7 @@ struct TrayRuntime {
     details: RefCell<Option<Rc<details::Details>>>,
     settings_window: RefCell<Option<settings_host::Client>>,
     character: RefCell<Option<Rc<character_window::CharacterWindow>>>,
+    private: Cell<bool>,
     requests: Rc<RefCell<Vec<Request>>>,
     background: RefCell<Option<Box<dyn TrayBackground>>>,
     background_started: Cell<bool>,
@@ -650,9 +652,10 @@ fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
         details.update(&panel, &panel.summary);
     }
     if let Some(client) = runtime.settings_window.borrow_mut().as_mut() {
-        client.update(&panel.notice);
+        client.update(&panel.notice, settings.privacy);
     }
-    if !settings.alerts.character_enabled
+    let entered_privacy = !runtime.private.replace(settings.privacy) && settings.privacy;
+    if (entered_privacy || !settings.alerts.character_enabled)
         && let Some(window) = runtime.character.borrow().clone()
     {
         window.hide();
@@ -686,7 +689,14 @@ fn handle_ui_events(
     }
     // One window per batch. A subsequent warning must not overwrite an emergency.
     let mut chosen = None;
-    for event in events {
+    for mut event in events {
+        // Alerts can be queued before the user turns on privacy mode.
+        if settings.privacy {
+            event.redact(
+                crate::settings_window::service_name(event.provider),
+                settings.language,
+            );
+        }
         if settings.alerts.toast_enabled {
             let hicon = runtime.icon.get();
             if !hicon.is_null() {

@@ -19,7 +19,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agentmochi-adapters"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "agentmochi-core",
  "reqwest",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "agentmochi-cli"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "agentmochi-adapters",
  "agentmochi-core",
@@ -52,8 +52,9 @@ dependencies = [
 
 [[package]]
 name = "agentmochi-core"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
+ "chrono",
  "rusqlite",
  "rust_decimal",
  "serde",
@@ -66,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "agentmochi-ui"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "chrono",
  "egui",
@@ -76,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "agentmochi-windows"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "agentmochi-core",
  "agentmochi-ui",

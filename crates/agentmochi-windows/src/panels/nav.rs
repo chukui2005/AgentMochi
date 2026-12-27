@@ -12,6 +12,7 @@ pub enum Symbol {
     Add,
     Connect,
     Relay,
+    Calendar,
     Service(&'static str),
 }
 impl Symbol {
@@ -85,6 +86,19 @@ impl Symbol {
                 ]);
                 p.line_segment([pt(5., -8.), pt(5., -2.)], stroke);
                 p.line_segment([pt(2., -5.), pt(8., -5.)], stroke);
+            }
+            Self::Calendar => {
+                p.rect_stroke(
+                    Rect::from_center_size(pt(0., 1.), vec2(15., 13.)),
+                    2.,
+                    stroke,
+                    StrokeKind::Middle,
+                );
+                for x in [-4., 4.] {
+                    p.line_segment([pt(x, -8.), pt(x, -4.)], stroke);
+                }
+                path(&[[-7., -1.], [7., -1.]]);
+                path(&[[-3., 3.], [-1., 5.], [3., 1.]]);
             }
             Self::Relay => {
                 for y in [-4., 4.] {
@@ -207,7 +221,7 @@ pub fn account_nav(ui: &mut Ui, row: &crate::Detail, label: &str, on: bool, en: 
     line(
         p,
         Rect::from_min_size(left, vec2(w, 20.)),
-        &acct.alias,
+        row.public_alias(),
         14.,
         INK,
     );

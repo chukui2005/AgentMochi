@@ -132,6 +132,25 @@ fn compact_hover_only_repaints_on_control_changes() {
 }
 
 #[test]
+fn leaving_inspection_restores_every_label_bound_and_control() {
+    let b = quotas(2);
+    for english in [true, false] {
+        let mut v = View::new(Some(42), english);
+        let labels = frame(&mut v, &b).1.0;
+        let controls = v.controls.clone();
+        for p in [[180., 360.], [320., 330.], [390., 340.]] {
+            assert!(v.move_pointer(p));
+            assert_ne!(frame(&mut v, &b).1.0, labels);
+            v.leave();
+            assert_eq!(frame(&mut v, &b).1.0, labels);
+            assert_eq!(v.controls, controls);
+            assert_eq!(v.account, Some(42));
+            assert_eq!(v.metric, 0);
+        }
+    }
+}
+
+#[test]
 fn stable_hit_boxes_and_no_invisible_click_target() {
     let mut v = View::new(None, false);
     let b = quotas(3);

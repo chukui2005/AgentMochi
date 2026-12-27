@@ -257,7 +257,7 @@ pub fn row_title_for(row: &Detail, language: Language) -> String {
     let mut title = format!(
         "{} {} · ID {}",
         provider_mark(row.account.provider),
-        truncate(&row.account.alias, ALIAS_MAX_CHARS),
+        truncate(row.public_alias(), ALIAS_MAX_CHARS),
         row.account.id
     );
     if row.urgent {
@@ -307,7 +307,7 @@ fn account_name(panel: &Panel, row: &Detail) -> String {
     }) {
         format!(
             "{service} · {}",
-            truncate(&row.account.alias, ALIAS_MAX_CHARS)
+            truncate(row.public_alias(), ALIAS_MAX_CHARS)
         )
     } else {
         service.into()
@@ -469,6 +469,7 @@ mod tests {
 
     fn detail(id: u64, provider: Provider, alias: &str, urgent: bool, confirm: bool) -> Detail {
         Detail {
+            private: false,
             account: Account {
                 id,
                 provider,

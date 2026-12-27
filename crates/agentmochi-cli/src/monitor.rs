@@ -1196,13 +1196,10 @@ fn apply_setting(root: &Path, action: Action) -> String {
             }
             return localized(
                 language,
+                &format!("已切换查看账号为 #{}，第三方登录和计费不变。", account.id),
                 &format!(
-                    "已切换查看账号为 #{}（{}）：仅改变麻薯的摘要与默认查看对象，不改变第三方登录、配置或计费账号。",
-                    account.id, account.alias
-                ),
-                &format!(
-                    "Switched view account to #{} ({}): only changes what AgentMochi shows; third-party login, config and billing are unchanged.",
-                    account.id, account.alias
+                    "Switched view account to #{}. Sign-in and billing are unchanged.",
+                    account.id
                 ),
             );
         }

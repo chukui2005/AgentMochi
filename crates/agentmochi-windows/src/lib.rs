@@ -131,12 +131,24 @@ pub struct HoverReading {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Detail {
     pub account: Account,
+    /// Keep the dispatch identity intact and redact it only for presentation.
+    pub private: bool,
     pub urgent: bool,
     pub hover: std::sync::Arc<HoverSummary>,
     /// Fixed labels and sanitized values only. No credentials or raw upstream text.
     pub lines: Vec<String>,
     /// None when refresh is unavailable. Otherwise a one-shot consent prompt.
     pub confirmation: Option<String>,
+}
+
+impl Detail {
+    pub fn public_alias(&self) -> &str {
+        if self.private {
+            "••••"
+        } else {
+            &self.account.alias
+        }
+    }
 }
 
 /// 提醒事件到托盘 UI 的安全载荷：角色由 provider 决定，账号标签在标题/正文中。
@@ -148,6 +160,18 @@ pub struct UiEvent {
     pub title: String,
     pub body: String,
     pub language: Language,
+}
+
+impl UiEvent {
+    pub fn redact(&mut self, service: &str, language: Language) {
+        self.title = service.into();
+        self.language = language;
+        self.body = agentmochi_core::settings::localized(
+            language,
+            "用量状态有变化，请查看 AgentMochi。",
+            "Usage changed. Check AgentMochi.",
+        );
+    }
 }
 
 /// 只有额度首次进入预警或风险升级（含预测慌张）才弹 精灵；

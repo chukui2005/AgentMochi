@@ -6,8 +6,11 @@ use zeroize::Zeroizing;
 pub struct Services {
     pub connector: crate::connections::Connector,
     pub relays: Relays,
+    pub plans: Plans,
 }
 
+use agentmochi_core::subscriptions::{Overview, Result as PlanResult, Task};
+pub type Plans = Arc<dyn Fn(Task) -> PlanResult<Overview> + Send + Sync>;
 pub enum RelayJob {
     List,
     Preview(Site, Zeroizing<String>),

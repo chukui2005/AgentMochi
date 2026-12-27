@@ -73,6 +73,7 @@ impl TrayBackground for Fixture {
         if self.route != "empty" {
             p.ball_account = Some(1);
             p.rows.push(crate::Detail {
+                private: false,
                 account: Account {
                     id: 1,
                     provider: Provider::ClaudeCode,
