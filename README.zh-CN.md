@@ -19,14 +19,16 @@
 
 <p align="center">
   <picture>
+    <source media="(max-width: 600px) and (prefers-reduced-motion: no-preference)" srcset="docs/assets/readme/workflow-mobile-zh.webp" />
     <source media="(max-width: 600px)" srcset="docs/assets/readme/dashboard-zh.webp" />
     <source media="(prefers-reduced-motion: no-preference)" srcset="docs/assets/readme/workflow-zh.webp" />
-    <img src="docs/assets/readme/overview-zh.webp" width="920" alt="Claude Code 的 5 小时额度剩余 72%，周额度剩余 49%。面板显示了额度变化趋势和下次重置时间。" />
+    <img src="docs/assets/readme/overview-zh.webp" width="920" alt="Claude Code 的 5 小时额度只剩 15%，精灵打了个哈欠。点开任务栏用量环查看趋势和重置时间，片尾展示三种精灵预警动作。" />
   </picture>
 </p>
 
 <p align="center">
-  <sub>任务栏与面板并排演示，数据为虚构 · <a href="docs/assets/readme/workflow-zh.webp">查看操作演示</a> · <a href="docs/assets/readme/overview-zh.webp">查看静态图</a></sub>
+  <sub>预警时，精灵会在屏幕右下角出现 5 秒。</sub><br />
+  <sub>虚构数据 · 演示皮肤需<a href="docs/skins.md">另行导入</a> · <a href="docs/assets/readme/workflow-zh.webp">看完整演示</a> · <a href="docs/assets/readme/overview-zh.webp">查看静态图</a></sub>
 </p>
 
 准备让编程助手跑一个长任务？鼠标悬停在用量环上，先看还剩多少、何时重置。单击打开面板，切换查看 **Claude Code、OpenAI Codex、GitHub Copilot** 的额度，或核对 **DeepSeek API** 余额。AgentMochi 使用 Rust 与 egui 开发。
