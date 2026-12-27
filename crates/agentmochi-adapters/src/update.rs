@@ -150,13 +150,19 @@ fn sprite_with<T>(
 // The blocking update client cannot interrupt a stalled read. Drive the same
 // HTTPS/redirect policy on the settings worker, with cancellation while
 // awaiting headers or a chunk. No network worker survives the response.
-fn interruptible<T>(
+// reqwest arms timers in send() itself, before the first poll. Build
+// the future inside block_on even when the caller is a plain OS thread.
+fn interruptible<T, F>(
     rt: &tokio::runtime::Runtime,
     cancel: &AtomicBool,
-    op: impl std::future::Future<Output = std::result::Result<T, reqwest::Error>>,
-) -> Result<T> {
+    start: impl FnOnce() -> F,
+) -> Result<T>
+where
+    F: std::future::Future<Output = std::result::Result<T, reqwest::Error>>,
+{
     rt.block_on(async {
-        let mut op = std::pin::pin!(op);
+        cancelled(cancel)?;
+        let mut op = std::pin::pin!(start());
         loop {
             cancelled(cancel)?;
             if let Ok(out) = tokio::time::timeout(Duration::from_millis(80), &mut op).await {
@@ -179,7 +185,7 @@ impl Read for SpriteBody<'_> {
             return Ok(0);
         }
         while self.chunk.is_empty() {
-            let next = interruptible(&self.runtime, self.cancel, self.response.chunk())
+            let next = interruptible(&self.runtime, self.cancel, || self.response.chunk())
                 .map_err(std::io::Error::other)?;
             let Some(chunk) = next else {
                 return Ok(0);
@@ -209,11 +215,9 @@ pub fn sprite(pack: Pack, cancel: &AtomicBool) -> sprites::Result<impl Read + '_
         .build()
         .map_err(|_| Problem::Network)?;
     let response = sprite_with(pack, cancel, |url, left| {
-        let body = interruptible(
-            &runtime,
-            cancel,
-            client.get(url.clone()).timeout(left).send(),
-        )?;
+        let body = interruptible(&runtime, cancel, || {
+            client.get(url.clone()).timeout(left).send()
+        })?;
         Ok(Reply {
             status: body.status().as_u16(),
             size: body.content_length(),
@@ -329,6 +333,43 @@ mod tests {
     }
 
     #[test]
+    fn timed_sprite_request_can_be_created_without_polling_the_network() {
+        // Construct the same timed future as the settings worker. Cancelling
+        // before its first poll guarantees that no socket is opened.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .read_timeout(Duration::from_secs(20))
+            .build()
+            .unwrap();
+        let request = client
+            .get("https://example.invalid/sprite.pack")
+            .timeout(Duration::from_secs(120));
+        let cancel = AtomicBool::new(false);
+        let result = interruptible(&runtime, &cancel, || {
+            let future = request.send();
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+            future
+        });
+        assert!(matches!(result, Err(Issue::Cancelled)));
+    }
+
+    #[test]
+    fn cancelled_sprite_job_skips_request_construction() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let cancel = AtomicBool::new(true);
+        let result = interruptible::<(), _>(&runtime, &cancel, || -> std::future::Ready<_> {
+            panic!("a cancelled job must not start an HTTP operation")
+        });
+        assert_eq!(result, Err(Issue::Cancelled));
+    }
+
+    #[test]
     fn cancellation_interrupts_pending_headers_or_chunks_without_network() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -340,7 +381,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(8)).await;
             stop.store(true, std::sync::atomic::Ordering::Release);
         });
-        let result = interruptible::<()>(&runtime, &cancel, async {
+        let result = interruptible::<(), _>(&runtime, &cancel, || async {
             tokio::time::sleep(Duration::from_secs(3)).await;
             Ok(())
         });
