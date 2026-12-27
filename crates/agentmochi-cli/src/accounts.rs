@@ -98,6 +98,19 @@ pub fn add(
     alias: &str,
     enabled: bool,
 ) -> Result<Account, AccountCommandError> {
+    prepare_account(root, store, provider, alias, enabled).and_then(|account| {
+        store.update(|config| config.accounts.push(account.clone()))?;
+        Ok(account)
+    })
+}
+
+fn prepare_account(
+    root: &Path,
+    store: &ConfigStore,
+    provider: Provider,
+    alias: &str,
+    enabled: bool,
+) -> Result<Account, AccountCommandError> {
     if !validate_alias(alias) {
         return Err(AccountCommandError::Account(AccountError::Alias));
     }
@@ -112,7 +125,37 @@ pub fn add(
         alias: alias.to_owned(),
         enabled,
     };
-    store.update(|config| config.accounts.push(account.clone()))?;
+    Ok(account)
+}
+
+// Publish the enabled row only after DPAPI succeeds. The ID is never reused.
+pub(crate) fn add_from_panel(
+    root: &Path,
+    provider: Provider,
+    alias: &str,
+    key: String,
+) -> Result<Account, AccountCommandError> {
+    let needs_key = crate::query::key_plan(provider).is_some();
+    if needs_key == key.trim().is_empty() || key.contains(['\r', '\n']) {
+        return Err(AccountCommandError::Usage("密钥输入无效"));
+    }
+    let store = ConfigStore::new(root);
+    let account = prepare_account(root, &store, provider, alias, true)?;
+    if needs_key {
+        let cred =
+            agentmochi_core::credentials::AuthorizedCredential::request(root, &account, |_| true)
+                .map_err(|_| AccountCommandError::Io)?;
+        cred.save(|| Ok(key)).map_err(|_| AccountCommandError::Io)?;
+    }
+    if let Err(e) = store.update(|c| c.accounts.push(account.clone())) {
+        if needs_key {
+            let _ = std::fs::remove_file(
+                root.join("credentials")
+                    .join(format!("{}.dpapi", account.id)),
+            );
+        }
+        return Err(e.into());
+    }
     Ok(account)
 }
 
@@ -349,4 +392,53 @@ pub fn parse_account_provider(raw: &str) -> Result<Provider, AccountCommandError
     parse_provider(raw).ok_or(AccountCommandError::Usage(
         "未知服务名；运行 agentmochi providers 查看可用名称",
     ))
+}
+
+#[cfg(test)]
+mod onboarding_tests {
+    use super::*;
+    #[test]
+    fn panel_never_enables_monitoring_or_stores_plaintext() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let key = "synthetic-example-only";
+        for p in Provider::ALL {
+            let needs = crate::query::key_plan(p).is_some();
+            let input = if needs { key } else { "" };
+            assert!(
+                add_from_panel(root, p, "invalid", if needs { "" } else { key }.into()).is_err()
+            );
+            let a = add_from_panel(
+                root,
+                p,
+                agentmochi_core::accounts::provider_key(p),
+                input.into(),
+            )
+            .unwrap();
+            assert!(a.enabled);
+            assert!(!coordination::auth_path(root).exists());
+            let path = root.join("credentials").join(format!("{}.dpapi", a.id));
+            assert_eq!(path.exists(), needs);
+            if needs {
+                let cred =
+                    agentmochi_core::credentials::AuthorizedCredential::request(root, &a, |_| true)
+                        .unwrap();
+                cred.with_secret(|v| assert_eq!(v, key.as_bytes())).unwrap();
+            }
+        }
+        assert!(
+            !std::fs::read_to_string(root.join("config.json"))
+                .unwrap()
+                .contains(key)
+        );
+        assert_eq!(ConfigStore::new(root).load().unwrap().accounts.len(), 9);
+    }
+    #[test]
+    fn credential_failure_does_not_publish_incomplete_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("credentials"), "blocked").unwrap();
+        assert!(add_from_panel(root, Provider::Deepseek, "test", "example".into()).is_err());
+        assert!(ConfigStore::new(root).load().unwrap().accounts.is_empty());
+    }
 }

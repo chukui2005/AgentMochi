@@ -1,4 +1,8 @@
-# AgentMochi 麻薯
+# AgentMochi
+
+**Windows x64 开发预发布** · [下载和校验](https://github.com/chukui2005/AgentMochi/releases) · [图形化接入](docs/releases/v0.0.16.md)
+
+在「设置 → 添加账号」保存本地账号，再到「连接与授权」确认目标地址或本机程序并测试。后台监控和「通用 → 登录 Windows 时启动」分别开启。公开包使用服务缩写，不附带外置高清皮肤。
 
 [English](README.md) · [产品需求](docs/README.md) · [构建与测试](docs/build.md) · [开发进度](openspec/changes/add-agentmochi-windows-mvp/tasks.md) · [原生界面预览](docs/reviews/native-ui/README.md)
 

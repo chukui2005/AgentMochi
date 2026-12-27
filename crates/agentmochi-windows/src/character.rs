@@ -227,23 +227,123 @@ fn default_art(provider: Provider) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn alert_frames(provider: Provider, state: CharacterState) -> Option<FrameSet> {
-    let name = agentmochi_core::accounts::provider_key(provider);
-    if let Some(set) = std::env::var_os("APPDATA")
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .and_then(|p| {
-            installed(
-                &p.join("AgentMochi/skins").join(format!("{name}.pack")),
-                state,
-            )
-        })
-    {
-        return Some(set);
+/// Keep just one current frame plus a two-frame channel. Dropping the receiver
+/// cancels the reader even if it is blocked waiting to publish the next frame.
+pub(crate) struct HdStream {
+    rx: std::sync::mpsc::Receiver<(usize, Vec<u8>)>,
+    current: usize,
+    next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+impl HdStream {
+    fn from_file(path: &std::path::Path, state: CharacterState) -> Option<(Self, FrameSet)> {
+        use crate::hd::*;
+        use std::{os::windows::fs::MetadataExt, sync::atomic::Ordering};
+        let clip = match state {
+            CharacterState::Sleepy => 0,
+            CharacterState::Wilted => 1,
+            CharacterState::Panic => 2,
+            _ => return None,
+        };
+        let meta = path.symlink_metadata().ok()?;
+        if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+        let mut reader = Reader::open(std::fs::File::open(path).ok()?).ok()?;
+        let start = clip * COUNT;
+        let first = reader.frame(start).ok()?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let wanted = next.clone();
+        std::thread::Builder::new()
+            .name("sprite-read".into())
+            .spawn(move || {
+                let mut i = 1;
+                while i < COUNT {
+                    i = i.max(wanted.load(Ordering::Relaxed));
+                    if i >= COUNT {
+                        break;
+                    }
+                    let Ok(frame) = reader.frame(start + i) else {
+                        break;
+                    };
+                    if tx.send((i, frame)).is_err() {
+                        break;
+                    }
+                    i += 1;
+                }
+            })
+            .ok()?;
+        Some((
+            Self {
+                rx,
+                current: 0,
+                next,
+            },
+            FrameSet {
+                width: SIDE as u16,
+                height: SIDE as u16,
+                delay_ms: 83,
+                frames: vec![first],
+                fallback: false,
+            },
+        ))
     }
-    preview(default_art(provider)?, state)
+    pub fn advance(&mut self, set: &mut FrameSet, index: usize) -> bool {
+        use std::sync::{atomic::Ordering, mpsc::TryRecvError};
+        self.next.store(index, Ordering::Relaxed);
+        while self.current < index {
+            match self.rx.try_recv() {
+                Ok((n, frame)) => {
+                    self.current = n;
+                    set.frames[0] = frame
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return false,
+            }
+        }
+        true
+    }
+    pub fn current(&self) -> usize {
+        self.current
+    }
 }
 
+type Animation = (Option<HdStream>, FrameSet);
+fn load_pack(path: &std::path::Path, state: CharacterState) -> Option<Animation> {
+    HdStream::from_file(path, state)
+        .map(|(stream, set)| (Some(stream), set))
+        .or_else(|| installed(path, state).map(|set| (None, set)))
+}
+
+pub(crate) fn animation(
+    source: crate::interact::SpriteSource,
+    state: CharacterState,
+) -> Option<Animation> {
+    use crate::interact::SpriteSource::*;
+    let name = match source {
+        Service(provider) => {
+            if let Some(root) = std::env::var_os("APPDATA")
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.is_absolute())
+            {
+                let key = agentmochi_core::accounts::provider_key(provider);
+                if let Some(custom) = load_pack(
+                    &root.join("AgentMochi/skins").join(format!("{key}.pack")),
+                    state,
+                ) {
+                    return Some(custom);
+                }
+            }
+            default_art(provider)?
+        }
+        Gemini => "gemini",
+        Doubao => "doubao",
+        Qwen => "qwen",
+    };
+    let dir = std::env::current_exe().ok()?.parent()?.join("alert-art");
+    load_pack(&dir.join(format!("{name}.pack")), state)
+        .or_else(|| preview(name, state).map(|set| (None, set)))
+}
 fn preview(name: &str, state: CharacterState) -> Option<FrameSet> {
     std::env::current_exe().ok().and_then(|exe| {
         use std::io::Read;
@@ -383,6 +483,40 @@ mod tests {
         ] {
             assert_eq!(default_art(provider), None);
         }
+    }
+
+    #[test]
+    fn hd_checks_header_size_alpha_and_per_frame_crc() {
+        use crate::hd::*;
+        use std::io::{Seek, Write};
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(V2_HEADER).unwrap();
+        let state = CharacterState::Sleepy;
+        assert!(load_pack(f.path(), state).is_none());
+        f.as_file().set_len(V2_LENGTH as u64).unwrap();
+        let mut frame = vec![0; BYTES];
+        for invalid in [true, false] {
+            frame[0] = if invalid { 255 } else { 0 };
+            f.seek(std::io::SeekFrom::Start(V2_HEADER.len() as u64))
+                .unwrap();
+            f.write_all(&crc32fast::hash(&frame).to_le_bytes()).unwrap();
+            f.write_all(&frame).unwrap();
+            if invalid {
+                assert!(load_pack(f.path(), state).is_none());
+            }
+        }
+        let (Some(mut stream), mut set) = load_pack(f.path(), state).unwrap() else {
+            panic!()
+        };
+        let start = std::time::Instant::now();
+        while stream.advance(&mut set, 1) {
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::yield_now();
+        }
+        assert_eq!(stream.current(), 0);
+        f.rewind().unwrap();
+        f.write_all(b"bad").unwrap();
+        assert!(load_pack(f.path(), state).is_none());
     }
 
     #[test]

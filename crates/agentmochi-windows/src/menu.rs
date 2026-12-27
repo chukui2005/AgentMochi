@@ -35,8 +35,8 @@ pub fn mode_title(language: Language) -> &'static str {
 
 pub fn mode_label(language: Language, mode: SummaryMode) -> &'static str {
     match (language.is_en(), mode) {
-        (false, SummaryMode::Ball) => "额度球",
-        (true, SummaryMode::Ball) => "Quota ball",
+        (false, SummaryMode::Ball) => "用量环",
+        (true, SummaryMode::Ball) => "Quota ring",
         (false, SummaryMode::Smart) => "智能",
         (false, SummaryMode::Quiet) => "安静",
         (false, SummaryMode::Fixed) => "固定",
@@ -335,6 +335,7 @@ mod tests {
                 enabled: true,
             },
             urgent,
+            hover: Default::default(),
             lines: vec!["窗口 45%".to_owned()],
             confirmation: confirm.then(|| format!("将刷新 {alias}，是否继续？")),
         }
@@ -343,6 +344,7 @@ mod tests {
     fn panel(pins: Vec<Provider>, slots: u8, visible: bool) -> Panel {
         Panel {
             ball_account: None,
+            ring_style: Default::default(),
             summary: Summary::default(),
             preferences: Preferences {
                 visible,

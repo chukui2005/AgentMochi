@@ -7,6 +7,7 @@ pub mod balance;
 pub mod cache;
 pub mod claude;
 pub mod codex;
+pub mod connections;
 pub mod coordination;
 pub mod copilot;
 mod dashboard;

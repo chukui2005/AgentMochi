@@ -12,9 +12,6 @@ use windows::{
     },
     core::{Interface, Result},
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
-};
 
 pub(super) struct Transition {
     device: IDCompositionDevice,
@@ -22,18 +19,6 @@ pub(super) struct Transition {
     context: ID3D11DeviceContext,
 }
 impl Transition {
-    pub fn enabled() -> bool {
-        let mut enabled = 0i32;
-        unsafe {
-            SystemParametersInfoW(
-                SPI_GETCLIENTAREAANIMATION,
-                0,
-                (&mut enabled as *mut i32).cast(),
-                0,
-            ) != 0
-                && enabled != 0
-        }
-    }
     pub fn new(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<Self> {
         unsafe {
             let (mut gpu, mut ctx) = (None, None);

@@ -47,6 +47,14 @@ pub enum RefreshPlan {
     Group(View, usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SpriteSource {
+    Service(Provider),
+    Gemini,
+    Doubao,
+    Qwen,
+}
+
 /// 覆盖窗和明细窗推给托盘运行时的请求；由托盘消息循环处理，不在窗口过程里借用服务。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -56,6 +64,13 @@ pub enum Request {
     OpenForRefresh,
     /// 打开原生设置窗口。
     OpenSettings,
+    OpenAccounts,
+    Preview(
+        SpriteSource,
+        agentmochi_core::alerts::EventKind,
+        String,
+        Language,
+    ),
     /// 设置窗口提交的完整表单，由托盘处理后交给后台写回。
     SaveSettings(Box<agentmochi_core::settings::SettingsForm>),
     /// 悬停结束后重新定位摘要窗。
@@ -134,6 +149,14 @@ pub fn target_rows(panel: &Panel, summary: &Summary, target: &Target) -> Vec<usi
         Target::Folded => folded_rows(panel, summary),
         Target::None => Vec::new(),
     }
+}
+
+pub fn hover_rows(panel: &Panel, summary: &Summary, target: &Target) -> Vec<usize> {
+    let mut rows = target_rows(panel, summary, target);
+    if panel.preferences.mode == agentmochi_core::summary::SummaryMode::Ball {
+        rows.retain(|&i| Some(panel.rows[i].account.id) == panel.ball_account);
+    }
+    rows
 }
 
 /// 视图筛选出的账号行。
@@ -244,77 +267,113 @@ pub fn row_title_for(row: &Detail, language: Language) -> String {
     title
 }
 
-/// 悬停提示的行数与宽度上限，超出的内容在明细窗查看。
-pub const TOOLTIP_MAX_LINES: usize = 12;
-pub const TOOLTIP_LINE_CHARS: usize = 44;
-
-/// 悬停提示的行：标题、账号别名与 ID、实际窗口读数与倒计时、左键提示。
-pub fn tooltip_lines(panel: &Panel, title: &str, rows: &[usize]) -> Vec<String> {
-    tooltip_lines_for(panel, title, rows, panel.language)
+/// The exact same short rows feed the native Shell fallback and the card.
+/// The original detail text may include diagnostics and must stay off hover.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TipLine {
+    pub heading: bool,
+    pub label: String,
+    pub value: String,
+    pub note: String,
 }
 
-pub fn tooltip_lines_for(
-    panel: &Panel,
-    title: &str,
-    rows: &[usize],
-    language: Language,
-) -> Vec<String> {
-    let mut lines = vec![truncate(title, TOOLTIP_LINE_CHARS)];
-    if rows.is_empty() {
-        lines.push(localized(
-            language,
-            "没有可显示的账号",
-            "No account to show",
-        ));
-        return lines;
-    }
-    let mut shown = 0usize;
-    for index in rows {
-        let Some(row) = panel.rows.get(*index) else {
-            continue;
-        };
-        // 预留左键提示一行；放不下时在末尾统一说明还有多少账号。
-        if lines.len() + 2 > TOOLTIP_MAX_LINES {
-            break;
+impl TipLine {
+    fn heading(label: impl Into<String>) -> Self {
+        Self {
+            heading: true,
+            label: label.into(),
+            ..Self::default()
         }
-        lines.push(row_title_for(row, language));
-        // 预算内尽量显示全部读数：单账号时能看到每个窗口与倒计时。
-        let budget = (TOOLTIP_MAX_LINES - lines.len()).saturating_sub(1);
-        let take = row.lines.len().min(budget);
-        for line in row.lines.iter().take(take) {
-            // 缩进两格计入行宽上限。
-            lines.push(format!("  {}", truncate(line, TOOLTIP_LINE_CHARS - 2)));
-        }
-        if take < row.lines.len() {
-            lines.push(format!("  …共 {} 项", row.lines.len()));
-        }
-        shown += 1;
     }
-    if rows.len() > shown {
-        lines.push(localized(
-            language,
-            &format!("另有 {} 个账号", rows.len() - shown),
-            &format!("{} more account(s)", rows.len() - shown),
-        ));
+
+    pub fn plain(&self) -> String {
+        [self.label.as_str(), &self.value, &self.note]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("  ")
     }
-    lines.push(localized(
-        language,
-        "左键查看明细",
-        "Left-click for details",
-    ));
-    lines
 }
 
-/// 悬停提示或明细窗的标题。
-pub fn target_title(_panel: &Panel, summary: &Summary, target: &Target) -> String {
-    match target {
-        Target::Cell(mark) if mark == QUIET_DOT_MARK => "任务栏摘要".to_owned(),
-        Target::Cell(mark) => match summary.cells.iter().find(|cell| cell.mark == *mark) {
-            Some(cell) => format!("{} · {}", cell.mark, cell.text),
-            None => mark.clone(),
-        },
-        Target::Folded => format!("+{} 折叠", summary.folded),
-        Target::None => String::new(),
+fn account_name(panel: &Panel, row: &Detail) -> String {
+    let provider = row.account.provider;
+    let service = crate::settings_window::service_name(provider);
+    if panel.rows.iter().any(|other| {
+        other.account.provider == provider
+            && other.account.enabled
+            && other.account.id != row.account.id
+    }) {
+        format!(
+            "{service} · {}",
+            truncate(&row.account.alias, ALIAS_MAX_CHARS)
+        )
+    } else {
+        service.into()
+    }
+}
+
+pub(crate) fn ring_tip(panel: &Panel) -> Vec<TipLine> {
+    let rows = panel
+        .summary
+        .cells
+        .first()
+        .map(|cell| hover_rows(panel, &panel.summary, &Target::Cell(cell.mark.clone())))
+        .unwrap_or_default();
+    tooltip_lines(panel, &rows)
+}
+
+pub(crate) fn tooltip_lines(panel: &Panel, rows: &[usize]) -> Vec<TipLine> {
+    let accounts: Vec<_> = rows
+        .iter()
+        .filter_map(|&i| panel.rows.get(i))
+        .filter(|r| r.account.enabled)
+        .collect();
+    match accounts.as_slice() {
+        [] => vec![TipLine::heading(crate::tray::TOOLTIP)],
+        [row] => {
+            let hover = &row.hover;
+            let mut title = TipLine::heading(account_name(panel, row));
+            title.note = hover.status.clone();
+            if let [one] = hover.readings.as_slice()
+                && one.reset.is_empty()
+                && title.note.is_empty()
+            {
+                title.value = format!("{}  {}", one.label, one.value);
+                return vec![title];
+            }
+            let mut lines = vec![title];
+            lines.extend(hover.readings.iter().take(2).map(|r| TipLine {
+                label: r.label.clone(),
+                value: r.value.clone(),
+                note: r.reset.clone(),
+                ..TipLine::default()
+            }));
+            lines
+        }
+        _ => {
+            // Merged cells, quiet mode and +N can cover a large account list.
+            let mut lines = Vec::new();
+            for row in accounts.iter().take(3) {
+                let mut line = TipLine::heading(account_name(panel, row));
+                if let Some(m) = row.hover.readings.get(row.hover.primary) {
+                    line.value = format!("{}  {}", m.label, m.value);
+                }
+                line.note = row.hover.status.clone();
+                lines.push(line);
+            }
+            let more = accounts.len() - lines.len();
+            if more > 0 {
+                lines.push(TipLine {
+                    label: localized(
+                        panel.language,
+                        &format!("另有 {more} 个账号"),
+                        &format!("+{more} more"),
+                    ),
+                    ..TipLine::default()
+                });
+            }
+            lines
+        }
     }
 }
 
@@ -378,6 +437,7 @@ pub fn details_text_for(panel: &Panel, rows: &[usize], notice: &str, language: L
 }
 
 /// 明细窗正文只显示选中的那一个账号，列表仍保留全部候选。
+#[cfg(test)]
 pub fn body_rows(rows: &[usize], selected: Option<usize>) -> Vec<usize> {
     selected
         .and_then(|position| rows.get(position).copied())
@@ -414,6 +474,7 @@ mod tests {
                 enabled: true,
             },
             urgent,
+            hover: Default::default(),
             lines: vec!["窗口 45% · 重置 2 小时".to_owned()],
             confirmation: confirm.then(|| format!("将刷新 {alias}，是否继续？")),
         }
@@ -428,6 +489,7 @@ mod tests {
         ];
         Panel {
             ball_account: None,
+            ring_style: Default::default(),
             summary: Summary::default(),
             preferences: Default::default(),
             rows,
@@ -450,6 +512,38 @@ mod tests {
             folded,
             visible: true,
         }
+    }
+
+    #[test]
+    fn ring_identity_and_tooltip_follow_the_selected_account() {
+        use agentmochi_core::summary::Tone;
+        let mut p = panel();
+        p.preferences.mode = agentmochi_core::summary::SummaryMode::Ball;
+        let mut summary = mk_summary(&[("DS", "")], 0);
+        let target = Target::Cell("DS".into());
+        for n in [0, 1, 25, 50, 99, 100] {
+            let cell = &mut summary.cells[0];
+            cell.percent = Some(n);
+            cell.text = format!("{n}%");
+            cell.tone = if n < 5 { Tone::Red } else { Tone::Green };
+            let pixels = crate::icon::ring(Some(cell), 36, true);
+            for id in [1, 2] {
+                p.ball_account = Some(id);
+                let rows = hover_rows(&p, &summary, &target);
+                assert_eq!(rows, vec![id as usize - 1]);
+                p.summary = summary.clone();
+                assert_eq!(
+                    ring_tip(&p)[0].label,
+                    format!("DeepSeek · {}", p.rows[id as usize - 1].account.alias)
+                );
+                assert_eq!(pixels, crate::icon::ring(summary.cells.first(), 36, true));
+            }
+        }
+        let mut fallback = summary.cells[0].clone();
+        fallback.mark = "AB".into();
+        let ab = crate::icon::ring(Some(&fallback), 36, true);
+        fallback.mark = "CD".into();
+        assert_ne!(ab, crate::icon::ring(Some(&fallback), 36, true));
     }
 
     #[test]
@@ -579,33 +673,88 @@ mod tests {
     }
 
     #[test]
-    fn tooltip_lists_aliases_and_ids_without_raw_lines() {
-        let panel = panel();
-        let rows = cell_rows(&panel, URGENT_MARK);
-        let lines = tooltip_lines(&panel, "! · 2 个告急", &rows);
-        assert_eq!(lines[0], "! · 2 个告急");
-        assert_eq!(lines[1], "DS 工作 · ID 2 · 告急");
-        // 悬停显示实际窗口读数与倒计时，不只显示账号名。
-        assert_eq!(lines[2], "  窗口 45% · 重置 2 小时");
-        assert_eq!(lines[3], "KM 测试 · ID 3 · 告急");
-        assert_eq!(lines[4], "  窗口 45% · 重置 2 小时");
-        assert_eq!(lines.last().unwrap(), "左键查看明细");
-
-        let many = vec![0, 0, 0, 0, 0, 0];
-        let lines = tooltip_lines(&panel, "总览", &many);
-        assert!(lines.len() <= TOOLTIP_MAX_LINES + 1);
-        assert!(lines.iter().any(|line| line.contains("另有 1 个账号")));
-        assert_eq!(lines.last().unwrap(), "左键查看明细");
-        assert_eq!(tooltip_lines(&panel, "总览", &[])[1], "没有可显示的账号");
+    fn hover_omits_ids_diagnostics_and_other_accounts() {
+        let mut p = panel();
+        p.preferences.mode = agentmochi_core::summary::SummaryMode::Ball;
+        p.ball_account = Some(2);
+        assert_eq!(ring_tip(&p), vec![TipLine::heading("AgentMochi")]);
+        p.summary = mk_summary(&[("DS", "¥23")], 0);
+        p.rows[1].lines = vec!["状态正常".into(), "上次采样 · 仅详情可见".into()];
+        p.rows[1].hover = crate::HoverSummary {
+            readings: vec![crate::HoverReading {
+                label: "余额".into(),
+                value: "¥23.456".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .into();
+        let brief = ring_tip(&p);
+        assert_eq!(brief.len(), 1);
+        assert_eq!(brief[0].plain(), "DeepSeek · 工作  余额  ¥23.456");
+        p.rows[0].account.enabled = false;
+        assert_eq!(ring_tip(&p)[0].label, "DeepSeek");
+        p.ball_account = Some(9);
+        assert_eq!(ring_tip(&p)[0].plain(), "AgentMochi");
     }
 
     #[test]
-    fn long_aliases_are_truncated_and_ampersand_stays_literal() {
-        let long = "很长很长的账号别名超过十二个字符限制";
-        let row = detail(7, Provider::Deepseek, long, false, true);
-        let title = row_title(&row);
-        assert!(title.contains('…'), "{title}");
-        assert!(title.contains("DS "));
+    fn dual_quota_keeps_windows_values_resets_and_warning_together() {
+        let mut p = panel();
+        p.rows[2].account.provider = Provider::Codex;
+        p.rows[2].hover = crate::HoverSummary {
+            status: "预警".into(),
+            primary: 0,
+            readings: vec![
+                crate::HoverReading {
+                    label: "5 小时".into(),
+                    value: "剩余 12%".into(),
+                    reset: "1 小时后重置".into(),
+                },
+                crate::HoverReading {
+                    label: "7 天".into(),
+                    value: "剩余 60%".into(),
+                    reset: "2 天后重置".into(),
+                },
+            ],
+        }
+        .into();
+        let lines = tooltip_lines(&p, &[2]);
+        assert_eq!(
+            lines.iter().map(TipLine::plain).collect::<Vec<_>>(),
+            [
+                "Codex  预警",
+                "5 小时  剩余 12%  1 小时后重置",
+                "7 天  剩余 60%  2 天后重置"
+            ]
+        );
+        assert!(lines[0].heading && !lines[1].heading && !lines[2].heading);
+        let weekly = std::sync::Arc::make_mut(&mut p.rows[2].hover);
+        weekly.primary = 1;
+        weekly.readings[0].value = "剩余 80%".into();
+        weekly.readings[1].value = "剩余 10%".into();
+        let merged = tooltip_lines(&p, &[2, 1]);
+        assert_eq!(merged[0].plain(), "Codex  7 天  剩余 10%  预警");
+    }
+
+    #[test]
+    fn merged_tips_have_a_short_account_budget_in_both_languages() {
+        let mut p = panel();
+        p.rows[0].account.alias = "研发&测试".into();
+        p.rows[1].account.alias = "很长很长的账号别名超过十二个字符限制".into();
+        assert!(row_title(&p.rows[1]).contains('…'));
+        for (language, more) in [
+            (Language::ZhCn, "另有 1 个账号"),
+            (Language::EnUs, "+1 more"),
+        ] {
+            p.language = language;
+            let lines = tooltip_lines(&p, &[0, 1, 2, 3]);
+            assert_eq!(lines.len(), 4);
+            assert_eq!(lines[0].label, "DeepSeek · 研发&测试");
+            assert!(lines[1].label.ends_with('…'));
+            assert_eq!(lines[3].label, more);
+            assert!(lines.iter().all(|l| !l.plain().contains("ID")));
+        }
         assert_eq!(truncate("短名", ALIAS_MAX_CHARS), "短名");
         assert_eq!(
             truncate("一二三四五六七八九十甲乙丙", ALIAS_MAX_CHARS)
@@ -613,50 +762,6 @@ mod tests {
                 .count(),
             ALIAS_MAX_CHARS
         );
-        // & 在文本里原样保留，只有菜单绘制时才转义为加速键前缀。
-        let amp = detail(8, Provider::Kimi, "研发&测试", false, true);
-        assert!(row_title(&amp).contains("研发&测试"));
-        // 悬停提示的每一行也有长度上限。
-        let mut wide = panel();
-        wide.rows[0].lines =
-            vec!["窗口 45% · 重置 2 小时 30 分 · 采样 2026-12-16 08:00 UTC 本地时间".to_owned()];
-        let lines = tooltip_lines(&wide, "DS · 45%", &[0]);
-        assert!(
-            lines
-                .iter()
-                .all(|line| line.chars().count() <= TOOLTIP_LINE_CHARS)
-        );
-        assert!(lines[2].starts_with("  窗口 45%"));
-    }
-
-    #[test]
-    fn tooltip_shows_every_window_and_countdown_for_single_account() {
-        let mut panel = panel();
-        panel.rows[3].lines = vec![
-            "窗口 5 小时 · 剩余 45%".to_owned(),
-            "窗口 7 天 · 剩余 12%".to_owned(),
-            "采样 2026-12-16 08:00".to_owned(),
-            "重置倒计时 2 小时 30 分".to_owned(),
-        ];
-        let lines = tooltip_lines(&panel, "OR · ¥4.20", &[3]);
-        // 单账号时所有窗口读数与倒计时都要能看到，不只显示账号名。
-        for expected in [
-            "窗口 5 小时 · 剩余 45%",
-            "窗口 7 天 · 剩余 12%",
-            "采样 2026-12-16 08:00",
-            "重置倒计时 2 小时 30 分",
-        ] {
-            assert!(
-                lines.iter().any(|line| line.contains(expected)),
-                "缺少 {expected}: {lines:?}"
-            );
-        }
-        // 多账号时优先显示靠前账号并说明还有多少账号。
-        let many = tooltip_lines(&panel, "总览", &[0, 1, 2, 3]);
-        assert_eq!(many.last().unwrap(), "左键查看明细");
-        // 放不下的读数在末尾说明总数，不静默丢弃。
-        assert!(many.iter().any(|line| line.contains("…共 4 项")));
-        assert!(many.len() <= TOOLTIP_MAX_LINES + 1);
     }
 
     #[test]
@@ -699,7 +804,6 @@ mod tests {
     #[test]
     fn titles_use_fixed_labels_and_service_marks() {
         let panel = panel();
-        let summary = mk_summary(&[("!", "2 个告急"), ("DS", "45%")], 2);
         assert_eq!(view_title(&panel, &View::All), "总览 · 全部账号");
         assert_eq!(
             view_title(&panel, &View::Provider(Provider::Kimi)),
@@ -707,12 +811,6 @@ mod tests {
         );
         assert_eq!(view_title(&panel, &View::Account(4)), "OR 备用 · ID 4");
         assert_eq!(view_title(&panel, &View::Account(99)), "账号明细");
-        assert_eq!(
-            target_title(&panel, &summary, &Target::Cell("DS".to_owned())),
-            "DS · 45%"
-        );
-        assert_eq!(target_title(&panel, &summary, &Target::Folded), "+2 折叠");
-        assert_eq!(target_title(&panel, &summary, &Target::None), "");
     }
 
     #[test]
@@ -724,18 +822,10 @@ mod tests {
             target_view(&panel, &quiet, &Target::Cell(QUIET_DOT_MARK.to_owned())),
             Some(View::All)
         );
-        assert_eq!(
-            target_title(&panel, &quiet, &Target::Cell(QUIET_DOT_MARK.to_owned())),
-            "任务栏摘要"
-        );
         let guide = mk_summary(&[(GUIDE_MARK, "轮播：请先置顶服务")], 4);
         assert_eq!(
             target_view(&panel, &guide, &Target::Cell(GUIDE_MARK.to_owned())),
             Some(View::All)
-        );
-        assert_eq!(
-            target_title(&panel, &guide, &Target::Cell(GUIDE_MARK.to_owned())),
-            "guide · 轮播：请先置顶服务"
         );
         // 点阵每个服务环仍按服务标记定位到该服务的全部账号。
         let dots = mk_summary(&[("DS", "45%"), ("KM", "12%"), ("OR", "未知")], 0);

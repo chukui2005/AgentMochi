@@ -498,6 +498,138 @@ pub(crate) fn local_accounts(root: &Path, config: &Config, now_unix: i64) -> Vec
         .collect()
 }
 
+// This single explicit query belongs only to the interactive tray process.
+// Never feed it to status, history, activity tracking or scheduled refresh.
+struct SessionQuota {
+    root: PathBuf,
+    account: Account,
+    expires: i64,
+    snapshot: cache::Snapshot,
+}
+static SESSION: std::sync::Mutex<Option<SessionQuota>> = std::sync::Mutex::new(None);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionReading {
+    account: Account,
+    observed: i64,
+    expires: i64,
+    metrics: Vec<SafeMetric>,
+}
+
+pub(crate) fn encode_session(
+    account: &Account,
+    result: &crate::quota::QuotaOutput,
+) -> Option<String> {
+    if account.provider != Provider::Codex
+        || result.provider != account.provider
+        || account.id != result.account_id
+        || account.alias != result.alias
+        || !account.enabled
+        || result.status != "ok"
+        || result.stale
+    {
+        return None;
+    }
+    let mut metrics = crate::report::quota_metrics(&result.details);
+    metrics.extend(crate::report::codex_credits_metrics(&result.credits));
+    let reading = SessionReading {
+        account: account.clone(),
+        observed: result.observed_at_unix?,
+        expires: result.expires_at_unix?,
+        metrics,
+    };
+    serde_json::to_string(&reading)
+        .ok()
+        .filter(|s| s.len() <= 14 * 1024)
+}
+
+/// Validate before accepting the ephemeral reply. apply_session checks the exact
+/// enabled account against the live configuration on the summary worker.
+pub(crate) fn accept_session(root: &Path, body: &str, now: i64) -> bool {
+    let Ok(r) = serde_json::from_str::<SessionReading>(body) else {
+        return false;
+    };
+    if r.account.provider != Provider::Codex
+        || !r.account.enabled
+        || r.account.id == 0
+        || !agentmochi_core::accounts::validate_alias(&r.account.alias)
+        || r.observed > now
+        || r.expires <= now
+        || r.expires.saturating_sub(r.observed) > 172_800
+        || r.metrics.is_empty()
+        || r.metrics.len() > crate::report::MAX_METRICS
+        || r.metrics
+            .iter()
+            .any(|m| !matches!(m, SafeMetric::Cli(_)) || !cache::valid_metric(m))
+    {
+        return false;
+    }
+    let Ok(mut slot) = SESSION.lock() else {
+        return false;
+    };
+    *slot = Some(SessionQuota {
+        root: root.into(),
+        account: r.account,
+        expires: r.expires,
+        snapshot: cache::Snapshot {
+            status: SnapshotStatus::Ok,
+            last_success_unix: Some(r.observed),
+            last_attempt_unix: r.observed,
+            metrics: r.metrics,
+        },
+    });
+    true
+}
+
+pub fn set_session_quota(
+    root: &Path,
+    result: crate::quota::QuotaOutput,
+) -> Result<(), &'static str> {
+    if result.provider != Provider::Codex || result.status != "ok" {
+        return Err("未取得 Codex 额度，请检查登录状态");
+    }
+    let observed = result.observed_at_unix.ok_or("缺少采样时间")?;
+    let expires = result.expires_at_unix.ok_or("缺少过期时间")?;
+    let mut metrics = crate::report::quota_metrics(&result.details);
+    metrics.extend(crate::report::codex_credits_metrics(&result.credits));
+    let snapshot = cache::Snapshot {
+        status: SnapshotStatus::Ok,
+        last_success_unix: Some(observed),
+        last_attempt_unix: observed,
+        metrics,
+    };
+    let account = Account {
+        id: result.account_id,
+        alias: result.alias,
+        provider: Provider::Codex,
+        enabled: true,
+    };
+    *SESSION.lock().map_err(|_| "无法设置临时额度")? = Some(SessionQuota {
+        root: root.into(),
+        account,
+        expires,
+        snapshot,
+    });
+    Ok(())
+}
+pub(crate) fn apply_session(root: &Path, locals: &mut [LocalAccount], now: i64, refresh: u32) {
+    let Ok(mut slot) = SESSION.lock() else { return };
+    let Some(session) = slot.as_ref() else { return };
+    if root != session.root {
+        return;
+    }
+    let target = locals.iter_mut().find(|l| l.account == session.account);
+    let Some(local) =
+        target.filter(|_| now < session.expires && now >= session.snapshot.last_attempt_unix)
+    else {
+        *slot = None;
+        return;
+    };
+    local.data = LocalData::Snapshot(session.snapshot.clone());
+    local.observation = observe_local(&local.account, refresh, now, &local.data);
+}
+
 fn observe_local(
     account: &Account,
     refresh_seconds: u32,

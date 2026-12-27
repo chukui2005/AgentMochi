@@ -7,7 +7,9 @@ use crate::{
     tray::post_request,
     wide,
 };
-use agentmochi_ui::{Action, Board, Dashboard, Event, Loader, Modifiers, PointerButton, pos2};
+use agentmochi_ui::{
+    Action, Board, Loader, dashboard::View as Dashboard, egui::Key, surface::Surface,
+};
 use std::{
     cell::RefCell,
     mem::size_of,
@@ -22,15 +24,24 @@ use windows_sys::Win32::{
     UI::{HiDpi::GetDpiForSystem, WindowsAndMessaging::*},
 };
 
+// Reset by native repaints. This is a one-shot idle deadline, independent
+// of the two local data timers. Allow back-to-back switches to share the GPU.
+const DROP_RENDER_CACHE: usize = 3;
+const DRAW_IDLE_MS: u32 = 350;
+const TRANSITION_IDLE_MS: u32 = 1200;
+// Activation can change synchronously twice before posted messages are read.
+// Keep automatic dismissal separate from explicit close and navigation.
+const DISMISS_IF_INACTIVE: u32 = WM_APP + 1;
+
 struct Popup {
+    hwnd: HWND,
     tray: HWND,
     requests: Rc<RefCell<Vec<Request>>>,
     board: Option<Board>,
-    fallback: Option<Dashboard>,
-    id: Option<u64>,
-    en: bool,
-    view: view::ViewState,
-    previous: Vec<u8>,
+    fallback: Option<Box<Surface>>,
+    glass: bool,
+    view: Dashboard,
+    renderer: view::Renderer,
     transition: Option<transition::Transition>,
     rx: Receiver<Board>,
     _cancel: mpsc::Sender<()>,
@@ -40,17 +51,40 @@ struct Popup {
 }
 thread_local! {static STATE:RefCell<Option<Popup>>=const{RefCell::new(None)};}
 
+pub(super) fn is_open(tray: HWND) -> bool {
+    STATE.with(|state| {
+        // During a re-entrant paint, err on the side of not covering the popup.
+        match state.try_borrow() {
+            Ok(s) => s.as_ref().is_some_and(|p| p.tray == tray),
+            Err(_) => true,
+        }
+    })
+}
+
+pub(super) fn first_preferences(tray: HWND, account: Option<u64>, en: bool) {
+    let changed = STATE.with(|state| {
+        let mut slot = state.try_borrow_mut().ok()?;
+        let popup = slot.as_mut()?;
+        (popup.tray == tray && popup.view.first_preferences(account, en)).then_some(popup.hwnd)
+    });
+    if let Some(hwnd) = changed {
+        unsafe {
+            InvalidateRect(hwnd, null_mut(), 0);
+        }
+    }
+}
+
 pub fn show(
     tray: HWND,
     requests: Rc<RefCell<Vec<Request>>>,
     load: Loader,
     id: Option<u64>,
     en: bool,
+    no_accounts: bool,
 ) -> bool {
-    let Some(m) = overlay::primary_monitor() else {
+    let Some(r) = overlay::popup_work_area() else {
         return false;
     };
-    let r = m.work;
     unsafe {
         let class = wide("AgentMochiDashboard");
         let instance = GetModuleHandleW(null_mut());
@@ -74,12 +108,20 @@ pub fn show(
         if scale < 0.5 {
             return false;
         }
-        let (w, h) = ((440. * scale).ceil() as i32, (526. * scale).ceil() as i32);
+        let initial = if no_accounts {
+            agentmochi_ui::EMPTY_HEIGHT
+        } else {
+            agentmochi_ui::FULL_HEIGHT
+        };
+        let (w, h) = (
+            (440. * scale).ceil() as i32,
+            (initial * scale).ceil() as i32,
+        );
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_TOOLWINDOW,
             class.as_ptr(),
             wide("AgentMochi").as_ptr(),
-            WS_POPUP,
+            WS_POPUP | WS_CAPTION | WS_THICKFRAME,
             r.right - w - 8,
             r.bottom - h - 8,
             w,
@@ -114,15 +156,15 @@ pub fn show(
 
         STATE.with(|s| {
             s.replace(Some(Popup {
+                hwnd,
                 tray,
                 requests,
-                view: view::ViewState::new(id, en),
-                previous: vec![],
+                view: Dashboard::new(id, en),
+                renderer: view::Renderer::default(),
                 transition: None,
                 fallback: None,
                 board: None,
-                id,
-                en,
+                glass: false,
                 rx,
                 _cancel: cancel,
                 scale,
@@ -130,20 +172,90 @@ pub fn show(
                 h,
             }))
         });
-        let corner = (32. * scale) as i32;
-        let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, corner, corner);
-        if !region.is_null() && SetWindowRgn(hwnd, region, 0) == 0 {
-            DeleteObject(region);
-        }
+        let glass = crate::glass::configure(hwnd, -1, 0);
+        STATE.with(|s| {
+            if let Some(p) = s.borrow_mut().as_mut() {
+                p.glass = glass;
+            }
+        });
+        set_shape(hwnd, glass, scale, w, h);
         SetTimer(hwnd, 1, 75, None);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         true
     }
 }
+fn set_shape(hwnd: HWND, glass: bool, scale: f32, w: i32, h: i32) {
+    unsafe {
+        if glass {
+            SetWindowRgn(hwnd, null_mut(), 0);
+            return;
+        }
+        let corner = (16. * scale) as i32;
+        let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, corner, corner);
+        if !region.is_null() && SetWindowRgn(hwnd, region, 0) == 0 {
+            DeleteObject(region);
+        }
+    }
+}
+
+fn fit_board(hwnd: HWND) {
+    // Resizing can re-enter the window procedure. Release STATE before doing so.
+    let resize = STATE.with(|slot| {
+        let mut state = slot.borrow_mut();
+        let popup = state.as_mut()?;
+        let height = (popup.board.as_ref()?.height() * popup.scale).ceil() as i32;
+        if height == popup.h {
+            return None;
+        }
+        popup.h = height;
+        popup.renderer = view::Renderer::default();
+        popup.transition = None;
+        popup.view.leave();
+        Some((popup.glass, popup.scale, popup.w, popup.h))
+    });
+    if let Some((glass, scale, w, h)) = resize {
+        unsafe {
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect) != 0 {
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    rect.left,
+                    rect.bottom - h,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+        set_shape(hwnd, glass, scale, w, h);
+    }
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_NCCALCSIZE => return 0,
+            WM_NCHITTEST => return HTCLIENT as isize,
+            m if crate::glass::changed(m) => {
+                let glass = crate::glass::configure(hwnd, -1, 0);
+                let shape = STATE.with(|s| {
+                    if let Ok(mut slot) = s.try_borrow_mut()
+                        && let Some(p) = slot.as_mut()
+                    {
+                        p.glass = glass;
+                        p.renderer = view::Renderer::default();
+                        p.transition = None;
+                        return Some((p.scale, p.w, p.h));
+                    }
+                    None
+                });
+                if let Some((scale, w, h)) = shape {
+                    set_shape(hwnd, glass, scale, w, h);
+                }
+                InvalidateRect(hwnd, null_mut(), 0);
+            }
             WM_CLOSE => {
                 DestroyWindow(hwnd);
             }
@@ -153,21 +265,50 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_KEYDOWN if wp == 27 => {
                 DestroyWindow(hwnd);
             }
-            WM_KEYDOWN if matches!(wp, 9 | 13 | 32 | 37 | 39) => {
+            WM_KEYDOWN if matches!(wp, 9 | 13 | 32 | 35 | 36 | 37 | 39) => {
                 STATE.with(|s| {
                     if let Some(p) = s.borrow_mut().as_mut() {
+                        let shift =
+                            windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(16) < 0;
                         p.view.key(
-                            wp,
-                            windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(16) < 0,
-                        )
+                            match wp {
+                                13 => Key::Enter,
+                                32 => Key::Space,
+                                35 => Key::End,
+                                36 => Key::Home,
+                                37 => Key::ArrowLeft,
+                                39 => Key::ArrowRight,
+                                _ => Key::Tab,
+                            },
+                            shift,
+                        );
                     }
                 });
                 InvalidateRect(hwnd, null_mut(), 0);
+                UpdateWindow(hwnd);
             }
             WM_ACTIVATE if wp & 65535 == 0 => {
-                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                PostMessageW(hwnd, DISMISS_IF_INACTIVE, 0, 0);
+            }
+            DISMISS_IF_INACTIVE => {
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+                if GetActiveWindow() != hwnd && GetForegroundWindow() != hwnd {
+                    DestroyWindow(hwnd);
+                }
+            }
+            WM_TIMER if wp == DROP_RENDER_CACHE => {
+                KillTimer(hwnd, DROP_RENDER_CACHE);
+                // Leave the displayed pixels for a possible transition. Release
+                // COM objects after dropping the RefCell borrow (COM can re-enter).
+                let released = STATE.with(|s| {
+                    let mut state = s.borrow_mut();
+                    let p = state.as_mut()?;
+                    Some((p.transition.take(), p.renderer.surface.take()))
+                });
+                drop(released);
             }
             WM_TIMER => {
+                let mut disconnected = false;
                 let ready = STATE.with(|s| {
                     let mut state = s.borrow_mut();
                     let Some(p) = state.as_mut() else {
@@ -176,13 +317,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 
                     match p.rx.try_recv() {
                         Ok(data) => p.board = Some(data),
-                        Err(mpsc::TryRecvError::Disconnected) => p.board = Some(Board::default()),
-                        _ => return p.board.is_some(),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            KillTimer(hwnd, 1);
+                            KillTimer(hwnd, 2);
+                            disconnected = true;
+                            p.board.get_or_insert_default();
+                            return true;
+                        }
+                        _ => return false,
                     }
                     true
                 });
                 if ready {
-                    if wp == 1 {
+                    fit_board(hwnd);
+                    if wp == 1 && !disconnected {
                         KillTimer(hwnd, 1);
                         SetTimer(hwnd, 2, 15000, None);
                     }
@@ -193,10 +341,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 // WM_MOUSELEAVE
                 STATE.with(|s| {
                     if let Some(p) = s.borrow_mut().as_mut() {
-                        p.view.pointer = None;
-                        if let Some(ui) = p.fallback.as_mut() {
-                            ui.events.push(Event::PointerGone);
-                        }
+                        p.view.leave();
                     }
                 });
                 InvalidateRect(hwnd, null_mut(), 0);
@@ -213,33 +358,26 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         dwHoverTime: 0,
                     });
                 }
-                STATE.with(|s| {
+                let repaint = STATE.with(|s| {
                     if let Some(p) = s.borrow_mut().as_mut() {
-                        let pos = pos2(
+                        let pos = [
                             lp as i16 as f32 / p.scale,
                             (lp >> 16) as i16 as f32 / p.scale,
-                        );
-                        p.view.pointer = Some([pos.x, pos.y]);
-                        p.view.mouse(msg, [pos.x, pos.y]);
-                        if let Some(ui) = p.fallback.as_mut() {
-                            ui.events.push(Event::PointerMoved(pos));
-                            if msg != WM_MOUSEMOVE {
-                                ui.events.push(Event::PointerButton {
-                                    pos,
-                                    button: PointerButton::Primary,
-                                    pressed: msg == WM_LBUTTONDOWN,
-                                    modifiers: Modifiers::NONE,
-                                });
-                            }
+                        ];
+                        let changed = p.view.move_pointer(pos);
+                        if msg == WM_MOUSEMOVE {
+                            return changed;
                         }
+                        p.view.mouse(msg == WM_LBUTTONDOWN, pos);
                     }
+                    true
                 });
-                InvalidateRect(hwnd, null_mut(), 0);
+                if repaint {
+                    InvalidateRect(hwnd, null_mut(), 0);
+                }
                 if msg != WM_MOUSEMOVE {
+                    // Both painters consume the click before drawing this frame.
                     UpdateWindow(hwnd);
-                    if msg == WM_LBUTTONUP {
-                        InvalidateRect(hwnd, null_mut(), 0);
-                    }
                 }
             }
             WM_PAINT => {
@@ -248,23 +386,50 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 STATE.with(|s| {
                     if let Some(p) = s.borrow_mut().as_mut() {
                         let (w, h) = (p.w, p.h);
-                        let animate = p.view.changing()
-                            && !p.previous.is_empty()
-                            && transition::Transition::enabled();
-                        let frame = p.view.render(p.board.as_ref(), w as u32, h as u32, p.scale);
-                        let (action, pixels) = match &frame {
-                            Ok((action, bytes)) => {
-                                p.fallback = None;
-                                (*action, bytes.as_ptr())
+                        let hc = crate::glass::contrast();
+                        let animate = !hc
+                            && p.view.changing()
+                            && !p.renderer.pixels.is_empty()
+                            && crate::glass::animations_enabled();
+                        let board = p.board.as_ref();
+                        let at = agentmochi_ui::now();
+                        let action = p.view.update(board);
+                        // Only change the painter on failure. Keep the user's
+                        // account, selected metric, focus and pending action.
+                        // Only a short transition needs both the old and new pixels.
+                        let old = animate.then(|| std::mem::take(&mut p.renderer.pixels));
+                        let native = p.fallback.is_none()
+                            && p.renderer
+                                .render(
+                                    &mut p.view,
+                                    board,
+                                    at,
+                                    [w as u32, h as u32],
+                                    p.scale,
+                                    p.glass && !hc,
+                                )
+                                .is_ok();
+                        let pixels = if native {
+                            if hc {
+                                crate::glass::high_contrast(&mut p.renderer.pixels)
                             }
-                            Err(_) => {
-                                let ui =
-                                    p.fallback.get_or_insert_with(|| Dashboard::new(p.id, p.en));
-                                ui.board = p.board.take();
-                                let action = ui.frame(w as usize, h as usize, p.scale);
-                                p.board = ui.board.take();
-                                (action, ui.pixels.as_ptr().cast::<u8>())
+                            p.renderer.pixels.as_ptr()
+                        } else {
+                            p.transition = None;
+                            p.renderer = view::Renderer::default();
+                            let ui = p.fallback.get_or_insert_with(Box::default);
+                            p.view.software(
+                                ui,
+                                board,
+                                at,
+                                [w as usize, h as usize],
+                                p.scale,
+                                crate::icon::logo,
+                            );
+                            if hc {
+                                crate::glass::high_contrast(ui.pixels.as_flattened_mut())
                             }
+                            ui.pixels.as_ptr().cast::<u8>()
                         };
                         let bmi = BITMAPINFO {
                             bmiHeader: BITMAPINFOHEADER {
@@ -291,25 +456,34 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             &bmi,
                             DIB_RGB_COLORS,
                         );
-                        if let Ok((_, bytes)) = frame {
-                            if animate {
-                                if p.transition.is_none() {
-                                    p.transition = transition::Transition::new(hwnd).ok();
-                                }
-                                if p.transition.as_ref().is_some_and(|fx| {
-                                    fx.fade(w as u32, h as u32, &p.previous).is_err()
-                                }) {
-                                    p.transition = None;
-                                }
+                        if native && let Some(previous) = old {
+                            if p.transition.is_none() {
+                                p.transition = transition::Transition::new(hwnd).ok();
                             }
-                            p.previous = bytes;
-                        } else {
-                            p.previous.clear()
+                            if p.transition
+                                .as_ref()
+                                .is_some_and(|fx| fx.fade(w as u32, h as u32, &previous).is_err())
+                            {
+                                p.transition = None;
+                            }
+                        }
+                        if native {
+                            let delay = if p.transition.is_some() {
+                                TRANSITION_IDLE_MS
+                            } else {
+                                DRAW_IDLE_MS
+                            };
+                            if SetTimer(hwnd, DROP_RENDER_CACHE, delay, None) == 0 {
+                                // A failed timer must not pin a renderer indefinitely.
+                                PostMessageW(hwnd, WM_TIMER, DROP_RENDER_CACHE, 0);
+                            }
                         }
                         if action != Action::None {
                             PostMessageW(hwnd, WM_CLOSE, 0, 0);
                         }
-                        if action == Action::Settings {
+                        if action == Action::AddAccount {
+                            post_request(p.tray, &p.requests, Request::OpenAccounts);
+                        } else if action == Action::Settings {
                             post_request(p.tray, &p.requests, Request::OpenSettings);
                         } else if let Action::Details(id) = action {
                             post_request(p.tray, &p.requests, Request::Open(View::Account(id)));
@@ -321,5 +495,102 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
         0
+    }
+}
+
+#[cfg(test)]
+mod desktop;
+
+#[test]
+#[ignore = "Opens a synthetic dashboard and checks both input paths"]
+fn desktop_dashboard_keyboard() {
+    use windows_sys::Win32::UI::HiDpi::*;
+    unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let class = wide("AgentMochiDashboard");
+        assert!(
+            FindWindowW(class.as_ptr(), null_mut()).is_null(),
+            "Close the existing dashboard first"
+        );
+        let owner = CreateWindowExW(
+            0,
+            windows_sys::core::w!("STATIC"),
+            null_mut(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null_mut()),
+            null_mut(),
+        );
+        assert!(!owner.is_null());
+        for software in [false, true] {
+            let queue = Rc::new(RefCell::new(Vec::new()));
+            assert!(show(
+                owner,
+                queue.clone(),
+                Box::new(Board::default),
+                None,
+                false,
+                true
+            ));
+            let h = FindWindowW(class.as_ptr(), null_mut());
+            assert_eq!(GetWindow(h, GW_OWNER), owner);
+            let work = overlay::popup_work_area().unwrap();
+            let mut bounds = RECT::default();
+            assert_ne!(GetWindowRect(h, &mut bounds), 0);
+            assert_eq!(
+                (bounds.right, bounds.bottom),
+                (work.right - 8, work.bottom - 8)
+            );
+            assert!(bounds.top >= work.top && bounds.left >= work.left);
+            STATE.with(|s| {
+                let mut state = s.borrow_mut();
+                let p = state.as_mut().unwrap();
+                p.board = Some(Board::default());
+                if software {
+                    p.fallback = Some(Box::default());
+                }
+            });
+            SendMessageW(h, WM_SYSCOLORCHANGE, 0, 0);
+            UpdateWindow(h);
+            if !software {
+                let pixels = STATE.with(|s| {
+                    let state = s.borrow();
+                    let renderer = &state.as_ref().unwrap().renderer;
+                    assert!(renderer.surface.is_some());
+                    renderer.pixels.clone()
+                });
+                SendMessageW(h, WM_TIMER, DROP_RENDER_CACHE, 0);
+                STATE.with(|s| {
+                    let state = s.borrow();
+                    let popup = state.as_ref().unwrap();
+                    assert!(popup.renderer.surface.is_none());
+                    assert!(popup.transition.is_none());
+                    assert!(popup.renderer.pixels == pixels);
+                });
+                InvalidateRect(h, null_mut(), 0);
+                UpdateWindow(h);
+                STATE.with(|s| {
+                    let state = s.borrow();
+                    let renderer = &state.as_ref().unwrap().renderer;
+                    assert!(renderer.surface.is_some());
+                    assert!(renderer.pixels == pixels);
+                });
+            }
+            for k in [9, 13] {
+                SendMessageW(h, WM_KEYDOWN, k, 0);
+            }
+            assert!(matches!(queue.borrow().as_slice(), [Request::OpenSettings]));
+            assert_eq!(
+                STATE.with(|s| s.borrow().as_ref().unwrap().fallback.is_some()),
+                software
+            );
+            DestroyWindow(h);
+        }
+        DestroyWindow(owner);
     }
 }

@@ -35,6 +35,15 @@ pub(crate) struct KeyPlan {
     query: KeyQuery,
 }
 
+impl KeyPlan {
+    pub(crate) fn url(&self) -> &'static str {
+        match &self.query {
+            KeyQuery::Balance(target) => endpoint(target).expect("key_plan checked the endpoint"),
+            KeyQuery::Glm => GLM_QUOTA_URL,
+        }
+    }
+}
+
 impl KeyQuery {
     fn fetch(
         &self,

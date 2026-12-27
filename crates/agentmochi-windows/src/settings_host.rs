@@ -1,0 +1,286 @@
+//! Settings and the system input method live only while the form is open.
+//! The two private, inherited pipes carry typed UI messages. The API key
+//! stays in the editor process, which uses the normal local account worker.
+use crate::{
+    AccountCreator,
+    interact::{Request, SpriteSource, View},
+    settings_window::SettingsWindow,
+    tray,
+};
+use agentmochi_core::{
+    alerts::EventKind,
+    settings::{Language, SettingsForm},
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    cell::RefCell,
+    io::{self, BufRead, BufReader, Read, Write},
+    os::windows::process::CommandExt,
+    path::Path,
+    process::{Child, Command, Stdio},
+    ptr::null_mut,
+    rc::Rc,
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, SyncSender},
+    },
+    thread,
+};
+use windows_sys::Win32::{
+    Foundation::HWND,
+    System::Threading::CREATE_NO_WINDOW,
+    UI::{HiDpi::*, WindowsAndMessaging::*},
+};
+
+pub(crate) const MESSAGE: u32 = WM_APP + 37;
+const LIMIT: u64 = 32 * 1024;
+
+#[derive(Serialize, Deserialize)]
+enum Input {
+    Start(Box<SettingsForm>, String, bool),
+    Show(bool),
+    Notice(String),
+    Error(String),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Reply {
+    Save(Box<SettingsForm>),
+    Details(u64),
+    Created,
+    Session(String),
+    Preview(SpriteSource, EventKind, String, Language),
+    Closed,
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "Invalid settings message")
+}
+fn receive<T: DeserializeOwned>(input: &mut impl BufRead) -> io::Result<T> {
+    let mut line = Vec::new();
+    let n = input.take(LIMIT + 1).read_until(b'\n', &mut line)?;
+    if n as u64 > LIMIT || line.last() != Some(&b'\n') {
+        return Err(invalid());
+    }
+    serde_json::from_slice(&line).map_err(|_| invalid())
+}
+fn send(out: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(value).map_err(|_| invalid())?;
+    bytes.push(b'\n');
+    if bytes.len() as u64 > LIMIT {
+        return Err(invalid());
+    }
+    out.write_all(&bytes)?;
+    out.flush()
+}
+
+pub(crate) struct Client {
+    child: Child,
+    tx: SyncSender<Input>,
+    pub replies: Receiver<Reply>,
+    notice: String,
+}
+impl Client {
+    pub fn start(
+        exe: &Path,
+        tray: HWND,
+        form: SettingsForm,
+        notice: String,
+        accounts: bool,
+    ) -> io::Result<Self> {
+        let mut child = Command::new(exe)
+            .arg("--settings-window")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        unsafe {
+            AllowSetForegroundWindow(child.id());
+        }
+        let mut input = child.stdin.take().ok_or_else(invalid)?;
+        let mut output = BufReader::new(child.stdout.take().ok_or_else(invalid)?);
+        let (tx, commands) = mpsc::sync_channel::<Input>(8);
+        let (answers, replies) = mpsc::sync_channel(16);
+        let hwnd = tray as isize;
+        // Never wait for a pipe on the tray's message thread. Dropping the
+        // client closes stdin even if the user exits from the tray menu.
+        thread::Builder::new()
+            .name("settings-send".into())
+            .spawn(move || {
+                for msg in commands {
+                    if send(&mut input, &msg).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        thread::Builder::new()
+            .name("settings-recv".into())
+            .spawn(move || {
+                loop {
+                    let reply = receive(&mut output).unwrap_or(Reply::Closed);
+                    let done = matches!(reply, Reply::Closed);
+                    if answers.send(reply).is_err() {
+                        break;
+                    }
+                    unsafe {
+                        PostMessageW(hwnd as HWND, MESSAGE, 0, 0);
+                    }
+                    if done {
+                        break;
+                    }
+                }
+            })?;
+        tx.try_send(Input::Start(Box::new(form), notice.clone(), accounts))
+            .map_err(|_| invalid())?;
+        Ok(Self {
+            child,
+            tx,
+            replies,
+            notice,
+        })
+    }
+    pub fn recall(&mut self, accounts: bool) -> bool {
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            return false;
+        }
+        unsafe {
+            AllowSetForegroundWindow(self.child.id());
+        }
+        !matches!(
+            self.tx.try_send(Input::Show(accounts)),
+            Err(mpsc::TrySendError::Disconnected(_))
+        )
+    }
+    pub fn update(&mut self, notice: &str) {
+        if self.notice != notice && self.tx.try_send(Input::Notice(notice.into())).is_ok() {
+            self.notice = notice.into();
+        }
+    }
+    pub fn error(&self, message: String) {
+        let _ = self.tx.try_send(Input::Error(message));
+    }
+}
+
+fn reply(value: Reply) -> io::Result<()> {
+    send(&mut io::stdout().lock(), &value)
+}
+
+/// Only a user action in this process can start a test. No user-supplied
+/// string is interpreted as a path, executable, or command from the pipes.
+pub fn run(creator: AccountCreator, connector: crate::connections::Connector) -> io::Result<()> {
+    let mut input = BufReader::new(io::stdin());
+    let Input::Start(form, notice, accounts) = receive(&mut input)? else {
+        return Err(invalid());
+    };
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    let window = SettingsWindow::create(null_mut(), requests.clone()).ok_or_else(invalid)?;
+    let hwnd = window.hwnd as isize;
+    let (tx, rx) = mpsc::sync_channel(8);
+    thread::Builder::new()
+        .name("settings-events".into())
+        .spawn(move || {
+            while let Ok(event) = receive::<Input>(&mut input) {
+                if tx.send(event).is_err() {
+                    return;
+                }
+                unsafe {
+                    PostMessageW(hwnd as HWND, MESSAGE, 0, 0);
+                }
+            }
+            unsafe {
+                PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+            }
+        })?;
+    let icon = tray::create_icon().ok();
+    if let Some(icon) = icon {
+        unsafe {
+            SendMessageW(window.hwnd, WM_SETICON, ICON_BIG as usize, icon as isize);
+            SendMessageW(window.hwnd, WM_SETICON, ICON_SMALL as usize, icon as isize);
+        }
+    }
+    let create: AccountCreator = Arc::new(move |p, alias, key| {
+        let id = creator(p, alias, key)?;
+        let _ = reply(Reply::Created);
+        Some(id)
+    });
+    let connect = Arc::new(move |job| {
+        let notify = !matches!(job, crate::connections::Job::Inspect);
+        let mut report = connector(job)?;
+        if let Some(reading) = report.session.take() {
+            reply(Reply::Session(reading)).map_err(|_| crate::connections::State::Failed)?;
+        } else if notify {
+            let _ = reply(Reply::Created);
+        }
+        Ok(report)
+    });
+    window.start_form(*form, &notice, create, accounts, connect);
+    let mut msg = MSG::default();
+    while window.visible() {
+        if unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } <= 0 {
+            break;
+        }
+        if msg.message == MESSAGE {
+            for event in rx.try_iter() {
+                match event {
+                    Input::Show(accounts) => window.recall(accounts),
+                    Input::Notice(s) => window.update_notice(&s),
+                    Input::Error(s) => window.set_notice(Some(s)),
+                    Input::Start(..) => return Err(invalid()),
+                }
+            }
+        } else {
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        for request in requests.take() {
+            match request {
+                Request::SaveSettings(form) => reply(Reply::Save(form))?,
+                Request::Open(View::Account(id)) => reply(Reply::Details(id))?,
+                Request::Preview(source, kind, title, lang) => {
+                    reply(Reply::Preview(source, kind, title, lang))?
+                }
+                _ => return Err(invalid()),
+            }
+        }
+    }
+    window.finish_work();
+    window.destroy();
+    if let Some(icon) = icon {
+        unsafe {
+            DestroyIcon(icon);
+        }
+    }
+    let _ = reply(Reply::Closed);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pipe_rejects_unrelated_actions_and_truncated_or_oversize_messages() {
+        for mut raw in [
+            b"\"Exit\"\n".as_slice(),
+            b"\"Created\"",
+            b"{\"Refresh\":1}\n",
+            b"{\"key\":\"dummy\"}\n",
+        ] {
+            assert!(receive::<Reply>(&mut raw).is_err());
+        }
+        let mut huge = vec![b' '; LIMIT as usize];
+        huge.extend_from_slice(b"\"Created\"\n");
+        assert!(receive::<Reply>(&mut huge.as_slice()).is_err());
+        let mut out = vec![];
+        send(&mut out, &Reply::Details(7)).unwrap();
+        assert!(matches!(
+            receive(&mut out.as_slice()),
+            Ok(Reply::Details(7))
+        ));
+    }
+}

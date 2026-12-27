@@ -44,8 +44,28 @@ pub enum ForecastView {
     NotApplicable,
 }
 
+/// Identity for rendering an assessed metric without parsing a localized
+/// label or a history key. Quota durations are in minutes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetricKind {
+    Balance,
+    /// Show the exact monetary allowance, even when risk uses a derived ratio.
+    Key {
+        remaining: Decimal,
+        currency: agentmochi_adapters::Currency,
+    },
+    Account,
+    Quota(Option<u32>),
+    Credits,
+    Premium,
+    Completions,
+    Chat,
+    Requests,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MetricRiskView {
+    pub kind: MetricKind,
     pub metric_key: String,
     pub period_key: String,
     pub label_zh: String,
@@ -309,6 +329,7 @@ fn build_metrics(
                         }
                         let forecast = balance_forecast_view(&series, now_unix);
                         metrics.push(MetricRiskView {
+                            kind: MetricKind::Balance,
                             metric_key: format!("balance:{currency}"),
                             period_key: format!("balance:{currency}"),
                             label_zh: format!("可用余额 {currency}"),
@@ -345,6 +366,10 @@ fn build_metrics(
                             ),
                         };
                         metrics.push(MetricRiskView {
+                            kind: MetricKind::Key {
+                                remaining,
+                                currency: info.currency,
+                            },
                             metric_key: format!("key_limit:{currency}"),
                             period_key: format!(
                                 "key_limit:{currency}:{}",
@@ -367,6 +392,7 @@ fn build_metrics(
                             continue;
                         };
                         metrics.push(MetricRiskView {
+                            kind: MetricKind::Account,
                             metric_key: format!("credits:{currency}"),
                             period_key: format!("credits:{currency}"),
                             label_zh: "账户剩余".to_owned(),
@@ -413,6 +439,12 @@ fn build_metrics(
                             )
                         };
                         metrics.push(MetricRiskView {
+                            kind: match quota_type.as_str() {
+                                "premium_interactions" => MetricKind::Premium,
+                                "completions" => MetricKind::Completions,
+                                "chat" => MetricKind::Chat,
+                                _ => MetricKind::Requests,
+                            },
                             metric_key: format!("copilot:{quota_type}"),
                             period_key: format!(
                                 "copilot:{quota_type}:reset:{}",
@@ -474,6 +506,7 @@ fn build_metrics(
                             ),
                         };
                         metrics.push(MetricRiskView {
+                            kind: MetricKind::Quota(*duration_minutes),
                             metric_key: format!(
                                 "quota:{limit_id}:{}",
                                 duration_minutes
@@ -502,6 +535,7 @@ fn build_metrics(
                             continue;
                         };
                         metrics.push(MetricRiskView {
+                            kind: MetricKind::Credits,
                             metric_key: "codex_credits".to_owned(),
                             period_key: "codex_credits".to_owned(),
                             label_zh: "Codex 积分".to_owned(),
@@ -553,6 +587,7 @@ fn build_metrics(
                     ),
                 };
                 metrics.push(MetricRiskView {
+                    kind: MetricKind::Quota(window.duration_minutes),
                     metric_key: format!(
                         "quota:{}:{}",
                         window.limit_id,

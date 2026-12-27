@@ -7,6 +7,15 @@ publish.workspace = true
 description = "按需打开的仪表盘和设置"
 
 [dependencies]
-egui = "0.34"
 egui_software_backend = { version = "0.0.3", default-features = false, features = ["std"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[target.'cfg(windows)'.dependencies]
+egui = { version = "0.34", default-features = false }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem",
+    "Win32_System_Memory", "Win32_System_SystemInformation",
+] }
+
+[target.'cfg(not(windows))'.dependencies]
+egui = "0.34"

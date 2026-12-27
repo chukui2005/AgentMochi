@@ -87,17 +87,20 @@ fn metric(m: &SafeMetric) -> Series {
             s.used = used.map(|v| v.normalize().to_string());
             s
         }
-        SafeMetric::Copilot(v) => make(
-            format!("copilot/{:?}/{}", v.kind, v.quota_type),
-            v.quota_type.clone(),
-            "%",
-            if v.unlimited {
-                None
-            } else {
-                v.remaining_percentage
-            },
-            v.reset_at_unix,
-        ),
+        SafeMetric::Copilot(v) => Series {
+            unlimited: v.unlimited,
+            ..make(
+                format!("copilot/{:?}/{}", v.kind, v.quota_type),
+                v.quota_type.clone(),
+                "%",
+                if v.unlimited {
+                    None
+                } else {
+                    v.remaining_percentage
+                },
+                v.reset_at_unix,
+            )
+        },
         // Direction has not been verified. Never label GLM's raw percentage as remaining.
         SafeMetric::Glm(v) => make(
             format!("glm/{:?}/{:?}/{:?}", v.kind, v.unit, v.number),
@@ -133,10 +136,24 @@ pub fn load(root: &Path, urgent: &[agentmochi_core::model::Account]) -> Board {
         return Board::default();
     };
     let mut board = Board::default();
-    for local in local_accounts(root, &config, now) {
+    let mut locals = local_accounts(root, &config, now);
+    crate::summary::apply_session(root, &mut locals, now, config.refresh_seconds);
+    for local in locals {
         let a = local.account;
         let mut series: Vec<_> = match local.data {
-            LocalData::Snapshot(s) => s.metrics.iter().map(metric).collect(),
+            LocalData::Snapshot(s) => s
+                .metrics
+                .iter()
+                .map(|m| {
+                    let mut item = metric(m);
+                    if matches!(m, SafeMetric::Cli(CliMetric::Quota { .. }))
+                        && item.reset.is_some_and(|t| t <= now)
+                    {
+                        item.value = None;
+                    }
+                    item
+                })
+                .collect(),
             LocalData::Claude(c) => c
                 .windows
                 .iter()
@@ -169,6 +186,7 @@ pub fn load(root: &Path, urgent: &[agentmochi_core::model::Account]) -> Board {
             urgent: urgent.contains(&a),
             id: a.id,
             provider: name(a.provider),
+            mark: agentmochi_core::summary::provider_mark(a.provider),
             alias: a.alias,
             series,
             updated: local.observation.last_success_unix,
@@ -182,6 +200,22 @@ pub fn load(root: &Path, urgent: &[agentmochi_core::model::Account]) -> Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dashboard_preserves_unlimited_copilot_without_fake_history() {
+        let data: SafeMetric = serde_json::from_value(serde_json::json!({
+            "kind":"copilot_quota","quota_type":"premium_interactions",
+            "entitlement_requests":-1,"remaining_percentage":"100","unlimited":true
+        }))
+        .unwrap();
+        let item = metric(&data);
+        assert!(item.unlimited);
+        assert!(item.number().is_none());
+        assert_eq!(item.title(false), "高级请求");
+        let mut history = vec![];
+        append(&mut history, item, 100);
+        assert!(history.is_empty());
+    }
+
     #[test]
     fn recharge_and_currency_changes_are_separate_balance_samples() {
         let mut series = vec![];

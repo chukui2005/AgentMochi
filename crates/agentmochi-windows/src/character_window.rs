@@ -4,8 +4,8 @@
 //! 仅在预警时播放一次，结束隐藏并释放位图。
 use crate::{
     UiEvent,
-    character::{CharacterState, FrameSet, alert_frames},
-    interact::{Request, View},
+    character::{CharacterState, FrameSet, HdStream, animation},
+    interact::{Request, SpriteSource, View},
     overlay::{create_font, normalize_dpi, primary_monitor, scale},
     tray::post_request,
     wide,
@@ -23,8 +23,8 @@ use windows_sys::Win32::{
     Graphics::Gdi::{
         AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
         CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS,
-        DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, HDC, SetBkMode,
-        SetTextColor, TRANSPARENT,
+        DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, GdiFlush, HDC,
+        SetBkMode, SetTextColor, TRANSPARENT,
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
@@ -67,38 +67,25 @@ pub enum PlaybackAction {
 const STEP_MS: usize = 25;
 const STEPS: usize = 5000 / STEP_MS;
 
-// Use hand-drawn pose changes for acting. Only translate the sprite during
-// entrance and exit so the account label remains stationary.
-fn motion(state: CharacterState, step: usize, count: usize) -> (usize, i32, u8) {
-    let enter = (step as f32 / 12.0).min(1.0);
-    let leave = (step.saturating_sub(180) as f32 / 20.0).min(1.0);
+// Sequences already contain their own motion. Only animate the legacy pose set.
+fn motion(state: CharacterState, step: usize, count: usize) -> (usize, i32) {
+    if count != 3 {
+        return ((step * count / STEPS).min(count.saturating_sub(1)), 0);
+    }
     let pose = match state {
         CharacterState::Wilted if step >= 13 => 1,
         CharacterState::Panic if step >= 6 => 2,
         CharacterState::Sleepy if (75..112).contains(&step) => 1,
         _ => 0,
     };
-    // The 30-frame sequence spans all five seconds, including both fades.
-    let index = if count == 16 {
-        // Hold the first and final drawings through the fades.
-        (step.saturating_sub(12) * 16 / 168).min(15)
-    } else if count == 3 {
-        pose
-    } else {
-        (step * count / STEPS).min(count.saturating_sub(1))
-    };
     let hop = if pose == 2 && step < 18 {
         (std::f32::consts::PI * (step - 6) as f32 / 12.0).sin() * 10.0
     } else {
         0.0
     };
-    let dy = 12.0 * (1.0 - enter).powi(2) + leave.powi(2) * 9.0 - hop;
-    (
-        index,
-        dy.round() as i32,
-        (255.0 * enter * (1.0 - leave)).round() as u8,
-    )
+    (pose, -(hop.round() as i32))
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Playback {
     total_frames: usize,
@@ -290,7 +277,41 @@ pub(crate) fn present_orb(hwnd: HWND, side: i32, pixels: &[u8]) -> bool {
         return false;
     };
     s.pixels_mut(pixels.len()).copy_from_slice(pixels);
-    let size = windows_sys::Win32::Foundation::SIZE { cx: side, cy: side };
+    present_surface(hwnd, &s, side, side)
+}
+
+/// Draw into a top-down DIB and finish its premultiplied BGRA before publishing.
+/// The scratch DC and bitmap live only for this update.
+pub(crate) fn present_gdi(
+    hwnd: HWND,
+    width: i32,
+    height: i32,
+    draw: impl FnOnce(HDC),
+    finish: impl FnOnce(&mut [u8]),
+) -> bool {
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    let Some(len) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+        return false;
+    };
+    let Some(mut s) = Surface::create(width, height) else {
+        return false;
+    };
+    draw(s.hdc);
+    // Finish batched GDI writes on this thread before accessing the DIB directly.
+    if unsafe { GdiFlush() } == 0 {
+        return false;
+    }
+    finish(s.pixels_mut(len as usize));
+    present_surface(hwnd, &s, width, height)
+}
+
+fn present_surface(hwnd: HWND, s: &Surface, width: i32, height: i32) -> bool {
+    let size = windows_sys::Win32::Foundation::SIZE {
+        cx: width,
+        cy: height,
+    };
     let blend = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,
         BlendFlags: 0,
@@ -339,6 +360,11 @@ impl Surface {
                 return None;
             }
             let old = windows_sys::Win32::Graphics::Gdi::SelectObject(screen, bitmap);
+            if old.is_null() {
+                DeleteObject(bitmap);
+                DeleteDC(screen);
+                return None;
+            }
             Some(Self {
                 hdc: screen,
                 bitmap,
@@ -369,10 +395,18 @@ impl Drop for Surface {
     }
 }
 
+#[derive(Clone)]
+struct Presentation {
+    kind: agentmochi_core::alerts::EventKind,
+    title: String,
+    alert: Option<UiEvent>,
+}
+
 struct CharState {
     playback: Option<Playback>,
-    event: Option<UiEvent>,
+    event: Option<Presentation>,
     frames: Option<FrameSet>,
+    stream: Option<HdStream>,
     surface: Option<Surface>,
     started: std::time::Instant,
 }
@@ -381,7 +415,7 @@ struct Shared {
     state: RefCell<CharState>,
     tray_hwnd: HWND,
     requests: Rc<RefCell<Vec<Request>>>,
-    dpi: u32,
+    dpi: std::cell::Cell<u32>,
 }
 
 pub struct CharacterWindow {
@@ -437,12 +471,13 @@ impl CharacterWindow {
                 playback: None,
                 event: None,
                 frames: None,
+                stream: None,
                 surface: None,
                 started: std::time::Instant::now(),
             }),
             tray_hwnd,
             requests,
-            dpi,
+            dpi: std::cell::Cell::new(dpi),
         });
         let window = Rc::new(Self {
             hwnd,
@@ -460,12 +495,51 @@ impl CharacterWindow {
         if !crate::event_shows_character(event.kind) {
             return;
         }
+
+        self.present(
+            SpriteSource::Service(event.provider),
+            Presentation {
+                kind: event.kind,
+                title: event.title.clone(),
+                alert: Some(event),
+            },
+        );
+    }
+
+    pub fn preview(
+        &self,
+        source: SpriteSource,
+        kind: agentmochi_core::alerts::EventKind,
+        title: String,
+    ) -> bool {
+        if self
+            .shared
+            .state
+            .borrow()
+            .event
+            .as_ref()
+            .is_some_and(|e| e.alert.is_some())
+        {
+            return false;
+        }
+        self.present(
+            source,
+            Presentation {
+                kind,
+                title,
+                alert: None,
+            },
+        )
+    }
+
+    fn present(&self, source: SpriteSource, event: Presentation) -> bool {
         let state = CharacterState::from_event(event.kind);
-        let Some(frames) = alert_frames(event.provider, state) else {
-            return;
+        let Some((stream, frames)) = animation(source, state) else {
+            return false;
         };
         let mut st = self.shared.state.borrow_mut();
         st.event = Some(event);
+        st.stream = stream;
         st.frames = Some(frames);
         st.playback = Some(Playback::start(STEPS));
         st.started = std::time::Instant::now();
@@ -486,8 +560,10 @@ impl CharacterWindow {
             );
             if SetTimer(self.hwnd, TIMER_ID, STEP_MS as u32, None) == 0 {
                 self.hide();
+                return false;
             }
         }
+        true
     }
 
     pub fn hide(&self) {
@@ -496,6 +572,7 @@ impl CharacterWindow {
             let mut st = self.shared.state.borrow_mut();
             st.playback = None;
             st.event = None;
+            st.stream = None;
             st.frames = None;
             st.surface = None;
         }
@@ -507,8 +584,12 @@ impl CharacterWindow {
     }
 
     fn ensure_placed(&self) {
-        let (width, height, _, _, margin) = window_metrics(self.shared.dpi);
-        let margin = margin + scale(12, self.shared.dpi);
+        let dpi = normalize_dpi(unsafe { GetDpiForSystem() });
+        if self.shared.dpi.replace(dpi) != dpi {
+            self.shared.state.borrow_mut().surface = None;
+        }
+        let (width, height, _, _, margin) = window_metrics(dpi);
+        let margin = margin + scale(12, dpi);
         let (x, y) = primary_monitor()
             .map(|info| {
                 (
@@ -539,35 +620,32 @@ impl CharacterWindow {
             let Some(playback) = &st.playback else {
                 return;
             };
-            let (width, height, _, _, _) = window_metrics(dpi_of(&st, self.shared.dpi));
+            let (width, height, _, _, _) = window_metrics(self.shared.dpi.get());
             (
                 event,
                 playback.index(),
                 width,
                 height,
-                dpi_of(&st, self.shared.dpi),
+                self.shared.dpi.get(),
             )
         };
-        let (composed, alpha) = {
+        let composed = {
             let st = self.shared.state.borrow();
             let Some(frames) = &st.frames else {
                 return;
             };
-            let (index, dy, alpha) = motion(
+            let (index, dy) = motion(
                 CharacterState::from_event(event.kind),
                 frame_index,
                 frames.frames.len(),
             );
-            (
-                compose_frame(
-                    scale(dy.abs(), dpi) * dy.signum(),
-                    frames,
-                    index,
-                    width,
-                    height,
-                    dpi,
-                ),
-                alpha,
+            compose_frame(
+                scale(dy.abs(), dpi) * dy.signum(),
+                frames,
+                index,
+                width,
+                height,
+                dpi,
             )
         };
         let mut st = self.shared.state.borrow_mut();
@@ -599,7 +677,7 @@ impl CharacterWindow {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: alpha,
+            SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         unsafe {
@@ -639,7 +717,7 @@ impl CharacterWindow {
             if !font.is_null() {
                 let old_font = windows_sys::Win32::Graphics::Gdi::SelectObject(temp.hdc, font);
                 SetBkMode(temp.hdc, TRANSPARENT as i32);
-                SetTextColor(temp.hdc, 0x00FF_FFF0);
+                SetTextColor(temp.hdc, 0x00FF_FFFF);
                 DrawTextW(
                     temp.hdc,
                     text.as_mut_ptr(),
@@ -657,24 +735,16 @@ impl CharacterWindow {
             windows_sys::Win32::Graphics::Gdi::GdiFlush();
         }
         let src = temp.pixels_mut(temp_len);
-        // 读取主表面像素指针。
-        let main_ptr = {
-            let st = self.shared.state.borrow();
-            st.surface.as_ref().map(|s| s.bits)
-        };
-        let Some(main_ptr) = main_ptr else {
+        let mut st = self.shared.state.borrow_mut();
+        let Some(surface) = st.surface.as_mut() else {
             return;
         };
-        if main_ptr.is_null() {
-            return;
-        }
-        let main =
-            unsafe { std::slice::from_raw_parts_mut(main_ptr, (width * height * 4) as usize) };
+        let main = surface.pixels_mut((width * height * 4) as usize);
         for ly in 0..label_h.min(height) {
             for lx in 0..label_w.min(width) {
                 let s = ((ly * label_w + lx) * 4) as usize;
                 let lum = u32::from(src[s]) + u32::from(src[s + 1]) + u32::from(src[s + 2]);
-                if lum < 90 {
+                if lum == 0 {
                     continue;
                 }
                 let x = margin + lx;
@@ -683,19 +753,18 @@ impl CharacterWindow {
                     continue;
                 }
                 let d = ((y * width + x) * 4) as usize;
-                main[d] = 238;
-                main[d + 1] = 242;
-                main[d + 2] = 255;
-                main[d + 3] = 255;
+                blend_label(&mut main[d..d + 4], (lum + 1) / 3);
             }
         }
         let _ = hdc;
     }
 }
 
-fn dpi_of(state: &CharState, fallback: u32) -> u32 {
-    let _ = state;
-    normalize_dpi(fallback)
+// 将 ClearType 三个通道的覆盖率取平均，在预乘 BGRA 底板上保留字形边缘。
+fn blend_label(dst: &mut [u8], coverage: u32) {
+    for (channel, ink) in dst.iter_mut().zip([238u32, 242, 255, 255]) {
+        *channel = ((ink * coverage + u32::from(*channel) * (255 - coverage) + 127) / 255) as u8;
+    }
 }
 
 fn handle_timer(window: &CharacterWindow) {
@@ -718,29 +787,63 @@ fn handle_timer(window: &CharacterWindow) {
                 window.hide();
                 return;
             }
-            let unchanged = {
-                let st = window.shared.state.borrow();
-                st.frames
-                    .as_ref()
-                    .zip(st.event.as_ref())
-                    .is_some_and(|(frames, event)| {
-                        let state = CharacterState::from_event(event.kind);
-                        motion(state, i, frames.frames.len())
-                            == motion(state, previous, frames.frames.len())
-                    })
+            let advanced = {
+                let mut st = window.shared.state.borrow_mut();
+                let frame = hd_index(st.started.elapsed().as_millis());
+                let CharState {
+                    stream: Some(stream),
+                    frames: Some(frames),
+                    ..
+                } = &mut *st
+                else {
+                    drop(st);
+                    return repaint_legacy(window, i, previous);
+                };
+                let old = stream.current();
+                if !stream.advance(frames, frame) {
+                    drop(st);
+                    window.hide();
+                    return;
+                }
+                old != stream.current()
             };
-            if !unchanged {
-                window.render_current();
+            if advanced {
+                window.render_current()
+            } else {
+                repaint_legacy(window, i, previous)
             }
         }
-        Some(PlaybackAction::HideAndRelease) | None => {
-            window.hide();
-        }
+        Some(PlaybackAction::HideAndRelease) | None => window.hide(),
+    }
+}
+fn hd_index(ms: u128) -> usize {
+    (ms.min(4999) * crate::hd::COUNT as u128 / 5000) as usize
+}
+fn repaint_legacy(window: &CharacterWindow, i: usize, previous: usize) {
+    let unchanged = {
+        let st = window.shared.state.borrow();
+        st.frames
+            .as_ref()
+            .zip(st.event.as_ref())
+            .is_some_and(|(frames, event)| {
+                let state = CharacterState::from_event(event.kind);
+                motion(state, i, frames.frames.len())
+                    == motion(state, previous, frames.frames.len())
+            })
+    };
+    if !unchanged {
+        window.render_current();
     }
 }
 
 fn handle_left_up(window: &CharacterWindow) {
-    let event = window.shared.state.borrow().event.clone();
+    let event = window
+        .shared
+        .state
+        .borrow()
+        .event
+        .as_ref()
+        .and_then(|e| e.alert.clone());
     if let Some(event) = event {
         post_request(
             window.shared.tray_hwnd,
@@ -764,7 +867,7 @@ unsafe fn append_menu(
 fn handle_right_click(window: &CharacterWindow) {
     let (language, event) = {
         let st = window.shared.state.borrow();
-        let Some(event) = st.event.clone() else {
+        let Some(event) = st.event.as_ref().and_then(|e| e.alert.clone()) else {
             return;
         };
         (event.language, event)
@@ -849,12 +952,30 @@ unsafe extern "system" fn wnd_proc(
         shared: Rc::clone(&shared),
     };
     match msg {
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_DPICHANGED
+            if shared.state.borrow().playback.is_some() =>
+        {
+            window.ensure_placed();
+            window.render_current();
+            0
+        }
         WM_TIMER => {
             handle_timer(&window);
             0
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
 
+        WM_LBUTTONUP | WM_RBUTTONUP
+            if shared
+                .state
+                .borrow()
+                .event
+                .as_ref()
+                .is_some_and(|e| e.alert.is_none()) =>
+        {
+            window.hide();
+            0
+        }
         WM_LBUTTONUP => {
             handle_left_up(&window);
             0
@@ -883,16 +1004,35 @@ mod tests {
     use crate::character::load_character;
 
     #[test]
-    fn alert_timeline_uses_distinct_poses_and_fades() {
+    fn label_edges_preserve_glyph_coverage() {
+        let mut px = [20, 22, 28, 232];
+        blend_label(&mut px, 0);
+        assert_eq!(px, [20, 22, 28, 232]);
+        blend_label(&mut px, 128);
+        assert_eq!(px, [129, 132, 142, 244]);
+        blend_label(&mut px, 255);
+        assert_eq!(px, [238, 242, 255, 255]);
+    }
+    #[test]
+    fn sixty_source_frames_follow_elapsed_time() {
+        let mut indices: Vec<_> = (0..5000).step_by(25).map(hd_index).collect();
+        indices.dedup();
+        assert_eq!(indices, (0..60).collect::<Vec<_>>());
+        assert_eq!(hd_index(2777), 33);
+        assert_eq!(hd_index(4999), 59);
+    }
+    #[test]
+    fn alert_timeline_keeps_sequences_anchored_and_legacy_poses_distinct() {
         for (state, pose) in [
             (CharacterState::Sleepy, 0),
             (CharacterState::Wilted, 1),
             (CharacterState::Panic, 2),
         ] {
-            assert_eq!(motion(state, 0, 3).2, 0);
-            assert_eq!(motion(state, 21, 3), (pose, 0, 255));
-            assert!(motion(state, STEPS - 1, 3).2 < 25);
+            assert_eq!(motion(state, 21, 3), (pose, 0));
             for step in 0..STEPS {
+                for n in [1, 6, 16, 30, 60] {
+                    assert_eq!(motion(state, step, n), (step * n / STEPS, 0));
+                }
                 for n in [1, 3, 6] {
                     assert!(motion(state, step, n).0 < n);
                 }
@@ -904,7 +1044,14 @@ mod tests {
     #[ignore = "interactive Windows desktop with preview art beside the test executable"]
     fn desktop_alert_smoke() {
         use agentmochi_core::{alerts::EventKind, model::Provider, settings::Language};
+        use windows_sys::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        // Match the tray's DPI context on the isolated test thread.
+        unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
         let window = CharacterWindow::create(null_mut(), Rc::new(RefCell::new(vec![]))).unwrap();
         let mut event = UiEvent {
             account_id: 1,
@@ -916,10 +1063,12 @@ mod tests {
         };
         window.play(event.clone());
         assert_eq!(unsafe { IsWindowVisible(window.hwnd) }, 0);
+        let hd = std::env::var_os("MOCHI_HD_PROOF").is_some();
         for kind in [EventKind::Sleepy, EventKind::Wilted, EventKind::Panic] {
             event.kind = kind;
             let start = std::time::Instant::now();
             window.play(event.clone());
+            assert!(!window.preview(SpriteSource::Gemini, kind, "Preview".into()));
             assert_ne!(unsafe { IsWindowVisible(window.hwnd) }, 0);
             // The user can switch apps while this 15-second test runs.
             // Only activation of the alert window is a focus regression.
@@ -939,8 +1088,10 @@ mod tests {
             );
             assert_eq!(
                 window.shared.state.borrow().frames.as_ref().unwrap().width,
-                240
+                if hd { 336 } else { 240 }
             );
+            eprintln!("initial presentation {:?}", start.elapsed());
+            let mut shown = std::collections::BTreeSet::new();
             assert_eq!(
                 window
                     .shared
@@ -951,10 +1102,13 @@ mod tests {
                     .unwrap()
                     .frames
                     .len(),
-                30
+                if hd { 1 } else { 30 }
             );
             let mut msg = MSG::default();
             while unsafe { IsWindowVisible(window.hwnd) } != 0 {
+                if let Some(s) = &window.shared.state.borrow().stream {
+                    shown.insert(s.current());
+                }
                 assert_ne!(window.hwnd, unsafe { GetForegroundWindow() });
                 assert!(start.elapsed().as_millis() < 5500);
                 while unsafe { PeekMessageW(&mut msg, window.hwnd, 0, 0, PM_REMOVE) } != 0 {
@@ -965,10 +1119,83 @@ mod tests {
             assert!((4900..5500).contains(&start.elapsed().as_millis()));
             eprintln!("{kind:?} elapsed {:?}", start.elapsed());
             let st = window.shared.state.borrow();
+            if hd {
+                eprintln!("HD frames {}", shown.len());
+                assert_eq!(shown.len(), 60);
+                assert!(st.stream.is_none());
+            }
             assert!(st.surface.is_none() && st.playback.is_none() && st.frames.is_none());
             drop(st);
         }
+        if hd {
+            assert!(window.preview(SpriteSource::Gemini, EventKind::Panic, "Preview".into()));
+            unsafe {
+                SendMessageW(window.hwnd, WM_LBUTTONUP, 0, 0);
+            }
+            assert!(window.shared.requests.borrow().is_empty());
+            assert_eq!(unsafe { IsWindowVisible(window.hwnd) }, 0);
+        }
         window.destroy();
+    }
+
+    #[test]
+    #[ignore = "local HD packs beside executable, isolated APPDATA and MOCHI_PROOF_DIR"]
+    fn hd_gallery_proof() {
+        use SpriteSource::*;
+        use agentmochi_core::model::Provider;
+        let root = std::path::PathBuf::from(std::env::var_os("MOCHI_PROOF_DIR").unwrap());
+        for (i, source) in [
+            Service(Provider::Deepseek),
+            Service(Provider::Codex),
+            Service(Provider::ClaudeCode),
+            Service(Provider::Kimi),
+            Service(Provider::Cursor),
+            Gemini,
+            Doubao,
+            Qwen,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (j, state) in [
+                CharacterState::Sleepy,
+                CharacterState::Wilted,
+                CharacterState::Panic,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (Some(mut stream), mut frames) = animation(source, state).unwrap() else {
+                    panic!("HD pack missing")
+                };
+                let start = std::time::Instant::now();
+                for index in 1..60 {
+                    while stream.current() != index {
+                        assert!(stream.advance(&mut frames, index));
+                        assert!(start.elapsed().as_secs() < 10);
+                        std::thread::yield_now();
+                    }
+                    if index == 31 {
+                        for dpi in [96, 120, 144, 192] {
+                            let (w, h, _, _, _) = window_metrics(dpi);
+                            let pixels = compose_frame(0, &frames, 0, w, h, dpi);
+                            assert!(
+                                pixels
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .all(|p| p[..3].iter().all(|v| *v <= p[3]))
+                            );
+                            std::fs::write(
+                                root.join(format!("{i}-{j}-{dpi}-{w}-{h}.bgra")),
+                                pixels,
+                            )
+                            .unwrap();
+                        }
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn playback_runs_five_seconds_then_stops_timer_and_hides() {

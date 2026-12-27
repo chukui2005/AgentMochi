@@ -127,3 +127,23 @@ fn rejects_invalid_paths_and_dimensions() {
     assert!(clip(&mut Vec::new(), root, Clip::Sequence { files: vec![] }).is_err());
     assert!(frame(&mut Vec::new(), RgbaImage::new(241, 240)).is_err());
 }
+
+#[test]
+fn hd_rejects_bad_frames_without_overwriting() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let p = Provider::Deepseek;
+    fs::create_dir(root.join("skins")).unwrap();
+    fs::write(target(root, p), b"previous").unwrap();
+    let clip = json!({"kind":"sequence","files":vec!["a.png";60]});
+    let mut spec = json!({"version":2,"name":"Test","author":"Tests","master_size":1024,"duration_ms":5000,"frame_count":60,
+    "warning":clip,"depleted":clip,"predicted":clip});
+    sample(1).save(root.join("a.png")).unwrap();
+    let file = root.join("skin.json");
+    for size in [767, 1025, 1024] {
+        spec["master_size"] = json!(size);
+        fs::write(&file, spec.to_string()).unwrap();
+        assert!(install(root, p, &file).is_err());
+        assert_eq!(fs::read(target(root, p)).unwrap(), b"previous");
+    }
+}

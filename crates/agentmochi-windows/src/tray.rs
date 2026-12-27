@@ -9,7 +9,9 @@ use crate::{
     character_window, details, icon,
     interact::{Request, View},
     lifecycle::{EnsureOutcome, TrayLifecycle},
-    menu, overlay, settings_window, wide,
+    menu, overlay,
+    ring::Face,
+    settings_host, wide,
 };
 use agentmochi_core::settings::{Language, localized};
 use std::{
@@ -37,8 +39,8 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
         Shell::{
-            NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO,
-            NIIF_RESPECT_QUIET_TIME, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+            NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_STATE, NIF_TIP, NIIF_ERROR, NIIF_INFO,
+            NIIF_RESPECT_QUIET_TIME, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIS_HIDDEN,
             NOTIFYICONDATAW, Shell_NotifyIconW,
         },
         WindowsAndMessaging::{
@@ -64,8 +66,8 @@ pub(crate) const CALLBACK_MESSAGE: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
 const RETRY_INTERVAL_MS: u32 = 500;
 const MAX_SHELL_ATTEMPTS: u32 = 20;
-const TOOLTIP: &str = "AgentMochi（麻薯）";
-const TOOLTIP_FALLBACK: &str = "AgentMochi（麻薯）· 任务栏摘要暂不可用";
+pub(crate) const TOOLTIP: &str = "AgentMochi";
+const TOOLTIP_FALLBACK: &str = "AgentMochi · 任务栏摘要暂不可用";
 const SUMMARY_TIMER_ID: usize = 2;
 const SUMMARY_POLL_MS: u32 = 500;
 const ID_ABOUT: u32 = 1;
@@ -94,6 +96,10 @@ pub(crate) fn post_request(
 }
 
 const ACTIVATE: u32 = WM_APP + 3;
+pub(crate) const GEOMETRY_READY: u32 = WM_APP + 4;
+pub(crate) const FIRST_OPEN: u32 = WM_APP + 5;
+const FIRST_PANEL: u32 = WM_APP + 6;
+
 pub fn run(
     background: Option<Box<dyn TrayBackground>>,
     interactive: bool,
@@ -101,6 +107,11 @@ pub fn run(
     // 每屏 DPI 感知让摘要窗按主屏缩放定位和绘制；清单已设置时忽略失败。
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // Only non-editable windows run here. The editor owns its own thread
+        // and process so input methods stay fully available for text entry.
+        let _ = windows::Win32::UI::Input::Ime::ImmDisableIME(
+            windows_sys::Win32::System::Threading::GetCurrentThreadId(),
+        );
     }
     let Some(_instance) = InstanceLock::acquire(INSTANCE_MUTEX)? else {
         if interactive {
@@ -194,6 +205,8 @@ pub fn run(
     let runtime = Box::new(TrayRuntime {
         hwnd,
         icon: Cell::new(hicon),
+        shell_hidden: Cell::new(false),
+        refreshing: Cell::new(false),
         ball_icon: Cell::new(null_mut()),
         ball_state: RefCell::new(None),
         lifecycle: Cell::new(TrayLifecycle::new(MAX_SHELL_ATTEMPTS)),
@@ -205,7 +218,6 @@ pub fn run(
         exit_code: Cell::new(0),
         destroyed: Cell::new(false),
         released: Cell::new(false),
-        hint: Cell::new(false),
         overlay: RefCell::new(summary_window),
         details: RefCell::new(None),
         settings_window: RefCell::new(None),
@@ -218,7 +230,7 @@ pub fn run(
     let runtime_ptr = runtime.as_ref() as *const TrayRuntime;
     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, runtime_ptr as isize) };
 
-    match start_lifecycle(&runtime, hwnd, hicon) {
+    match start_lifecycle(&runtime) {
         EnsureOutcome::Visible => {
             detach_console(&runtime);
             start_background(&runtime);
@@ -298,11 +310,27 @@ pub fn run(
     }
 }
 
-struct InstanceLock {
+pub(crate) struct InstanceLock {
     handle: HANDLE,
 }
 
 impl InstanceLock {
+    // Preview builds have a different tray mutex and window class. They must
+    // still compete for the same physical slot as a regular desktop instance.
+    pub(crate) fn summary_slot(title: &str) -> Option<Self> {
+        Self::claim_slot(r"Local\AgentMochi.TaskbarSlot", title)
+    }
+
+    fn claim_slot(name: &str, title: &str) -> Option<Self> {
+        let lock = Self::acquire(name).ok()??;
+        // Older builds predate this lock. Their summary HWND stays alive
+        // during auto-hide, so a visibility/rectangle check would race.
+        let existing = unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW(null(), wide(title).as_ptr())
+        };
+        existing.is_null().then_some(lock)
+    }
+
     fn acquire(name: &str) -> Result<Option<Self>, TrayError> {
         let name_w = wide(name);
         unsafe {
@@ -332,8 +360,10 @@ impl Drop for InstanceLock {
 struct TrayRuntime {
     hwnd: HWND,
     icon: Cell<HICON>,
+    shell_hidden: Cell<bool>,
+    refreshing: Cell<bool>,
     ball_icon: Cell<HICON>,
-    ball_state: RefCell<Option<(Option<agentmochi_core::summary::Cell>, String)>>,
+    ball_state: RefCell<Option<BallState>>,
     lifecycle: Cell<TrayLifecycle>,
     taskbar_created_msg: u32,
     callback_msg: u32,
@@ -343,10 +373,9 @@ struct TrayRuntime {
     exit_code: Cell<i32>,
     destroyed: Cell<bool>,
     released: Cell<bool>,
-    hint: Cell<bool>,
     overlay: RefCell<Option<Rc<overlay::Overlay>>>,
     details: RefCell<Option<Rc<details::Details>>>,
-    settings_window: RefCell<Option<Rc<settings_window::SettingsWindow>>>,
+    settings_window: RefCell<Option<settings_host::Client>>,
     character: RefCell<Option<Rc<character_window::CharacterWindow>>>,
     requests: Rc<RefCell<Vec<Request>>>,
     background: RefCell<Option<Box<dyn TrayBackground>>>,
@@ -359,7 +388,11 @@ fn start_background(runtime: &TrayRuntime) {
         return;
     }
     if let Some(service) = runtime.background.borrow_mut().as_mut() {
-        service.start();
+        let notify = runtime.hwnd as isize;
+        crate::taskbar::trace("startup", None, std::time::Duration::ZERO);
+        service.start_with_first_panel(Box::new(move || {
+            crate::taskbar::post_owned(notify, FIRST_PANEL)
+        }));
     }
 }
 
@@ -372,7 +405,7 @@ fn stop_background(runtime: &TrayRuntime) {
     }
 }
 
-fn create_icon() -> Result<HICON, TrayError> {
+pub(crate) fn create_icon() -> Result<HICON, TrayError> {
     create_pixels(icon::render_bgra())
 }
 fn create_pixels(pixels: Vec<u8>) -> Result<HICON, TrayError> {
@@ -449,14 +482,24 @@ unsafe fn notify_data(hwnd: HWND, hicon: HICON, tip: &str) -> NOTIFYICONDATAW {
     }
 }
 
-unsafe fn shell_add(hwnd: HWND, hicon: HICON, tip: &str) -> bool {
-    let data = unsafe { notify_data(hwnd, hicon, tip) };
-    unsafe { Shell_NotifyIconW(NIM_ADD, &data) != 0 }
+// Start hidden until the first panel snapshot picks the single visible route.
+// This also applies when Explorer recreates a previously hidden registration.
+fn register_shell(runtime: &TrayRuntime, operation: u32) -> bool {
+    let hidden = runtime.background.try_borrow().is_ok_and(|bg| bg.is_some());
+    generic_shell(runtime, operation, hidden)
 }
 
-unsafe fn shell_modify(hwnd: HWND, hicon: HICON, tip: &str) -> bool {
-    let data = unsafe { notify_data(hwnd, hicon, tip) };
-    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 }
+fn generic_shell(runtime: &TrayRuntime, operation: u32, hidden: bool) -> bool {
+    let mut data = unsafe { notify_data(runtime.hwnd, runtime.icon.get(), TOOLTIP) };
+    data.uFlags |= NIF_STATE;
+    data.dwStateMask = NIS_HIDDEN;
+    data.dwState = if hidden { NIS_HIDDEN } else { 0 };
+    if unsafe { Shell_NotifyIconW(operation, &data) } == 0 {
+        return false;
+    }
+    runtime.shell_hidden.set(hidden);
+    runtime.ball_state.replace(None);
+    true
 }
 
 unsafe fn shell_delete(hwnd: HWND) -> bool {
@@ -469,33 +512,25 @@ unsafe fn shell_delete(hwnd: HWND) -> bool {
     unsafe { Shell_NotifyIconW(NIM_DELETE, &data) != 0 }
 }
 
-fn start_lifecycle(runtime: &TrayRuntime, hwnd: HWND, hicon: HICON) -> EnsureOutcome {
+fn start_lifecycle(runtime: &TrayRuntime) -> EnsureOutcome {
     let mut lifecycle = runtime.lifecycle.get();
-    let outcome = lifecycle.start(|| unsafe { shell_add(hwnd, hicon, tooltip(false)) });
+    let outcome = lifecycle.start(|| register_shell(runtime, NIM_ADD));
     runtime.lifecycle.set(lifecycle);
     outcome
 }
 
 fn retry_lifecycle(runtime: &TrayRuntime) -> EnsureOutcome {
-    runtime.ball_state.replace(None);
-    let hwnd = runtime.hwnd;
-    let hicon = runtime.icon.get();
     let mut lifecycle = runtime.lifecycle.get();
-    let outcome =
-        lifecycle.retry(|| unsafe { shell_add(hwnd, hicon, tooltip(runtime.hint.get())) });
+    let outcome = lifecycle.retry(|| register_shell(runtime, NIM_ADD));
     runtime.lifecycle.set(lifecycle);
     outcome
 }
 
 fn taskbar_lifecycle(runtime: &TrayRuntime) -> EnsureOutcome {
-    runtime.ball_state.replace(None);
-    let hwnd = runtime.hwnd;
-    let hicon = runtime.icon.get();
-    let tip = tooltip(runtime.hint.get());
     let mut lifecycle = runtime.lifecycle.get();
     let outcome = lifecycle.on_taskbar_created(
-        || unsafe { shell_modify(hwnd, hicon, tip) },
-        || unsafe { shell_add(hwnd, hicon, tip) },
+        || register_shell(runtime, NIM_MODIFY),
+        || register_shell(runtime, NIM_ADD),
     );
     runtime.lifecycle.set(lifecycle);
     outcome
@@ -527,39 +562,95 @@ fn disarm_summary_timer(runtime: &TrayRuntime) {
 /// 托盘可见后启动摘要轮询并立即绘制一次。
 fn start_overlay(runtime: &TrayRuntime) {
     if arm_summary_timer(runtime) {
-        refresh_summary(runtime);
+        refresh_summary(runtime, Refresh::Poll);
+    } else {
+        let _ = generic_shell(runtime, NIM_MODIFY, false);
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Refresh {
+    Poll,
+    FirstPanel,
+    Relayout,
+    GeometryReady,
+    FirstOpen,
+}
+
 /// 从内存读取最新摘要与面板；只在摘要或位置变化时重绘，避免无谓刷新。
-fn refresh_summary(runtime: &TrayRuntime) {
+fn refresh_summary(runtime: &TrayRuntime, cause: Refresh) {
+    // Shell calls can dispatch nested window messages. Never publish two
+    // snapshots in reverse order. The regular timer observes newer data.
+    if runtime.refreshing.replace(true) {
+        return;
+    }
+    refresh_once(runtime, cause);
+    runtime.refreshing.set(false);
+    #[cfg(test)]
+    desktop_notify::observe(runtime);
+}
+
+fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
     // 后台任务可能正被 start/stop 借用，此时跳过本次刷新，避免借用冲突。
     // 只读一次 panel，摘要与账号读数来自同一份快照。
-    let (panel, settings, ui_events) = match runtime.background.try_borrow() {
+    let ring_only = matches!(cause, Refresh::GeometryReady | Refresh::FirstOpen);
+    let (panel, updates) = match runtime.background.try_borrow() {
         Ok(background) => match background.as_ref() {
-            Some(service) => (service.panel(), service.settings(), service.take_events()),
+            Some(service) => {
+                let panel = service.panel();
+                let hover = cause == Refresh::Relayout
+                    && panel.preferences.mode == agentmochi_core::summary::SummaryMode::Ball;
+                let updates =
+                    (!ring_only && !hover).then(|| (service.settings(), service.take_events()));
+                (panel, updates)
+            }
             // 没有注入后台任务时不显示摘要，也不提示。
             None => return,
         },
         Err(_) => return,
     };
-    let ball = panel.preferences.mode == agentmochi_core::summary::SummaryMode::Ball
-        && panel.preferences.visible;
-    let summary = panel.summary.clone();
-    // 克隆窗口引用后释放借用，避免 Win32 调用期间仍持有 RefCell 借用。
+    // A late wake-up must not restart a disabled ring, consume alerts or
+    // send duplicate updates to the settings / details windows.
+    if ring_only && panel.preferences.mode != agentmochi_core::summary::SummaryMode::Ball {
+        return;
+    }
+    if cause == Refresh::FirstPanel {
+        crate::dashboard::first_preferences(
+            runtime.hwnd,
+            panel.ball_account,
+            panel.language.is_en(),
+        );
+    }
+    let face = Face::from_panel(&panel, icon::light());
     let window = runtime.overlay.borrow().clone();
     let hint = match window.as_ref() {
-        Some(window) => window.refresh(&summary, &panel),
-        // 摘要窗创建失败：有内容可显示时退回托盘提示。
-        None => overlay::summary_visible(&summary),
+        Some(window) => window.refresh(
+            &panel,
+            &face,
+            matches!(
+                cause,
+                Refresh::Poll | Refresh::FirstPanel | Refresh::FirstOpen
+            ),
+            || hide_shell(runtime),
+        ),
+        None => overlay::summary_visible(&panel.summary),
+    };
+    if runtime.destroyed.get() {
+        return;
+    }
+    if !window.as_ref().is_some_and(|w| w.reserved()) {
+        let hint = hint && panel.preferences.mode != agentmochi_core::summary::SummaryMode::Ball;
+        update_ball(runtime, BallState::new(face, &panel, hint));
+    }
+    let Some((settings, ui_events)) = updates else {
+        return;
     };
     let details = runtime.details.borrow().clone();
     if let Some(details) = details {
         details.update(&panel, &panel.summary);
     }
-    let settings_window = runtime.settings_window.borrow().clone();
-    if let Some(window) = settings_window {
-        window.update(&panel, &settings);
+    if let Some(client) = runtime.settings_window.borrow_mut().as_mut() {
+        client.update(&panel.notice);
     }
     if !settings.alerts.character_enabled
         && let Some(window) = runtime.character.borrow().clone()
@@ -569,8 +660,6 @@ fn refresh_summary(runtime: &TrayRuntime) {
     if !ui_events.is_empty() {
         handle_ui_events(runtime, &settings, ui_events);
     }
-    set_tray_hint(runtime, hint && !ball);
-    update_ball(runtime, ball.then_some(&panel));
 }
 
 fn ensure_character(runtime: &TrayRuntime) -> Option<Rc<character_window::CharacterWindow>> {
@@ -686,15 +775,42 @@ fn apply_request(runtime: &TrayRuntime, request: Request) {
                 );
             }
             // 立即读一次面板，让刷新结果的 notice 尽快出现在明细窗。
-            refresh_summary(runtime);
+            refresh_summary(runtime, Refresh::Poll);
         }
         Request::Open(view) => open_details(runtime, view, None),
         Request::OpenForRefresh => {
-            open_details(runtime, View::All, Some("选择账号后点击“刷新所选账号”。"))
+            open_details(runtime, View::All, Some("选择账号后点击“刷新账号”。"))
         }
-        Request::OpenSettings => open_settings(runtime),
+        Request::OpenSettings => open_settings(runtime, false),
+        Request::OpenAccounts => open_settings(runtime, true),
+        Request::Preview(source, kind, title, lang) => {
+            let en = lang == Language::EnUs;
+            if crate::desktop_dnd() || crate::desktop_fullscreen() {
+                show_message(
+                    runtime.hwnd,
+                    "AgentMochi",
+                    if en {
+                        "Preview paused in full screen or Do Not Disturb."
+                    } else {
+                        "全屏或勿扰期间暂停预览。"
+                    },
+                    0,
+                );
+            } else if !ensure_character(runtime).is_some_and(|w| w.preview(source, kind, title)) {
+                show_message(
+                    runtime.hwnd,
+                    "AgentMochi",
+                    if en {
+                        "Check the skin files or wait for the active alert to finish."
+                    } else {
+                        "请检查皮肤文件，或等待当前预警结束后重试。"
+                    },
+                    0,
+                );
+            }
+        }
         Request::SaveSettings(form) => save_settings(runtime, *form),
-        Request::Relayout => refresh_summary(runtime),
+        Request::Relayout => refresh_summary(runtime, Refresh::Relayout),
         Request::Exit => {
             runtime.exit_code.set(0);
             request_destroy(runtime);
@@ -702,24 +818,51 @@ fn apply_request(runtime: &TrayRuntime, request: Request) {
     }
 }
 
-fn open_settings(runtime: &TrayRuntime) {
-    let existing = runtime.settings_window.borrow().clone();
-    let window = match existing {
-        Some(window) => window,
-        None => match settings_window::SettingsWindow::create(
-            runtime.hwnd,
-            Rc::clone(&runtime.requests),
-        ) {
-            Some(created) => {
-                runtime
-                    .settings_window
-                    .borrow_mut()
-                    .replace(Rc::clone(&created));
-                created
+fn settings_events(runtime: &TrayRuntime) {
+    use settings_host::Reply;
+    loop {
+        let next = runtime
+            .settings_window
+            .borrow()
+            .as_ref()
+            .map(|c| c.replies.try_recv());
+        match next {
+            None | Some(Err(std::sync::mpsc::TryRecvError::Empty)) => break,
+            Some(Err(_)) | Some(Ok(Reply::Closed)) => {
+                runtime.settings_window.borrow_mut().take();
+                break;
             }
-            None => return,
-        },
-    };
+            Some(Ok(Reply::Save(form))) if form.validate() => save_settings(runtime, *form),
+            Some(Ok(Reply::Created)) => {
+                if let Some(bg) = runtime.background.borrow().as_ref() {
+                    bg.accounts_changed();
+                }
+            }
+            Some(Ok(Reply::Session(reading))) => {
+                if let Some(bg) = runtime.background.borrow().as_ref() {
+                    bg.session_reading(&reading);
+                }
+            }
+            Some(Ok(Reply::Details(id))) if id != 0 => {
+                open_details(runtime, View::Account(id), None)
+            }
+            Some(Ok(Reply::Preview(source, kind, title, lang))) => {
+                apply_request(runtime, Request::Preview(source, kind, title, lang));
+            }
+            _ => {}
+        }
+    }
+}
+fn open_settings(runtime: &TrayRuntime, accounts: bool) {
+    settings_events(runtime);
+    if runtime
+        .settings_window
+        .borrow_mut()
+        .as_mut()
+        .is_some_and(|c| c.recall(accounts))
+    {
+        return;
+    }
     let (panel, settings, refresh_seconds) = match runtime.background.try_borrow() {
         Ok(background) => match background.as_ref() {
             Some(service) => (
@@ -734,12 +877,26 @@ fn open_settings(runtime: &TrayRuntime) {
     let view = autostart::view(&HkcuRun, &runtime.exe);
     let mut runtime_settings = settings.clone();
     runtime_settings.autostart = matches!(view.state, AutostartState::Enabled);
-    window.show(
+    let form = agentmochi_core::settings::SettingsForm::from_parts(
         &runtime_settings,
         &panel.preferences,
         refresh_seconds,
-        &panel.notice,
     );
+    match settings_host::Client::start(&runtime.exe, runtime.hwnd, form, panel.notice, accounts) {
+        Ok(client) => {
+            runtime.settings_window.replace(Some(client));
+        }
+        Err(_) => show_message(
+            runtime.hwnd,
+            "AgentMochi",
+            &localized(
+                settings.language,
+                "无法启动设置窗口。",
+                "Could not open settings.",
+            ),
+            MB_ICONWARNING,
+        ),
+    }
 }
 
 fn save_settings(runtime: &TrayRuntime, mut form: agentmochi_core::settings::SettingsForm) {
@@ -751,9 +908,8 @@ fn save_settings(runtime: &TrayRuntime, mut form: agentmochi_core::settings::Set
                 form.autostart = matches!(state, AutostartState::Enabled);
             }
             Err(error) => {
-                let window = runtime.settings_window.borrow().clone();
-                if let Some(window) = window {
-                    window.set_notice(Some(error.to_string()));
+                if let Some(client) = runtime.settings_window.borrow().as_ref() {
+                    client.error(error.to_string());
                 }
                 return;
             }
@@ -766,11 +922,8 @@ fn save_settings(runtime: &TrayRuntime, mut form: agentmochi_core::settings::Set
             .unwrap_or(false),
         Err(_) => false,
     };
-    if !accepted {
-        let window = runtime.settings_window.borrow().clone();
-        if let Some(window) = window {
-            window.set_notice(Some("设置队列暂时繁忙，请稍后重试。".to_owned()));
-        }
+    if !accepted && let Some(client) = runtime.settings_window.borrow().as_ref() {
+        client.error("设置队列暂时繁忙，请稍后重试。".to_owned());
     }
 }
 
@@ -799,6 +952,11 @@ fn open_details(runtime: &TrayRuntime, view: View, hint: Option<&str>) {
 }
 
 fn open_dashboard(runtime: &TrayRuntime) {
+    let overlay = runtime.overlay.borrow().clone();
+    if let Some(overlay) = overlay {
+        // Keyboard and second-instance activation need not move the pointer.
+        overlay.hide_tooltip();
+    }
     let snapshot = runtime
         .background
         .borrow()
@@ -811,6 +969,7 @@ fn open_dashboard(runtime: &TrayRuntime) {
             load,
             panel.ball_account,
             panel.language == Language::EnUs,
+            panel.rows.is_empty(),
         )
     {
         return;
@@ -818,91 +977,105 @@ fn open_dashboard(runtime: &TrayRuntime) {
     open_details(runtime, View::All, None);
 }
 
-fn update_ball(runtime: &TrayRuntime, panel: Option<&Panel>) {
-    let state = panel.map(|p| {
-        let cell = p.summary.cells.first().cloned();
-        let mut tip =
-            if let Some(row) = p.rows.iter().find(|r| Some(r.account.id) == p.ball_account) {
-                format!(
-                    "AgentMochi · {}\n{}  {}\n{}",
-                    crate::interact::row_title_for(row, p.language),
-                    cell.as_ref().map_or("", |v| &v.text),
-                    row.lines.first().map_or("", |s| s.as_str()),
-                    row.lines.get(3).map_or("", |s| s.as_str())
-                )
-            } else {
-                TOOLTIP.into()
-            };
-        let urgent = p.rows.iter().filter(|r| r.urgent).count();
-        if urgent > 1 {
-            tip.insert_str(
-                0,
-                &localized(
-                    p.language,
-                    &format!("{urgent} 个告急 · "),
-                    &format!("{urgent} urgent · "),
-                ),
-            );
+// Keep the registration for NIF_INFO even when the Shell entry is invisible.
+fn hide_shell(runtime: &TrayRuntime) -> bool {
+    if runtime.shell_hidden.get() {
+        return true;
+    }
+    let data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: runtime.hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_STATE,
+        dwStateMask: NIS_HIDDEN,
+        dwState: NIS_HIDDEN,
+        ..Default::default()
+    };
+    if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } == 0 {
+        return false;
+    }
+    runtime.shell_hidden.set(true);
+    true
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct BallState {
+    face: Face,
+    tip: String,
+}
+
+impl BallState {
+    fn new(face: Face, panel: &Panel, hint: bool) -> Self {
+        let tip = if face.is_provider() {
+            Self::account_tip(panel)
+        } else {
+            tooltip(hint).to_owned()
+        };
+        Self { face, tip }
+    }
+
+    fn account_tip(panel: &Panel) -> String {
+        crate::interact::ring_tip(panel)
+            .iter()
+            .map(crate::interact::TipLine::plain)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn changes(&self, previous: Option<&Self>, hidden: bool) -> u32 {
+        let mut flags = if hidden { NIF_STATE } else { 0 };
+        if previous.is_none_or(|p| p.face != self.face) {
+            flags |= NIF_ICON;
         }
-        (cell, tip)
-    });
-    if *runtime.ball_state.borrow() == state {
+        if hidden || previous.is_none_or(|p| p.tip != self.tip) {
+            flags |= NIF_TIP;
+        }
+        flags
+    }
+}
+
+fn update_ball(runtime: &TrayRuntime, state: BallState) {
+    let flags = state.changes(
+        runtime.ball_state.borrow().as_ref(),
+        runtime.shell_hidden.get(),
+    );
+    if flags == 0 {
         return;
     }
-    // A countdown or alias can change without changing any icon pixels.
-    let cached = runtime.ball_icon.get();
-    let same_pixels =
-        |cell: &Option<agentmochi_core::summary::Cell>| cell.as_ref().map(|v| (v.percent, v.tone));
-    if let Some((cell, tip)) = &state
-        && !cached.is_null()
-        && runtime
-            .ball_state
-            .borrow()
-            .as_ref()
-            .is_some_and(|(old, _)| same_pixels(old) == same_pixels(cell))
-    {
-        let mut data = unsafe { notify_data(runtime.hwnd, cached, tip) };
-        data.uFlags = NIF_TIP;
-        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0 {
-            runtime.ball_state.replace(state);
-        }
-        return;
-    }
-    let (handle, tip) = if let Some((cell, tip)) = &state {
-        let Ok(h) = create_pixels(icon::ball(cell.as_ref())) else {
+    // Publish icon, tip and visibility in ONE Shell update. In particular,
+    // never show the old brand first and then replace it with a provider.
+    let mut handle = runtime.ball_icon.get();
+    let changed = flags & NIF_ICON != 0;
+    if changed {
+        let Ok(next) = create_pixels(state.face.pixels(icon::ICON_SIZE, false)) else {
+            // Retain access to the generic tray even if allocating a new icon fails.
+            let _ = generic_shell(runtime, NIM_MODIFY, false);
             return;
         };
-        (h, tip.as_str())
-    } else {
-        (runtime.icon.get(), tooltip(runtime.hint.get()))
-    };
-    if !unsafe { shell_modify(runtime.hwnd, handle, tip) } {
-        if state.is_some() {
+        handle = next;
+    }
+    let mut data = unsafe { notify_data(runtime.hwnd, handle, &state.tip) };
+    data.uFlags = flags;
+    data.dwStateMask = NIS_HIDDEN;
+    data.dwState = 0;
+    if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } == 0 {
+        if changed {
             unsafe {
                 DestroyIcon(handle);
             }
         }
         return;
     }
-    let old = runtime
-        .ball_icon
-        .replace(if state.is_some() { handle } else { null_mut() });
-    if !old.is_null() {
-        unsafe {
-            DestroyIcon(old);
+    runtime.shell_hidden.set(false);
+    if changed {
+        let old = runtime.ball_icon.replace(handle);
+        if !old.is_null() {
+            unsafe {
+                DestroyIcon(old);
+            }
         }
     }
-    runtime.ball_state.replace(state);
-}
-
-fn set_tray_hint(runtime: &TrayRuntime, hint: bool) {
-    if runtime.hint.replace(hint) == hint {
-        return;
-    }
-    let hicon = runtime.icon.get();
-    if !hicon.is_null() {
-        let _ = unsafe { shell_modify(runtime.hwnd, hicon, tooltip(hint)) };
-    }
+    runtime.ball_state.replace(Some(state));
 }
 
 fn detach_console(runtime: &TrayRuntime) {
@@ -960,10 +1133,7 @@ fn release_resources(runtime: &TrayRuntime) {
     if let Some(details) = details {
         details.destroy();
     }
-    let settings_window = runtime.settings_window.borrow_mut().take();
-    if let Some(window) = settings_window {
-        window.destroy();
-    }
+    runtime.settings_window.borrow_mut().take();
     let character = runtime.character.borrow_mut().take();
     if let Some(window) = character {
         window.destroy();
@@ -1002,6 +1172,10 @@ fn handle_timer(runtime: &TrayRuntime) {
 }
 
 fn handle_taskbar_created(runtime: &TrayRuntime) {
+    let window = runtime.overlay.borrow().clone();
+    if let Some(window) = window {
+        window.reset_child();
+    }
     match taskbar_lifecycle(runtime) {
         EnsureOutcome::Visible | EnsureOutcome::Updated => {
             disarm_timer(runtime);
@@ -1042,6 +1216,30 @@ unsafe extern "system" fn wnd_proc(
     }
     let runtime = unsafe { &*ptr };
     match msg {
+        FIRST_PANEL => {
+            if runtime.summary_timer_armed.get() {
+                crate::taskbar::trace("first-panel", None, std::time::Duration::ZERO);
+                refresh_summary(runtime, Refresh::FirstPanel);
+            }
+            0
+        }
+        FIRST_OPEN => {
+            if runtime.summary_timer_armed.get() && overlay::discovery::active(hwnd) {
+                crate::taskbar::trace("first-open", None, std::time::Duration::ZERO);
+                refresh_summary(runtime, Refresh::FirstOpen);
+            }
+            0
+        }
+        GEOMETRY_READY => {
+            if runtime.summary_timer_armed.get() {
+                refresh_summary(runtime, Refresh::GeometryReady);
+            }
+            0
+        }
+        settings_host::MESSAGE => {
+            settings_events(runtime);
+            0
+        }
         ACTIVATE => {
             use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GW_OWNER, GetWindow};
             unsafe {
@@ -1058,15 +1256,21 @@ unsafe extern "system" fn wnd_proc(
             match wparam {
                 SUMMARY_TIMER_ID => {
                     apply_requests(runtime);
-                    refresh_summary(runtime);
+                    refresh_summary(runtime, Refresh::Poll);
                 }
                 _ => handle_timer(runtime),
             }
             0
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
-            // 任务栏移动、自动隐藏或缩放变化后立即重算位置。
-            refresh_summary(runtime);
+            if msg == WM_DISPLAYCHANGE {
+                let window = runtime.overlay.borrow().clone();
+                if let Some(window) = window {
+                    window.reset_child();
+                }
+            }
+            // 任务栏收展由父窗口处理。显示环境变化时重新验证空位。
+            refresh_summary(runtime, Refresh::Poll);
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CLOSE => {
@@ -1086,6 +1290,8 @@ unsafe extern "system" fn wnd_proc(
         }
         _ => {
             if msg == runtime.callback_msg {
+                #[cfg(test)]
+                desktop_notify::callback(wparam, lparam);
                 if (lparam as u32) & 0xffff
                     == windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP
                 {
@@ -1290,6 +1496,9 @@ fn show_menu(runtime: &TrayRuntime) {
 }
 
 #[cfg(test)]
+mod desktop_notify;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1297,6 +1506,57 @@ mod tests {
     #[test]
     fn mutex_name_is_session_local() {
         assert!(INSTANCE_MUTEX.starts_with(r"Local\"));
+    }
+
+    #[test]
+    fn shared_summary_slot_excludes_another_class_and_legacy_hidden_windows() {
+        // The child process simulates a QA executable without registering a
+        // visible tray. Exercise both the named mutex and the legacy title.
+        const PROBE: &str = "MOCHI_TEST_PARENT_SLOT";
+        if let Ok(id) = std::env::var(PROBE) {
+            let id: u32 = id.parse().unwrap();
+            let name = format!(r"Local\AgentMochi.Slot.Test.{id}");
+            assert!(InstanceLock::claim_slot(&name, &format!("Test summary {id}")).is_none());
+            return;
+        }
+        let probe = || {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tray::tests::shared_summary_slot_excludes_another_class_and_legacy_hidden_windows"])
+                .env(PROBE, std::process::id().to_string())
+                .output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        };
+        let name = format!(r"Local\AgentMochi.Slot.Test.{}", std::process::id());
+        let title = format!("Test summary {}", std::process::id());
+        let owner = InstanceLock::claim_slot(&name, &title).unwrap();
+        assert!(InstanceLock::claim_slot(&name, "Other class title").is_none());
+        probe();
+        drop(owner);
+        let old = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                windows_sys::core::w!("STATIC"),
+                wide(&title).as_ptr(),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            )
+        };
+        assert!(!old.is_null());
+        probe();
+        let held = InstanceLock::claim_slot(&name, &title);
+        unsafe {
+            DestroyWindow(old);
+        }
+        assert!(held.is_none());
+        assert!(InstanceLock::claim_slot(&name, &title).is_some());
     }
 
     #[test]
@@ -1317,6 +1577,42 @@ mod tests {
     }
 
     #[test]
+    fn fallback_combines_reveal_with_identity_and_never_resets_on_tooltip_changes() {
+        use agentmochi_core::summary::{SummaryMode, Tone};
+        let mut panel = Panel::default();
+        panel.preferences.mode = SummaryMode::Ball;
+        panel.summary.visible = true;
+        let empty = BallState::new(Face::from_panel(&panel, true), &panel, false);
+        assert_eq!(empty.tip, TOOLTIP);
+        panel.ball_account = Some(3);
+        panel.summary.cells.push(agentmochi_core::summary::Cell {
+            mark: "CL".into(),
+            text: "42%".into(),
+            percent: Some(42),
+            tone: Tone::Green,
+        });
+        let mut shown = BallState::new(Face::from_panel(&panel, true), &panel, false);
+        shown.tip = "Claude 42%".into();
+        assert_eq!(shown.changes(None, true), NIF_ICON | NIF_STATE | NIF_TIP);
+        assert_eq!(
+            shown.changes(Some(&empty), true),
+            NIF_ICON | NIF_STATE | NIF_TIP
+        );
+        assert_eq!(shown.changes(Some(&shown), false), 0);
+        assert_eq!(shown.changes(Some(&shown), true), NIF_STATE | NIF_TIP);
+        let mut tick = BallState::new(Face::from_panel(&panel, true), &panel, false);
+        tick.tip = "Claude 42% 1 min".into();
+        assert_eq!(tick.changes(Some(&shown), false), NIF_TIP);
+        panel.preferences.visible = false;
+        let private = BallState::new(Face::from_panel(&panel, true), &panel, false);
+        assert_eq!(private, empty);
+        assert_eq!(
+            private.changes(Some(&shown), true),
+            NIF_ICON | NIF_TIP | NIF_STATE
+        );
+    }
+
+    #[test]
     fn tooltip_fits_and_is_truncated_with_null() {
         let mut tip = [1u16; 4];
         copy_wide_fixed(&mut tip, "abcdefgh");
@@ -1329,7 +1625,7 @@ mod tests {
 
     #[test]
     fn fallback_tooltip_fits_and_differs_from_normal_tooltip() {
-        assert_eq!(tooltip(false), TOOLTIP);
+        assert_eq!(tooltip(false), "AgentMochi");
         assert_ne!(tooltip(true), TOOLTIP);
         assert!(tooltip(true).contains("任务栏摘要"));
         let mut full = [0u16; 128];
@@ -1337,7 +1633,7 @@ mod tests {
         let units: Vec<u16> = full.iter().copied().take_while(|unit| *unit != 0).collect();
         assert_eq!(
             String::from_utf16(&units).unwrap(),
-            "AgentMochi（麻薯）· 任务栏摘要暂不可用"
+            "AgentMochi · 任务栏摘要暂不可用"
         );
     }
 

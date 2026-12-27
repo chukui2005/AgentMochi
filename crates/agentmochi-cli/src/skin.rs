@@ -1,5 +1,6 @@
 //! Compile a skin outside the tray process. Commit all three states together.
 use agentmochi_core::{accounts::provider_key, model::Provider};
+use agentmochi_windows::hd;
 use image::{
     AnimationDecoder, ImageDecoder, RgbaImage,
     codecs::{png::PngDecoder, webp::WebPDecoder},
@@ -21,6 +22,12 @@ struct Skin {
     version: u8,
     name: String,
     author: String,
+    #[serde(default)]
+    master_size: Option<u32>,
+    #[serde(default)]
+    frame_count: Option<usize>,
+    #[serde(default)]
+    duration_ms: Option<u32>,
     warning: Clip,
     depleted: Clip,
     predicted: Clip,
@@ -77,12 +84,54 @@ fn frame(out: &mut impl Write, mut rgba: RgbaImage) -> Result<()> {
     if rgba.dimensions() != (SIZE, SIZE) {
         return Err("单帧必须为 240 × 240".into());
     }
+    premultiply(&mut rgba);
+    out.write_all(rgba.as_raw())?;
+    Ok(())
+}
+fn premultiply(rgba: &mut RgbaImage) {
     for pixel in rgba.pixels_mut() {
         let [r, g, b, a] = pixel.0;
         let premul = |x: u8| ((u16::from(x) * u16::from(a) + 127) / 255) as u8;
         pixel.0 = [premul(b), premul(g), premul(r), a];
     }
-    out.write_all(rgba.as_raw())?;
+}
+
+fn hd_clip(
+    out: &mut hd::Writer<impl Write + std::io::Seek>,
+    dir: &Path,
+    source: Clip,
+    size: u32,
+) -> Result<()> {
+    let Clip::Sequence { files } = source else {
+        return Err("高清皮肤仅支持 PNG 序列".into());
+    };
+    if files.len() != hd::COUNT {
+        return Err("每个高清动作需要 60 张源帧".into());
+    }
+    for file in files {
+        let decoder = png(dir, &file)?;
+        if decoder.dimensions() != (size, size)
+            || decoder.is_apng()?
+            || !decoder.color_type().has_alpha()
+        {
+            return Err("高清源帧尺寸、透明通道或类型不符".into());
+        }
+        let mut image = image::DynamicImage::from_decoder(decoder)?.into_rgba8();
+        premultiply(&mut image);
+        let mut scaled = image::imageops::resize(
+            &image,
+            hd::SIDE,
+            hd::SIDE,
+            image::imageops::FilterType::Lanczos3,
+        );
+        for p in scaled.pixels_mut() {
+            let a = p[3];
+            for c in &mut p.0[..3] {
+                *c = (*c).min(a)
+            }
+        }
+        out.push(scaled.as_raw())?;
+    }
     Ok(())
 }
 
@@ -174,7 +223,7 @@ pub fn install(root: &Path, provider: Provider, path: &Path) -> Result<()> {
         return Err("请选择本地皮肤".into());
     }
     let skin: Skin = serde_json::from_slice(&read(path, 32768)?)?;
-    if skin.version != 1
+    if !matches!(skin.version, 1 | 2)
         || [&skin.name, &skin.author]
             .iter()
             .any(|s| s.trim().is_empty() || s.len() > 160)
@@ -186,11 +235,30 @@ pub fn install(root: &Path, provider: Provider, path: &Path) -> Result<()> {
     let storage = dest.parent().unwrap();
     fs::create_dir_all(storage)?;
     let mut temp = tempfile::NamedTempFile::new_in(storage)?;
-    for source in [skin.warning, skin.depleted, skin.predicted] {
-        let mut data = Vec::new();
-        clip(&mut data, dir, source)?;
-        temp.write_all(&crc32fast::hash(&data).to_le_bytes())?;
-        temp.write_all(&data)?;
+    let sources = [skin.warning, skin.depleted, skin.predicted];
+    if skin.version == 2 {
+        let size = skin
+            .master_size
+            .filter(|n| (768..=1024).contains(n))
+            .ok_or("母版尺寸应为 768–1024")?;
+        if skin.frame_count != Some(hd::COUNT) || skin.duration_ms != Some(5000) {
+            return Err("高清动作必须为 60 帧、5000 毫秒".into());
+        }
+        let mut writer = hd::Writer::new(&mut temp)?;
+        for source in sources {
+            hd_clip(&mut writer, dir, source, size)?;
+        }
+        writer.finish()?;
+    } else {
+        if skin.master_size.is_some() || skin.frame_count.is_some() || skin.duration_ms.is_some() {
+            return Err("旧版清单含有高清字段".into());
+        }
+        for source in sources {
+            let mut data = Vec::new();
+            clip(&mut data, dir, source)?;
+            temp.write_all(&crc32fast::hash(&data).to_le_bytes())?;
+            temp.write_all(&data)?;
+        }
     }
     temp.as_file().sync_all()?;
     temp.persist(dest)?;

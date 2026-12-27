@@ -138,6 +138,38 @@ fn store_with(dir: &Path, accounts: Vec<Account>) -> (ConfigStore, PathBuf) {
     (store, root)
 }
 
+#[test]
+fn first_panel_signals_after_publish_and_respects_existing_preferences() {
+    use agentmochi_core::summary::SummaryMode::{Ball, Smart};
+    for (command, mode, visible) in [
+        (&[][..], Ball, true),
+        (&["hide"][..], Ball, false),
+        (&["mode", "smart"][..], Smart, true),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, root) = store_with(tmp.path(), vec![account(1, Provider::Kimi, "本地", true)]);
+        if !command.is_empty() {
+            run_command(&root, command).unwrap();
+        }
+        let mock = Arc::new(Mock::new([]));
+        let mut service = MonitorService::with_transport(root, mock.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(!service.panel().summary.visible);
+        service.start_with_first_panel(Box::new(move || tx.send(()).unwrap()));
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let panel = service.panel();
+        assert_eq!(panel.preferences.mode, mode);
+        assert_eq!(panel.preferences.visible, visible);
+        assert_eq!(panel.summary.visible, visible);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+        service.stop();
+        assert!(mock.calls().is_empty());
+    }
+}
+
 fn save_secret(root: &Path, account: &Account, secret: &str) {
     AuthorizedCredential::request(root, account, |_| true)
         .unwrap()
@@ -253,6 +285,12 @@ fn panel_reads_summary_and_rows_together_and_keeps_rows_when_hidden() {
 
     let deepseek = &panel.rows[0];
     assert!(!deepseek.urgent);
+    assert_eq!(deepseek.hover.readings.len(), 1);
+    let balance = &deepseek.hover.readings[0];
+    assert_eq!(balance.label, "余额");
+    assert_eq!(balance.value, "¥23.456");
+    assert!(balance.reset.is_empty());
+    assert!(deepseek.hover.status.is_empty());
     let text = deepseek.lines.join("\n");
     assert!(text.contains("状态：正常"), "{text}");
     assert!(text.contains("采样：距今 0 秒"), "{text}");
@@ -272,6 +310,15 @@ fn panel_reads_summary_and_rows_together_and_keeps_rows_when_hidden() {
 
     let claude = &panel.rows[1];
     assert!(claude.urgent);
+    let windows = &claude.hover.readings;
+    assert_eq!(windows.len(), 2);
+    assert_eq!(windows[0].label, "5 小时");
+    assert_eq!(windows[0].value, "剩余 20%");
+    assert_eq!(windows[0].reset, "1 小时后重置");
+    assert_eq!(windows[1].label, "7 天");
+    assert_eq!(windows[1].value, "剩余 90%");
+    assert_eq!(windows[1].reset, "1 天后重置");
+    assert!(!claude.hover.status.is_empty());
     let text = claude.lines.join("\n");
     assert!(text.contains("采样：距今 5 秒"), "{text}");
     assert!(text.contains("5 小时窗口：剩余 20%（已用 80%）"), "{text}");
@@ -285,10 +332,14 @@ fn panel_reads_summary_and_rows_together_and_keeps_rows_when_hidden() {
 
     let kimi = &panel.rows[2];
     assert!(kimi.urgent);
+    assert_eq!(kimi.hover.status, "耗尽");
+    assert_eq!(kimi.hover.readings[0].value, "¥0");
     assert!(kimi.lines.join("\n").contains("可用余额：¥0"));
 
     let glm = &panel.rows[3];
     assert!(!glm.urgent);
+    assert!(glm.hover.readings.is_empty());
+    assert_eq!(glm.hover.status, "剩余比例未知");
     let text = glm.lines.join("\n");
     assert!(
         text.contains("原始百分比：42%（服务原始值，方向未实测，不推算剩余）"),
@@ -297,6 +348,37 @@ fn panel_reads_summary_and_rows_together_and_keeps_rows_when_hidden() {
     assert!(!text.contains("58"), "{text}");
     assert!(text.contains("时间限额重置倒计时：30 分"), "{text}");
     assert!(text.contains("时间限额当前值：5"), "{text}");
+
+    // Saving English must update the actual cached metrics as well as the window chrome.
+    let english = agentmochi_cli::panel::build_panel_with_settings(
+        &root,
+        now,
+        "",
+        &agentmochi_core::settings::Settings {
+            language: agentmochi_core::settings::Language::EnUs,
+            ..Default::default()
+        },
+    );
+    let readings: Vec<_> = english.rows.iter().map(|r| r.lines.join("\n")).collect();
+    let short = &english.rows[1].hover.readings;
+    assert_eq!(short[0].label, "5h");
+    assert_eq!(short[0].value, "20% left");
+    assert_eq!(short[0].reset, "Resets in 1h");
+    assert_eq!(short[1].reset, "Resets in 1d");
+    assert!(readings[0].contains("Available balance: ¥23.456"));
+    assert!(readings[0].contains("Granted: ¥3.2 (included in available balance)"));
+    assert!(readings[1].contains("5-hour window: 20% left (80% used)"));
+    assert!(readings[1].contains("5-hour window resets in: 1h"));
+    assert!(readings[1].contains("7-day window: 90% left (10% used)"));
+    assert!(readings[2].contains("Available balance: ¥0"));
+    assert!(readings[3].contains("Time limit raw percentage: 42%"));
+    assert!(!readings[3].contains("58%"));
+    for line in &readings {
+        assert!(
+            !line.contains(['：', '余', '窗', '时', '已', '赠']),
+            "{line}"
+        );
+    }
 
     for row in &panel.rows {
         let text = row.lines.join("\n");
@@ -326,6 +408,86 @@ fn panel_reads_summary_and_rows_together_and_keeps_rows_when_hidden() {
             .collect::<Vec<_>>(),
         vec![1, 2, 3, 4]
     );
+}
+
+#[test]
+fn hover_suppresses_untrusted_values_but_keeps_the_detail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now = now_unix();
+    let (_, root) = store_with(tmp.path(), vec![account(1, Provider::Kimi, "测试", true)]);
+    let old = r#"{"kind":"balance","currency":"CNY","available":"14.02"}"#;
+    for (status, last, metrics, expected) in [
+        ("ok", Some(now - 86400), old, "数据已过期"),
+        ("needs_auth", Some(now), old, "授权失效"),
+        ("needs_auth", None, "", "需要授权"),
+        ("error", None, "", "读取失败"),
+    ] {
+        write_snapshot(&root, Provider::Kimi, 1, status, last, metrics);
+        let row = &build_panel(&root, now, "").rows[0];
+        assert_eq!(row.hover.status, expected);
+        assert!(row.hover.readings.is_empty());
+        if last.is_some() {
+            assert!(row.lines.join("\n").contains("¥14.02"));
+        }
+    }
+}
+
+#[test]
+fn key_hover_shows_the_exact_allowance_instead_of_a_recurring_fraction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now = now_unix();
+    let (_, root) = store_with(
+        tmp.path(),
+        vec![account(1, Provider::Openrouter, "测试", true)],
+    );
+    write_snapshot(
+        &root,
+        Provider::Openrouter,
+        1,
+        "ok",
+        Some(now),
+        r#"{"kind":"key_limit","currency":"USD","limit_state":"limited","limit":"3","remaining":"1","used":"2","reset":"monthly"}"#,
+    );
+    let panel = build_panel(&root, now, "");
+    let values = &panel.rows[0].hover.readings;
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0].label, "Key 剩余");
+    assert_eq!(values[0].value, "$1");
+    assert!(values[0].reset.is_empty());
+}
+
+#[test]
+fn hover_orders_windows_by_duration_and_never_counts_down_past_reset() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now = now_unix();
+    let (_, root) = store_with(
+        tmp.path(),
+        vec![account(1, Provider::ClaudeCode, "测试", true)],
+    );
+    write_claude_sample(
+        &root,
+        1,
+        now,
+        &format!(
+            r#"{{"limit_id":"seven_day","duration_minutes":10080,"reset_at_unix":{},"used_percent":"80"}},{{"limit_id":"five_hour","duration_minutes":300,"reset_at_unix":{},"used_percent":"0.25"}}"#,
+            now + 80,
+            now + 30
+        ),
+    );
+    let before = build_panel(&root, now, "");
+    let values = &before.rows[0].hover.readings;
+    assert_eq!(values[0].label, "5 小时");
+    assert_eq!(values[0].value, "剩余 99.75%");
+    assert_eq!(values[0].reset, "不到 1 分钟后重置");
+    assert_eq!(values[1].label, "7 天");
+    assert_eq!(before.rows[0].hover.primary, 1);
+    let after = build_panel(&root, now + 30, "");
+    assert_eq!(after.rows[0].hover.readings.len(), 1);
+    assert_eq!(after.rows[0].hover.primary, 0);
+    assert_eq!(after.rows[0].hover.readings[0].label, "7 天");
+    let expired = build_panel(&root, now + 80, "");
+    assert!(expired.rows[0].hover.readings.is_empty());
+    assert_eq!(expired.rows[0].hover.status, "等待新读数");
 }
 
 #[test]

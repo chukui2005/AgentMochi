@@ -9,10 +9,14 @@ mod autostart;
 mod character;
 #[cfg(windows)]
 mod character_window;
+pub mod connections;
 #[cfg(windows)]
 mod dashboard;
 #[cfg(windows)]
 mod details;
+#[cfg(windows)]
+mod glass;
+pub mod hd;
 #[cfg(windows)]
 mod icon;
 #[cfg(windows)]
@@ -26,7 +30,17 @@ mod native;
 #[cfg(windows)]
 mod overlay;
 #[cfg(windows)]
+mod panels;
+#[cfg(windows)]
+mod ring;
+#[cfg(windows)]
+mod settings_host;
+#[cfg(windows)]
 mod settings_window;
+#[cfg(windows)]
+pub use settings_host::run as run_settings_window;
+#[cfg(windows)]
+mod taskbar;
 #[cfg(windows)]
 mod tray;
 
@@ -75,10 +89,20 @@ use agentmochi_core::{
     summary::{Preferences, Summary, SummaryMode},
 };
 
+/// Additional geometry for the selected account only. Upper arc is the shorter window.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum RingStyle {
+    #[default]
+    Standard,
+    Balance,
+    Split([(u8, agentmochi_core::summary::Tone); 2]),
+}
+
 /// An immutable local snapshot shared by hit testing, hover and details.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Panel {
     pub summary: Summary,
+    pub ring_style: RingStyle,
     pub ball_account: Option<u64>,
     pub preferences: Preferences,
     pub rows: Vec<Detail>,
@@ -86,10 +110,28 @@ pub struct Panel {
     pub language: Language,
 }
 
+/// Short, already localized facts for the hover card. Never slice the detail
+/// text to make a preview: its first few lines are administrative metadata.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HoverSummary {
+    pub status: String,
+    pub readings: Vec<HoverReading>,
+    /// The ring's primary reading may be the longer of two displayed periods.
+    pub primary: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HoverReading {
+    pub label: String,
+    pub value: String,
+    pub reset: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Detail {
     pub account: Account,
     pub urgent: bool,
+    pub hover: std::sync::Arc<HoverSummary>,
     /// Fixed labels and sanitized values only. No credentials or raw upstream text.
     pub lines: Vec<String>,
     /// None when refresh is unavailable. Otherwise a one-shot consent prompt.
@@ -138,12 +180,27 @@ pub enum Action {
     },
 }
 
+// Credentials travel directly to the account worker, never through debug-printable actions.
+pub type AccountCreator = std::sync::Arc<
+    dyn Fn(Provider, String, zeroize::Zeroizing<String>) -> Option<u64> + Send + Sync,
+>;
+
 /// 托盘单实例成功后可启动的后台任务；由 CLI 注入，退出清理时调用 stop。
 pub trait TrayBackground {
+    fn accounts_changed(&self) {}
+    fn session_reading(&self, _reading: &str) {}
+    fn account_creator(&self) -> Option<AccountCreator> {
+        None
+    }
     fn dashboard_loader(&self) -> Option<agentmochi_ui::Loader> {
         None
     }
     fn start(&mut self);
+    /// The optional wake-up runs once, after publishing the first local snapshot.
+    /// It must not wait for the window thread. Polling remains the fallback.
+    fn start_with_first_panel(&mut self, _ready: Box<dyn FnOnce() + Send>) {
+        self.start();
+    }
     fn stop(&mut self);
     fn panel(&self) -> Panel {
         Panel {

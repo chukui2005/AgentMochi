@@ -140,7 +140,7 @@ fn non_negative(value: Option<i64>) -> bool {
     value.is_none_or(|number| number >= 0)
 }
 
-fn valid_metric(metric: &SafeMetric) -> bool {
+pub(crate) fn valid_metric(metric: &SafeMetric) -> bool {
     match metric {
         SafeMetric::Balance(metric) => match metric {
             BalanceMetric::Balance(amount) => {

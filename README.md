@@ -1,5 +1,9 @@
 # AgentMochi
 
+**Windows x64 development builds** · [Releases and checksums](https://github.com/chukui2005/AgentMochi/releases) · [Connection guide](docs/releases/v0.0.16.md)
+
+In **Settings → Add account**, save a local account. Open **Connections** to verify the target or local executable and authorize one test. Background monitoring and **General → Start when I sign in** are separate opt-ins. Development packages use text marks and exclude external HD artwork.
+
 [简体中文](README.zh-CN.md) · [Build](docs/build.md) · [OpenSpec tasks](openspec/changes/add-agentmochi-windows-mvp/tasks.md)
 
 AgentMochi is a Windows x64 quota monitor. Double-click agentmochi.exe to open the dashboard or start the [tray](docs/tray.md) with `agentmochi tray`. Click the [quota ball](docs/summary.md) for trends and resets, then open [account details](docs/panel.md) for individual readings. Right-click for the tray menu. Open [settings and account management](docs/settings.md) from the tray or summary menu. Confirming a single refresh does not enable background monitoring.

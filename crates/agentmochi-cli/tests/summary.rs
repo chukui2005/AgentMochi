@@ -770,3 +770,67 @@ fn monitor_service_on_empty_root_keeps_empty_summary_and_creates_nothing() {
     assert!(stop_start.elapsed() < Duration::from_secs(3));
     assert!(!root.exists());
 }
+
+fn sample_codex(root: &Path, now: i64) {
+    use agentmochi_cli::quota::{CODEX_SOURCE, QuotaDetail, QuotaOutput};
+    use agentmochi_core::model::QuotaWindow;
+    let windows = [(10080, 95, 900), (300, 24, 60)].map(|(duration, used, reset)| {
+        QuotaDetail::new(QuotaWindow {
+            limit_id: "codex".into(),
+            duration_minutes: Some(duration),
+            used_percent: Some(used.into()),
+            reset_at_unix: Some(now + reset),
+        })
+    });
+    summary::set_session_quota(
+        root,
+        QuotaOutput::new(
+            Provider::Codex,
+            7,
+            "Demo",
+            "ok",
+            CODEX_SOURCE,
+            false,
+            Some(now),
+            180,
+            Some(now + 360),
+            windows.into(),
+            vec![],
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn codex_session_is_ephemeral_and_resets_independently() {
+    use agentmochi_cli::panel::build_panel;
+    use agentmochi_windows::RingStyle;
+    let dir = tempfile::tempdir().unwrap();
+    let (_, root) = store_with(dir.path(), vec![account(7, Provider::Codex, "Demo", true)]);
+    let now = now_unix();
+    sample_codex(&root, now);
+    let panel = build_panel(&root, now, "");
+    assert_eq!(
+        panel.ring_style,
+        RingStyle::Split([(76, Tone::Green), (5, Tone::Red)])
+    );
+    assert_eq!(panel.summary.cells[0].percent, Some(5));
+    assert_eq!(
+        build_panel(&root, now + 60, "").ring_style,
+        RingStyle::Standard
+    );
+    assert_eq!(
+        build_panel(&root, now + 360, "").summary.cells[0].percent,
+        None
+    );
+    assert!(!snapshot_path(&root, Provider::Codex, 7).exists());
+}
+
+#[test]
+#[ignore = "manual Windows taskbar review, close the temporary tray to finish"]
+fn codex_split_desktop() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, root) = store_with(dir.path(), vec![account(7, Provider::Codex, "Demo", true)]);
+    sample_codex(&root, now_unix());
+    agentmochi_windows::run_tray_with(Some(Box::new(MonitorService::new(root)))).unwrap();
+}

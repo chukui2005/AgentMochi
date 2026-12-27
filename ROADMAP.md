@@ -1,6 +1,8 @@
 # AgentMochi 版本路线图
 
-版本顺序以本表为准，完成状态以 [OpenSpec 任务表](openspec/changes/add-agentmochi-windows-mvp/tasks.md) 和 [验收记录](docs/reviews/) 为准。任务号按功能分组，不能用编号推断开发顺序。原始需求简报保留历史设想。调整版本顺序前先征得项目负责人确认，再同步这两份文件。
+[精灵高清重制](openspec/changes/hd-alert-sprites/tasks.md)已完成本地验证。开发预发布包默认使用文字标记，高清皮肤单独加载。每版以独立 Git 标签和校验文件发布，保持用户正在运行的版本不变。
+
+版本顺序以本表为准，完成状态以 [OpenSpec 任务表](openspec/changes/add-agentmochi-windows-mvp/tasks.md) 和 [验收记录](docs/reviews/) 为准。任务号按功能分组，不能用编号推断开发顺序。原始需求简报保留历史设想。[任务栏厂商 Logo 环与液态玻璃](openspec/changes/taskbar-ring-and-liquid-glass/tasks.md)正在开发，尚未分配版本。调整版本顺序前先征得项目负责人确认，再同步这两份文件。
 
 | 版本 | 交付范围 | OpenSpec |
 | --- | --- | --- |
@@ -15,12 +17,15 @@
 | v0.0.9 | [弹出明细、悬停和快捷操作](docs/panel.md) | 4.3 |
 | v0.0.10 | 设置、导入导出与多账号管理，仅切换查看 | 5.2、6.1 |
 | v0.0.11 | GitHub Copilot、Cursor、SiliconFlow 接入与核验 | 2.10、2.9、2.4 |
-| [v0.0.12 本地集成](docs/reviews/v0.0.12.md) | 预测、告警与[各模型独立的 AI 娘提醒](docs/ai-characters.md) | 5.3–5.5 |
+| [v0.0.12 本地集成](docs/reviews/v0.0.12.md) | 预测、告警与[各模型独立的精灵提醒](docs/ai-characters.md) | 5.3–5.5 |
 | [v0.0.13 本地集成](docs/reviews/v0.0.13.md) | [任务栏六模式、轮播与活跃检测](docs/summary.md) | 4.4–4.5 |
 | **[v0.0.14 本地集成](docs/reviews/v0.0.14.md)** | [额度球、账号仪表盘、历史与重置时间线](docs/summary.md) | 5.1 |
 | [v0.0.15 本地集成](docs/reviews/v0.0.15.md) | 额度球、仪表盘与设置精修、[本地预警皮肤](docs/skins.md) | 5.6 |
-| 后续 0.0.x | 中转站与自定义查询 | 6.2–6.3 |
-| v0.0.20 | 分发候选、更新与回滚 | 7.1–7.3 |
+| v0.0.16 | 本地 Agent 识别、图形化授权与连接测试 | 10.1 |
+| v0.0.17 | 中转站与自定义只读查询 | 6.2–6.3、10.2 |
+| v0.0.18 | 用量节奏、订阅管理、隐私模式 | 10.3 |
+| v0.0.19 | Token 统计、服务状态、界面与性能优化 | 10.4 |
+| v0.0.20 | 安装包、更新、回滚与分发候选 | 7.1–7.3、10.5 |
 | v0.1.0 | 联合验收、兼容性与契约冻结 | 8.1–8.3 |
 
 ## 验收边界

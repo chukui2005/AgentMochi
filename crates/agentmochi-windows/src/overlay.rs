@@ -1,4 +1,4 @@
-//! 任务栏摘要覆盖窗：贴靠主屏任务栏工作区边缘的无焦点置顶工具窗。
+//! 单球使用主任务栏子窗口，其他摘要模式保留无焦点工具窗。
 //!
 //! 布局、边判定、全屏判定、细条长度、文本宽度估计、命中测试、悬停提示尺寸和配色
 //! 都是纯函数，可离线测试；Win32 部分只读取系统状态、定位、绘制并立即释放 GDI 对象。
@@ -20,7 +20,7 @@ use agentmochi_core::{
     model::Provider,
     summary::{GUIDE_MARK, QUIET_DOT_MARK, Summary, SummaryMode, Tone, URGENT_MARK, provider_mark},
 };
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
@@ -28,12 +28,11 @@ use std::time::Instant;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
-        Arc, BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreatePen, CreateSolidBrush,
-        DEFAULT_CHARSET, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
-        DT_VCENTER, DeleteObject, DrawTextW, Ellipse, EndPaint, FW_BOLD, FW_SEMIBOLD, FillRect,
-        GetMonitorInfoW, GetStockObject, HDC, HFONT, InvalidateRect, MONITOR_DEFAULTTOPRIMARY,
-        MONITORINFO, MonitorFromPoint, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject,
-        SetBkMode, SetTextColor, TRANSPARENT,
+        Arc, CLEARTYPE_QUALITY, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET,
+        DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject,
+        DrawTextW, Ellipse, FW_BOLD, FW_SEMIBOLD, FillRect, GetMonitorInfoW, GetStockObject, HDC,
+        HFONT, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, NULL_BRUSH, PS_SOLID,
+        RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
@@ -43,17 +42,16 @@ use windows_sys::Win32::{
         },
         WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-            DestroyWindow, FindWindowW, GWLP_USERDATA, GetClassNameW, GetClientRect,
-            GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, HMENU, HWND_TOPMOST, IDYES,
-            IsZoomed, KillTimer, LWA_COLORKEY, MA_NOACTIVATE, MB_DEFBUTTON2, MB_ICONQUESTION,
-            MB_SETFOREGROUND, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-            MessageBoxW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
-            SWP_NOACTIVATE, SWP_NOOWNERZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
-            SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD,
-            TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NULL, WM_PAINT,
-            WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+            DestroyWindow, FindWindowW, GWLP_USERDATA, GetClassNameW, GetForegroundWindow,
+            GetWindowLongPtrW, GetWindowRect, HMENU, HWND_TOPMOST, IDYES, IsZoomed, KillTimer,
+            MA_NOACTIVATE, MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO, MF_CHECKED,
+            MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MessageBoxW, PostMessageW,
+            RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+            SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+            TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx,
+            WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+            WM_MOUSEMOVE, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
         },
     },
 };
@@ -89,13 +87,8 @@ const FADE_TIMER_ID: usize = 1;
 const FADE_STEP_MS: u32 = 30;
 const FADE_DURATION_MS: u64 = 160;
 
-// 悬停提示尺寸，同样以 96 DPI 逻辑像素给出。
-const TIP_PAD_DIP: i32 = 8;
-const TIP_LINE_DIP: i32 = 18;
-const TIP_MIN_WIDTH_DIP: i32 = 72;
-const TIP_MAX_WIDTH_DIP: i32 = 320;
-const TIP_GAP_DIP: i32 = 2;
-const TIP_RADIUS_DIP: i32 = 6;
+mod tooltip;
+use tooltip::Tooltip;
 
 // 摘要窗右键菜单命令编号。
 const ID_REFRESH: u32 = 101;
@@ -115,15 +108,15 @@ const fn rgb(r: u32, g: u32, b: u32) -> u32 {
 }
 
 /// 圆角外与卡片间隙的透明色键，不用于任何卡片颜色。
-const KEY_COLOR: u32 = rgb(255, 0, 255);
-const CARD_BG: u32 = rgb(31, 33, 48);
-const CARD_BORDER: u32 = rgb(58, 63, 90);
-const TEXT_BRIGHT: u32 = rgb(242, 244, 255);
-const TEXT_MUTED: u32 = rgb(169, 175, 200);
+const KEY_COLOR: u32 = rgb(0, 255, 0);
+const CARD_BG: u32 = rgb(17, 24, 39);
+const CARD_BORDER: u32 = rgb(107, 114, 128);
+const TEXT_BRIGHT: u32 = rgb(255, 255, 255);
+const TEXT_MUTED: u32 = rgb(156, 163, 175);
 const TEXT_RED: u32 = rgb(255, 138, 138);
-const BAR_TRACK: u32 = rgb(44, 48, 70);
-const FOLDED_BG: u32 = rgb(44, 48, 70);
-const FOLDED_TEXT: u32 = rgb(200, 205, 224);
+const BAR_TRACK: u32 = rgb(55, 65, 81);
+const FOLDED_BG: u32 = rgb(55, 65, 81);
+const FOLDED_TEXT: u32 = rgb(229, 231, 235);
 const BADGE_TEXT: u32 = rgb(18, 20, 28);
 
 /// 服务标记的固定身份色，只由标记本身决定，不随风险变化。
@@ -132,7 +125,7 @@ const MARK_PALETTE: [u32; 6] = [
     rgb(168, 220, 250),
     rgb(190, 236, 190),
     rgb(240, 214, 140),
-    rgb(214, 196, 250),
+    rgb(229, 231, 235),
     rgb(250, 180, 200),
 ];
 
@@ -281,6 +274,12 @@ pub fn layout(
     )
 }
 
+fn is_quiet_dot(summary: &Summary, mode: SummaryMode) -> bool {
+    mode == SummaryMode::Quiet
+        && summary.cells.len() == 1
+        && summary.cells[0].mark == QUIET_DOT_MARK
+}
+
 /// 按显示模式计算布局：安静圆点、点阵小环与普通卡片使用不同命中区，
 /// 但都贴靠任务栏工作区边缘并留在安全可见范围内。
 pub fn layout_for_mode(
@@ -297,44 +296,10 @@ pub fn layout_for_mode(
     }
     let dpi = normalize_dpi(dpi);
     if mode == SummaryMode::Ball {
-        // Stay on the work-area side of the taskbar, never on Explorer controls.
-        let mut work = work;
-        match edge {
-            Edge::Bottom => work.bottom = work.bottom.min(monitor.bottom - thickness),
-            Edge::Top => work.top = work.top.max(monitor.top + thickness),
-            Edge::Left => work.left = work.left.max(monitor.left + thickness),
-            Edge::Right => work.right = work.right.min(monitor.right - thickness),
-        }
-        let size = scale(36, dpi);
-        let gap = scale(8, dpi);
-        let x = if edge == Edge::Left {
-            work.left + gap
-        } else {
-            work.right - size - gap
-        };
-        let y = if edge == Edge::Top {
-            work.top + gap
-        } else {
-            work.bottom - size - gap
-        };
-        let card = Rect::new(x, y, x + size, y + size);
-        if !work.contains(card) || !monitor.contains(card) || summary.cells.len() != 1 {
-            return None;
-        }
-        return Some(Layout {
-            window: card,
-            cells: vec![CellBox {
-                card,
-                mark: card,
-                text: card,
-                bar: None,
-            }],
-            folded: None,
-        });
+        // Only a measured Shell slot may host a ring.
+        return None;
     }
-    let quiet_dot = mode == SummaryMode::Quiet
-        && summary.cells.len() == 1
-        && summary.cells[0].mark == QUIET_DOT_MARK;
+    let quiet_dot = is_quiet_dot(summary, mode);
     let dot_matrix = mode == SummaryMode::DotMatrix;
     let (card_h, widths, folded_width) = if quiet_dot {
         let hit = scale(QUIET_HIT_DIP, dpi);
@@ -606,7 +571,7 @@ pub fn is_fullscreen(foreground: Rect, class_name: &str, maximized: bool, monito
         && foreground.bottom >= monitor.bottom
 }
 
-/// 无账号或摘要被关闭时不显示摘要窗。
+/// 有读数的摘要。空账号的单球模式另外显示应用入口。
 pub(crate) fn summary_visible(summary: &Summary) -> bool {
     summary.visible && !summary.cells.is_empty()
 }
@@ -638,42 +603,13 @@ pub fn hit_test(layout: &Layout, x: i32, y: i32) -> Hit {
     }
 }
 
-/// 纯函数：悬停提示的像素尺寸，随 DPI 缩放并限制最大宽度。
-pub fn tooltip_layout(lines: &[String], dpi: u32) -> (i32, i32) {
-    let widest = lines
-        .iter()
-        .map(|line| estimate_text_width_dip(line))
-        .max()
-        .unwrap_or(0);
-    let width_dip = (widest + TIP_PAD_DIP * 2).clamp(TIP_MIN_WIDTH_DIP, TIP_MAX_WIDTH_DIP);
-    let height_dip = TIP_PAD_DIP * 2 + TIP_LINE_DIP * lines.len() as i32;
-    (scale(width_dip, dpi), scale(height_dip, dpi))
-}
-
-/// 纯函数：悬停提示优先贴在卡片上方，放不下时改到下方，并夹在屏幕可见范围内。
-pub fn tooltip_position(anchor: Rect, size: (i32, i32), screen: Rect) -> Rect {
-    let (width, height) = size;
-    let gap = scale(TIP_GAP_DIP, 96);
-    let max_left = (screen.right - width).max(screen.left);
-    let left = (anchor.left + (anchor.width() - width) / 2).clamp(screen.left, max_left);
-    let above = anchor.top - height - gap;
-    let top = if above >= screen.top {
-        above
-    } else {
-        (anchor.bottom + gap)
-            .max(screen.top)
-            .min((screen.bottom - height).max(screen.top))
-    };
-    Rect::new(left, top, left + width, top + height)
-}
-
 /// 风险色：只用于数字、告急符号和细条。
 pub fn tone_color(tone: Tone) -> u32 {
     match tone {
         Tone::Green => rgb(70, 212, 138),
         Tone::Yellow => rgb(242, 193, 78),
         Tone::Red => rgb(255, 107, 107),
-        Tone::Gray => rgb(138, 144, 166),
+        Tone::Gray => rgb(156, 163, 175),
     }
 }
 
@@ -728,8 +664,16 @@ enum Placement {
     Unavailable,
 }
 
+fn show_entry(summary: &Summary, mode: SummaryMode) -> bool {
+    summary.visible && (mode == SummaryMode::Ball || !summary.cells.is_empty())
+}
+
+pub(crate) mod discovery;
+mod embedded;
+
 fn place(summary: &Summary, mode: SummaryMode, dpi: u32) -> Placement {
-    if !summary_visible(summary) {
+    debug_assert_ne!(mode, SummaryMode::Ball);
+    if !show_entry(summary, mode) {
         return Placement::Hide;
     }
     let Some(monitor) = primary_monitor() else {
@@ -745,24 +689,6 @@ fn place(summary: &Summary, mode: SummaryMode, dpi: u32) -> Placement {
         return Placement::Unavailable;
     };
     let thickness = taskbar_thickness(taskbar, edge);
-    if mode == SummaryMode::Ball
-        && (thickness < scale(16, dpi)
-            || !monitor.monitor.contains(taskbar)
-            || unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(FindWindowW(
-                    wide("AgentMochiDashboard").as_ptr(),
-                    null(),
-                )) != 0
-            }
-            || !unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(FindWindowW(
-                    wide("Shell_TrayWnd").as_ptr(),
-                    null(),
-                )) != 0
-            })
-    {
-        return Placement::Hide;
-    }
     match layout_for_mode(
         summary,
         mode,
@@ -806,6 +732,52 @@ pub(crate) fn primary_monitor() -> Option<MonitorInfo> {
             work: rect_from(info.rcWork),
         })
     }
+}
+
+/// Keep a popup above the *expanded* taskbar even when auto-hide makes
+/// rcWork equal to rcMonitor. Sample only at creation, never on every paint.
+pub(crate) fn popup_work_area() -> Option<Rect> {
+    let m = primary_monitor()?;
+    Some(available_for_popup(m, taskbar_rect()))
+}
+
+fn available_for_popup(m: MonitorInfo, taskbar: Option<Rect>) -> Rect {
+    let MonitorInfo { monitor, mut work } = m;
+    let Some(bar) = taskbar.filter(|r| !r.is_empty()) else {
+        return work;
+    };
+    let edge = detect_edge(bar, monitor).or_else(|| {
+        // Some shells leave no reveal strip when fully hidden. Only accept
+        // an adjacent edge spanning this monitor, never an unrelated display.
+        if bar.left == monitor.left && bar.right == monitor.right {
+            if bar.top == monitor.bottom {
+                return Some(Edge::Bottom);
+            }
+            if bar.bottom == monitor.top {
+                return Some(Edge::Top);
+            }
+        }
+        if bar.top == monitor.top && bar.bottom == monitor.bottom {
+            if bar.left == monitor.right {
+                return Some(Edge::Right);
+            }
+            if bar.right == monitor.left {
+                return Some(Edge::Left);
+            }
+        }
+        None
+    });
+    let Some(edge) = edge else { return work };
+    let thickness = taskbar_thickness(bar, edge);
+    // Use an intersection. Normal taskbars and other app bars already
+    // excluded by Windows must not incur the same inset twice.
+    match edge {
+        Edge::Bottom => work.bottom = work.bottom.min(monitor.bottom.saturating_sub(thickness)),
+        Edge::Top => work.top = work.top.max(monitor.top.saturating_add(thickness)),
+        Edge::Left => work.left = work.left.max(monitor.left.saturating_add(thickness)),
+        Edge::Right => work.right = work.right.min(monitor.right.saturating_sub(thickness)),
+    }
+    if work.is_empty() { m.work } else { work }
 }
 
 fn taskbar_rect() -> Option<Rect> {
@@ -866,6 +838,8 @@ struct State {
     mode: SummaryMode,
     /// 光标在窗口内；悬停期间冻结位置与目标，避免卡片在光标下位移。
     inside: bool,
+    /// A click ends this hover's tooltip, even if the cursor stays on the ring.
+    tip_dismissed: bool,
     hover: Option<Target>,
     /// 摘要窗所在屏幕矩形，用于把悬停提示夹在可见范围内。
     screen: Rect,
@@ -889,24 +863,59 @@ struct Shared {
     state: RefCell<State>,
     tray_hwnd: HWND,
     requests: Rc<RefCell<Vec<Request>>>,
-    tooltip: Option<Rc<Tooltip>>,
+    tooltip: OnceCell<Option<Rc<Tooltip>>>,
+}
+
+impl Shared {
+    fn hover_tip(&self) -> Option<&Tooltip> {
+        if self.state.borrow().tip_dismissed || crate::dashboard::is_open(self.tray_hwnd) {
+            return None;
+        }
+        self.tooltip.get_or_init(Tooltip::create).as_deref()
+    }
+
+    fn dismiss_tip(&self) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.tip_dismissed = state.mode == SummaryMode::Ball && state.inside;
+        }
+        if let Some(tip) = self.existing_tip() {
+            tip.hide();
+        }
+    }
+
+    fn existing_tip(&self) -> Option<&Tooltip> {
+        self.tooltip.get().and_then(Option::as_deref)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct RingFrame {
+    face: crate::ring::Face,
+    side: i32,
+    hovered: bool,
 }
 
 /// 覆盖窗；由托盘运行时持有并在退出时销毁。
 pub struct Overlay {
-    hwnd: HWND,
+    _slot: crate::tray::InstanceLock,
+    legacy: OnceCell<Option<HWND>>,
     shared: Rc<Shared>,
+    presented: RefCell<Option<RingFrame>>,
+    child: std::cell::Cell<Option<embedded::Mount>>,
+    scanner: RefCell<crate::taskbar::Scanner>,
 }
 
 impl Overlay {
-    /// 创建隐藏的覆盖窗；创建或透明设置失败时返回 `None`，托盘仍可独立工作并提示。
+    /// Reserve the shared slot and register the class used by either display path.
+    /// The ring needs no top-level summary or tooltip window at startup.
     pub fn create(tray_hwnd: HWND, requests: Rc<RefCell<Vec<Request>>>) -> Option<Rc<Self>> {
+        let slot = crate::tray::InstanceLock::summary_slot(WINDOW_TITLE)?;
         let module = unsafe { GetModuleHandleW(null()) };
         if module.is_null() {
             return None;
         }
         let class_name = wide(CLASS_NAME);
-        let window_name = wide(WINDOW_TITLE);
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: 0,
@@ -923,9 +932,51 @@ impl Overlay {
         };
         // 类已注册时 RegisterClassExW 失败，但不影响创建窗口。
         let _ = unsafe { RegisterClassExW(&class) };
+        let shared = Rc::new(Shared {
+            state: RefCell::new(State {
+                summary: Summary::default(),
+                layout: None,
+                dpi: 96,
+                shown: false,
+                panel: Panel::default(),
+                mode: SummaryMode::Smart,
+                inside: false,
+                tip_dismissed: false,
+                hover: None,
+                screen: Rect::default(),
+                fade_start: None,
+                fade_other: Summary::default(),
+                fading_out: false,
+                drag: None,
+            }),
+            tray_hwnd,
+            requests,
+            tooltip: OnceCell::new(),
+        });
+        Some(Rc::new(Self {
+            _slot: slot,
+            legacy: OnceCell::new(),
+            shared,
+            presented: RefCell::new(None),
+            child: std::cell::Cell::new(None),
+            scanner: RefCell::default(),
+        }))
+    }
+
+    fn legacy_window(&self) -> Option<HWND> {
+        self.legacy.get().copied().flatten()
+    }
+
+    fn create_legacy(&self) -> Option<HWND> {
+        let module = unsafe { GetModuleHandleW(null()) };
+        if module.is_null() {
+            return None;
+        }
+        let class_name = wide(CLASS_NAME);
+        let window_name = wide(WINDOW_TITLE);
         let hwnd = unsafe {
             CreateWindowExW(
-                // 不加 WS_EX_TRANSPARENT：摘要格要接收左键和右键；颜色键仍让间隙穿透。
+                // 逐像素 Alpha 保留点阵环心的命中范围，格间空隙仍穿透。
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                 class_name.as_ptr(),
                 window_name.as_ptr(),
@@ -943,77 +994,104 @@ impl Overlay {
         if hwnd.is_null() {
             return None;
         }
-        // 透明色键失败时不使用无法无边框融合的窗口，退回托盘提示。
-        if unsafe { SetLayeredWindowAttributes(hwnd, KEY_COLOR, 255, LWA_COLORKEY) } == 0 {
-            unsafe { DestroyWindow(hwnd) };
-            return None;
-        }
-        let shared = Rc::new(Shared {
-            state: RefCell::new(State {
-                summary: Summary::default(),
-                layout: None,
-                dpi: 96,
-                shown: false,
-                panel: Panel::default(),
-                mode: SummaryMode::Smart,
-                inside: false,
-                hover: None,
-                screen: Rect::default(),
-                fade_start: None,
-                fade_other: Summary::default(),
-                fading_out: false,
-                drag: None,
-            }),
-            tray_hwnd,
-            requests,
-            tooltip: Tooltip::create(),
-        });
-        let overlay = Rc::new(Self { hwnd, shared });
+        // The window owns one reference through WM_DESTROY, including
+        // during reentrant menu and confirmation message loops.
         unsafe {
-            // 窗口自己持有一份强引用：菜单、确认框重入期间即使托盘销毁覆盖窗，
-            // 窗口过程访问的共享状态也不会提前释放。
-            let raw = Rc::into_raw(Rc::clone(&overlay.shared));
+            let raw = Rc::into_raw(Rc::clone(&self.shared));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+            if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != raw as isize {
+                drop(Rc::from_raw(raw));
+                DestroyWindow(hwnd);
+                return None;
+            }
         }
-        Some(overlay)
+        Some(hwnd)
+    }
+
+    fn legacy_for(&self, visible: bool) -> Option<HWND> {
+        if visible {
+            *self.legacy.get_or_init(|| self.create_legacy())
+        } else {
+            self.legacy_window()
+        }
     }
 
     /// 按最新摘要与系统状态刷新；返回是否需要托盘提示（定位或设置窗口失败）。
-    pub fn refresh(&self, summary: &Summary, panel: &Panel) -> bool {
-        let dpi = self.dpi();
+    pub fn refresh(
+        &self,
+        panel: &Panel,
+        face: &crate::ring::Face,
+        request_scan: bool,
+        reserve: impl FnOnce() -> bool,
+    ) -> bool {
+        let summary = &panel.summary;
         let mode = panel.preferences.mode;
-        let placement = place(summary, mode, dpi);
         let previous_mode = self.shared.state.borrow().mode;
         let mode_changed = previous_mode != mode;
+        if mode_changed && (mode == SummaryMode::Ball || previous_mode == SummaryMode::Ball) {
+            self.hide();
+            let mut state = self.shared.state.borrow_mut();
+            state.mode = mode;
+            if mode == SummaryMode::Ball {
+                // The native ring is a single hit target. Release the legacy
+                // cells and account details instead of keeping a stale copy.
+                state.summary = Summary::default();
+                state.fade_other = Summary::default();
+                state.panel = Panel::default();
+            }
+        }
+        if mode == SummaryMode::Ball {
+            if !show_entry(summary, mode) {
+                self.reset_child();
+                return false;
+            }
+            if !self.refresh_child(panel, face, request_scan, reserve) {
+                // Cold discovery can have a request in flight while the Shell
+                // entry is still the only visible icon. Keep that request.
+                if self.reserved() {
+                    self.hide();
+                }
+                return true;
+            }
+            return false;
+        }
+        if !show_entry(summary, mode) && self.legacy_window().is_none() {
+            return false;
+        }
+        let dpi = self.dpi();
+        let animate = mode == SummaryMode::Carousel
+            && crate::glass::animations_enabled()
+            && !crate::glass::contrast();
+        let placement = place(summary, mode, dpi);
         // 悬停期间冻结整份快照与位置：不换格也不换账号，避免与原布局和提示错位。
         // 隐藏、全屏或找不到安全位置优先，仍按常规路径清空悬停并隐藏。
         if matches!(placement, Placement::Show(..)) && self.frozen() && !mode_changed {
             return false;
         }
         let hint = matches!(placement, Placement::Unavailable);
+        let visible = matches!(placement, Placement::Show(..));
+        let Some(hwnd) = self.legacy_for(visible) else {
+            return hint || visible;
+        };
         let (repaint, reposition, visibility_changed, start_fade, stop_fade, mode_changed) = {
             let mut state = self.shared.state.borrow_mut();
-            let visible = matches!(placement, Placement::Show(..));
             let new_layout = match &placement {
                 Placement::Show(layout, _) => Some(layout.clone()),
                 _ => None,
             };
             let mode_changed = state.mode != mode;
             // 摘要格内容或位置变化才重排重绘；面板里的倒计时等读数只更新内存。
-            let repaint = state.summary != *summary;
+            let repaint = (!animate && state.fade_start.is_some())
+                || state.summary != *summary
+                || state.panel.ring_style != panel.ring_style;
             let reposition = state.layout != new_layout;
             let visibility_changed = state.shown != visible;
             let cells_changed = state.summary.cells != summary.cells;
             // Keep the old layout and hit targets until the old page has faded.
             // A timer requests a second refresh at the swap point.
-            if visible
-                && state.shown
-                && !mode_changed
-                && mode == SummaryMode::Carousel
-                && cells_changed
-            {
+            if visible && state.shown && !mode_changed && animate && cells_changed {
                 if !state.fading_out {
-                    if unsafe { SetTimer(self.hwnd, FADE_TIMER_ID, FADE_STEP_MS, None) } != 0 {
+                    if unsafe { SetTimer(hwnd, FADE_TIMER_ID, FADE_STEP_MS, None) } != 0 {
                         state.fade_other = summary.clone();
                         state.fading_out = true;
                         state.fade_start = Some(Instant::now());
@@ -1041,16 +1119,14 @@ impl Overlay {
                 }
                 if mode_changed {
                     state.inside = false;
+                    state.tip_dismissed = false;
                     state.hover = None;
                 }
             }
-            let start_fade = visible
-                && mode == SummaryMode::Carousel
-                && cells_changed
-                && !summary.cells.is_empty();
+            let start_fade = visible && animate && cells_changed && !summary.cells.is_empty();
             if start_fade {
                 state.fade_start = Some(Instant::now());
-            } else if mode != SummaryMode::Carousel || !visible {
+            } else if !animate || !visible {
                 state.fade_start = None;
             }
             let stop_fade = !start_fade
@@ -1070,29 +1146,15 @@ impl Overlay {
         if mode_changed {
             self.hide_tooltip();
         }
-        if mode_changed && (previous_mode == SummaryMode::Ball || mode == SummaryMode::Ball) {
-            // Switching from colour-key transparency to per-pixel alpha requires resetting WS_EX_LAYERED.
-            unsafe {
-                use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    GWL_EXSTYLE, GetWindowLongW, SetWindowLongW,
-                };
-                let style = GetWindowLongW(self.hwnd, GWL_EXSTYLE);
-                SetWindowLongW(self.hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED as i32));
-                SetWindowLongW(self.hwnd, GWL_EXSTYLE, style);
-                if mode != SummaryMode::Ball {
-                    SetLayeredWindowAttributes(self.hwnd, KEY_COLOR, 255, LWA_COLORKEY);
-                }
-            }
-        }
         if start_fade {
             unsafe {
-                if SetTimer(self.hwnd, FADE_TIMER_ID, FADE_STEP_MS, None) == 0 {
+                if SetTimer(hwnd, FADE_TIMER_ID, FADE_STEP_MS, None) == 0 {
                     self.shared.state.borrow_mut().fade_start = None;
                 }
             }
         } else if stop_fade {
             unsafe {
-                KillTimer(self.hwnd, FADE_TIMER_ID);
+                KillTimer(hwnd, FADE_TIMER_ID);
             }
         }
         match placement {
@@ -1101,7 +1163,7 @@ impl Overlay {
                     let window = layout.window;
                     let positioned = unsafe {
                         SetWindowPos(
-                            self.hwnd,
+                            hwnd,
                             HWND_TOPMOST,
                             window.left,
                             window.top,
@@ -1115,22 +1177,14 @@ impl Overlay {
                         return true;
                     }
                 }
-                if mode == SummaryMode::Ball
-                    && (reposition || repaint || visibility_changed || mode_changed)
+                if (repaint || reposition || visibility_changed || mode_changed)
+                    && !present_legacy(hwnd, &self.shared)
                 {
-                    let side = layout.window.width();
-                    if !crate::icon::orb(summary.cells.first(), side as u32).is_ok_and(|pixels| {
-                        crate::character_window::present_orb(self.hwnd, side, &pixels)
-                    }) {
-                        self.hide();
-                        return true;
-                    }
+                    self.hide();
+                    return true;
                 }
                 if visibility_changed {
-                    unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
-                }
-                if mode != SummaryMode::Ball && (repaint || reposition) {
-                    unsafe { InvalidateRect(self.hwnd, null(), 0) };
+                    unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
                 }
                 false
             }
@@ -1149,13 +1203,26 @@ impl Overlay {
         state.inside && state.shown
     }
 
-    fn hide_tooltip(&self) {
-        if let Some(tooltip) = &self.shared.tooltip {
+    pub(crate) fn hide_tooltip(&self) {
+        if let Some(tooltip) = self.shared.existing_tip() {
             tooltip.hide();
         }
     }
 
+    pub fn reserved(&self) -> bool {
+        self.child.get().is_some()
+    }
+
+    pub fn reset_child(&self) {
+        if self.reserved() {
+            self.hide();
+        } else {
+            self.cancel_discovery();
+        }
+    }
+
     fn hide(&self) {
+        self.unmount();
         let (was_inside, mode, was_dragging) = {
             let state = self.shared.state.borrow();
             (state.inside, state.mode, state.drag.is_some())
@@ -1177,164 +1244,37 @@ impl Overlay {
             state.shown = false;
             state.layout = None;
             state.inside = false;
+            state.tip_dismissed = false;
             state.hover = None;
             state.fade_start = None;
             state.fading_out = false;
             state.drag = None;
         }
-        unsafe {
-            KillTimer(self.hwnd, FADE_TIMER_ID);
-        }
         self.hide_tooltip();
-        unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        if let Some(hwnd) = self.legacy_window() {
+            unsafe {
+                KillTimer(hwnd, FADE_TIMER_ID);
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
     }
 
-    /// 先清除 userdata 再销毁窗口，随后由调用方释放本结构。
     pub fn destroy(&self) {
-        unsafe {
-            KillTimer(self.hwnd, FADE_TIMER_ID);
+        self.unmount();
+        if let Some(hwnd) = self.legacy_window() {
+            unsafe {
+                KillTimer(hwnd, FADE_TIMER_ID);
+                DestroyWindow(hwnd);
+            }
         }
-        // WM_DESTROY 里释放窗口持有的强引用并清空 userdata。
-        unsafe { DestroyWindow(self.hwnd) };
-        if let Some(tooltip) = &self.shared.tooltip {
+        if let Some(tooltip) = self.shared.existing_tip() {
             tooltip.destroy();
         }
     }
 
     fn dpi(&self) -> u32 {
-        normalize_dpi(unsafe { GetDpiForWindow(self.hwnd) })
-    }
-}
-
-/// 悬停提示窗：无激活、点击穿透的置顶分层窗，只绘制内存快照。
-struct Tooltip {
-    hwnd: HWND,
-    state: Rc<RefCell<TipState>>,
-}
-
-#[derive(Clone, Default)]
-struct TipState {
-    lines: Vec<String>,
-    dpi: u32,
-    anchor: Option<Rect>,
-    visible: bool,
-}
-
-impl Tooltip {
-    fn create() -> Option<Rc<Self>> {
-        let module = unsafe { GetModuleHandleW(null()) };
-        if module.is_null() {
-            return None;
-        }
-        let class_name = wide(TIP_CLASS_NAME);
-        let window_name = wide(TIP_WINDOW_TITLE);
-        let class = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            style: 0,
-            lpfnWndProc: Some(tip_wnd_proc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: module,
-            hIcon: null_mut(),
-            hCursor: null_mut(),
-            hbrBackground: null_mut(),
-            lpszMenuName: null(),
-            lpszClassName: class_name.as_ptr(),
-            hIconSm: null_mut(),
-        };
-        let _ = unsafe { RegisterClassExW(&class) };
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW
-                    | WS_EX_TOPMOST
-                    | WS_EX_NOACTIVATE
-                    | WS_EX_LAYERED
-                    | WS_EX_TRANSPARENT,
-                class_name.as_ptr(),
-                window_name.as_ptr(),
-                WS_POPUP,
-                0,
-                0,
-                0,
-                0,
-                null_mut(),
-                null_mut(),
-                module,
-                null(),
-            )
-        };
-        if hwnd.is_null() {
-            return None;
-        }
-        if unsafe { SetLayeredWindowAttributes(hwnd, KEY_COLOR, 255, LWA_COLORKEY) } == 0 {
-            unsafe { DestroyWindow(hwnd) };
-            return None;
-        }
-        let state = Rc::new(RefCell::new(TipState::default()));
-        let tooltip = Rc::new(Self { hwnd, state });
-        unsafe {
-            // 同覆盖窗：提示窗自己持有一份强引用，WM_DESTROY 时释放。
-            let raw = Rc::into_raw(Rc::clone(&tooltip.state));
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
-        }
-        Some(tooltip)
-    }
-
-    /// 同一目标与同一内容不重复定位，避免提示在光标旁抖动。
-    fn show(&self, anchor: Rect, lines: Vec<String>, dpi: u32, screen: Rect) {
-        if lines.is_empty() {
-            self.hide();
-            return;
-        }
-        let (rect, changed) = {
-            let mut state = self.state.borrow_mut();
-            if state.visible
-                && state.anchor == Some(anchor)
-                && state.lines == lines
-                && state.dpi == dpi
-            {
-                return;
-            }
-            let rect = tooltip_position(anchor, tooltip_layout(&lines, dpi), screen);
-            let changed = state.lines != lines || state.dpi != dpi;
-            state.lines = lines;
-            state.dpi = dpi;
-            state.anchor = Some(anchor);
-            state.visible = true;
-            (rect, changed)
-        };
-        unsafe {
-            SetWindowPos(
-                self.hwnd,
-                HWND_TOPMOST,
-                rect.left,
-                rect.top,
-                rect.width(),
-                rect.height(),
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            );
-            if changed {
-                InvalidateRect(self.hwnd, null(), 0);
-            }
-            ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-        }
-    }
-
-    fn hide(&self) {
-        let was_visible = {
-            let mut state = self.state.borrow_mut();
-            let was_visible = state.visible;
-            state.visible = false;
-            state.anchor = None;
-            was_visible
-        };
-        if was_visible {
-            unsafe { ShowWindow(self.hwnd, SW_HIDE) };
-        }
-    }
-
-    fn destroy(&self) {
-        unsafe { DestroyWindow(self.hwnd) };
+        let hwnd = self.legacy_window().unwrap_or(self.shared.tray_hwnd);
+        normalize_dpi(unsafe { GetDpiForWindow(hwnd) })
     }
 }
 
@@ -1359,93 +1299,6 @@ fn release_shared(hwnd: HWND) {
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         drop(Rc::from_raw(ptr));
-    }
-}
-
-fn tip_strong(hwnd: HWND) -> Option<Rc<RefCell<TipState>>> {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<TipState> };
-    if ptr.is_null() {
-        return None;
-    }
-    unsafe {
-        Rc::increment_strong_count(ptr);
-        Some(Rc::from_raw(ptr))
-    }
-}
-
-fn release_tip(hwnd: HWND) {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<TipState> };
-    if ptr.is_null() {
-        return;
-    }
-    unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        drop(Rc::from_raw(ptr));
-    }
-}
-
-unsafe extern "system" fn tip_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let Some(state) = tip_strong(hwnd) else {
-        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-    };
-    match msg {
-        WM_PAINT => {
-            // 先克隆快照再绘制，不在 Win32 调用期间持有借用。
-            let snapshot = state.borrow().clone();
-            unsafe { paint_tip(hwnd, &snapshot) };
-            0
-        }
-        WM_ERASEBKGND => 1,
-        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
-        WM_CLOSE => 0,
-        WM_DESTROY => {
-            release_tip(hwnd);
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
-}
-
-unsafe fn paint_tip(hwnd: HWND, state: &TipState) {
-    let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
-    let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-    if hdc.is_null() {
-        return;
-    }
-    let mut client: RECT = unsafe { std::mem::zeroed() };
-    unsafe { GetClientRect(hwnd, &mut client) };
-    let rect = Rect::new(0, 0, client.right, client.bottom);
-    let dpi = normalize_dpi(state.dpi);
-    let pad = scale(TIP_PAD_DIP, dpi);
-    let line_height = scale(TIP_LINE_DIP, dpi);
-    let radius = scale(TIP_RADIUS_DIP, dpi);
-    unsafe {
-        fill_solid(hdc, rect, KEY_COLOR);
-        fill_round(hdc, rect, radius, CARD_BG, CARD_BORDER);
-        let font = create_font(scale(TEXT_FONT_DIP, dpi), 400);
-        if !font.is_null() {
-            for (index, line) in state.lines.iter().enumerate() {
-                let top = rect.top + pad + line_height * index as i32;
-                let line_rect =
-                    Rect::new(rect.left + pad, top, rect.right - pad, top + line_height);
-                let color = if index == 0 { TEXT_BRIGHT } else { TEXT_MUTED };
-                draw_text(
-                    hdc,
-                    font,
-                    line_rect,
-                    line,
-                    color,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-                );
-            }
-            DeleteObject(font);
-        }
-        EndPaint(hwnd, &ps);
     }
 }
 
@@ -1507,7 +1360,34 @@ fn anchor_rect(state: &State, target: &Target) -> Rect {
     }
 }
 
+// Also refresh a stationary pointer's tooltip when the service or reading changes.
+fn show_ring_tooltip(
+    shared: &Shared,
+    hwnd: HWND,
+    panel: &Panel,
+    dpi: u32,
+    screen: Rect,
+    bar: Rect,
+) {
+    let Some(anchor) = embedded::bounds(hwnd).filter(|r| screen.contains(*r)) else {
+        if let Some(tooltip) = shared.existing_tip() {
+            tooltip.hide();
+        }
+        return;
+    };
+    let Some(tooltip) = shared.hover_tip() else {
+        return;
+    };
+    // Anchor above the full taskbar band, not the smaller 24 DIP icon.
+    let anchor = Rect::new(anchor.left, bar.top, anchor.right, bar.bottom);
+    tooltip.show(anchor, interact::ring_tip(panel), dpi, screen);
+}
+
 unsafe fn handle_mouse_move(hwnd: HWND, shared: &Shared, lparam: LPARAM) {
+    let ball = shared.state.borrow().mode == SummaryMode::Ball;
+    if ball && shared.state.borrow().inside {
+        return;
+    }
     // 要求离开通知，悬停提示在光标移出后消失。
     let mut track = TRACKMOUSEEVENT {
         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1515,7 +1395,16 @@ unsafe fn handle_mouse_move(hwnd: HWND, shared: &Shared, lparam: LPARAM) {
         hwndTrack: hwnd,
         dwHoverTime: 0,
     };
-    unsafe { TrackMouseEvent(&mut track) };
+    let tracked = unsafe { TrackMouseEvent(&mut track) };
+    if ball {
+        // A single entry refresh picks up the latest panel and paints both
+        // the hover and tooltip. Moving inside the same HWND needs no copy.
+        if tracked != 0 {
+            shared.state.borrow_mut().inside = true;
+            post_request(shared.tray_hwnd, &shared.requests, Request::Relayout);
+        }
+        return;
+    }
     let (x, y) = point_from(lparam);
     let (target, anchor, panel, summary, dpi, screen) = {
         let state = shared.state.borrow();
@@ -1534,20 +1423,21 @@ unsafe fn handle_mouse_move(hwnd: HWND, shared: &Shared, lparam: LPARAM) {
             state.screen,
         )
     };
-    let (was_inside, mode) = {
+    let (was_inside, mode, cancelled_fade) = {
         let mut state = shared.state.borrow_mut();
         let was_inside = state.inside;
         state.inside = true;
-        if state.fading_out {
+        let cancelled_fade = state.fading_out;
+        if cancelled_fade {
             state.fading_out = false;
             state.fade_start = None;
-            unsafe {
-                InvalidateRect(hwnd, null(), 0);
-            }
         }
         state.hover = (target != Target::None).then(|| target.clone());
-        (was_inside, state.mode)
+        (was_inside, state.mode, cancelled_fade)
     };
+    if cancelled_fade {
+        present_legacy(hwnd, shared);
+    }
     if !was_inside && mode == SummaryMode::Carousel {
         post_request(
             shared.tray_hwnd,
@@ -1555,16 +1445,17 @@ unsafe fn handle_mouse_move(hwnd: HWND, shared: &Shared, lparam: LPARAM) {
             Request::Action(crate::Action::CarouselPause(true)),
         );
     }
-    let Some(tooltip) = shared.tooltip.as_ref() else {
-        return;
-    };
     if target == Target::None {
-        tooltip.hide();
+        if let Some(tooltip) = shared.existing_tip() {
+            tooltip.hide();
+        }
         return;
     }
-    let rows = interact::target_rows(&panel, &summary, &target);
-    let title = interact::target_title(&panel, &summary, &target);
-    let lines = interact::tooltip_lines(&panel, &title, &rows);
+    let Some(tooltip) = shared.hover_tip() else {
+        return;
+    };
+    let rows = interact::hover_rows(&panel, &summary, &target);
+    let lines = interact::tooltip_lines(&panel, &rows);
     tooltip.show(anchor, lines, dpi, screen);
 }
 
@@ -1572,11 +1463,15 @@ unsafe fn handle_mouse_move(hwnd: HWND, shared: &Shared, lparam: LPARAM) {
 fn clear_hover(shared: &Shared) {
     let mode = {
         let mut state = shared.state.borrow_mut();
+        if state.mode == SummaryMode::Ball && !state.inside {
+            return;
+        }
         state.inside = false;
+        state.tip_dismissed = false;
         state.hover = None;
         state.mode
     };
-    if let Some(tooltip) = shared.tooltip.as_ref() {
+    if let Some(tooltip) = shared.existing_tip() {
         tooltip.hide();
     }
     if mode == SummaryMode::Carousel {
@@ -1850,12 +1745,6 @@ unsafe extern "system" fn wnd_proc(
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
     match msg {
-        WM_PAINT => {
-            // 先克隆快照再绘制，不在 Win32 调用期间持有借用。
-            let snapshot = shared.state.borrow().clone();
-            unsafe { paint(hwnd, &snapshot) };
-            0
-        }
         WM_ERASEBKGND => 1,
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_MOUSEMOVE => {
@@ -1883,6 +1772,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_LBUTTONUP | WM_RBUTTONUP if shared.state.borrow().mode == SummaryMode::Ball => {
+            shared.dismiss_tip();
             unsafe {
                 PostMessageW(
                     shared.tray_hwnd,
@@ -1899,10 +1789,12 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_LBUTTONUP => {
+            shared.dismiss_tip();
             unsafe { handle_left_up(&shared, lparam) };
             0
         }
         WM_RBUTTONUP => {
+            shared.dismiss_tip();
             unsafe { handle_right_click(hwnd, &shared, lparam) };
             0
         }
@@ -1926,9 +1818,7 @@ unsafe extern "system" fn wnd_proc(
                     post_request(shared.tray_hwnd, &shared.requests, Request::Relayout);
                 }
             }
-            unsafe {
-                InvalidateRect(hwnd, null(), 0);
-            }
+            present_legacy(hwnd, &shared);
             0
         }
         // 忽略关闭请求，避免摘要窗被外部关闭后永久消失。
@@ -1941,20 +1831,45 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-unsafe fn paint(hwnd: HWND, state: &State) {
-    let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
-    let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-    if hdc.is_null() {
-        return;
-    }
+fn present_legacy(hwnd: HWND, shared: &Shared) -> bool {
+    // Do not hold the RefCell borrow across a re-entrant window update.
+    let state = shared.state.borrow().clone();
     let Some(layout) = state.layout.as_ref() else {
-        unsafe { EndPaint(hwnd, &ps) };
-        return;
+        return false;
     };
     if state.mode == SummaryMode::Ball {
-        unsafe { EndPaint(hwnd, &ps) };
-        return;
+        return false;
     }
+    let dots = state.mode == SummaryMode::DotMatrix || is_quiet_dot(&state.summary, state.mode);
+    crate::character_window::present_gdi(
+        hwnd,
+        layout.window.width(),
+        layout.window.height(),
+        |hdc| unsafe { draw_legacy(hdc, &state, layout) },
+        |pixels| finish_legacy_pixels(pixels, layout, dots),
+    )
+}
+
+fn finish_legacy_pixels(pixels: &mut [u8], layout: &Layout, dots: bool) {
+    // Windows skips alpha-zero pixels before dispatching any mouse messages.
+    // Match hit_test inside the 24 DIP cards, without painting a visible background.
+    let width = layout.window.width() as usize;
+    for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let [b, g, r, _] = *pixel;
+        if rgb(r.into(), g.into(), b.into()) == KEY_COLOR {
+            let target = dots
+                && matches!(
+                    hit_test(layout, (i % width) as i32, (i / width) as i32),
+                    Hit::Cell(_)
+                );
+            *pixel = [0, 0, 0, u8::from(target)];
+        } else {
+            pixel[3] = 255;
+        }
+    }
+}
+
+unsafe fn draw_legacy(hdc: HDC, state: &State, layout: &Layout) {
     let origin = layout.window;
     let client = Rect::new(0, 0, origin.width(), origin.height());
     let dpi = state.dpi;
@@ -2098,7 +2013,6 @@ unsafe fn paint(hwnd: HWND, state: &State) {
         if !mark_font.is_null() {
             DeleteObject(mark_font);
         }
-        EndPaint(hwnd, &ps);
     }
 }
 
@@ -2274,35 +2188,15 @@ mod tests {
     }
 
     #[test]
-    fn quota_orb_respects_work_area_and_scaled_hit_targets() {
+    fn ball_never_uses_work_area_layout() {
         let s = summary(vec![cell("DS", "45%", Some(45), Tone::Green)], 0);
-        for dpi in [96, 120, 144, 192] {
-            for edge in [Edge::Bottom, Edge::Left, Edge::Right, Edge::Top] {
-                let l = layout_for_mode(
-                    &s,
-                    SummaryMode::Ball,
-                    dpi,
-                    monitor(),
-                    monitor(),
-                    edge,
-                    TASKBAR,
-                )
-                .unwrap();
-                assert_eq!(l.window.width(), scale(36, dpi));
-                assert_eq!(hit_test(&l, 10, 10), Hit::Cell(0));
-                assert!(monitor().contains(l.window));
-                if edge == Edge::Bottom {
-                    assert!(l.window.bottom <= monitor().bottom - TASKBAR)
-                }
-            }
-        }
         assert!(
             layout_for_mode(
                 &s,
                 SummaryMode::Ball,
                 96,
                 monitor(),
-                Rect::new(0, 0, 10, 10),
+                monitor(),
                 Edge::Bottom,
                 TASKBAR
             )
@@ -2597,6 +2491,58 @@ mod tests {
     }
 
     #[test]
+    fn popup_clears_the_whole_auto_hide_band_at_every_position() {
+        let monitor = Rect::new(0, 0, 2560, 1440);
+        let expected = Rect::new(0, 0, 2560, 1368);
+        for top in [1368, 1392, 1438, 1440] {
+            let bar = Rect::new(0, top, 2560, top + 72);
+            for work in [monitor, expected] {
+                let area = available_for_popup(MonitorInfo { monitor, work }, Some(bar));
+                assert_eq!(area, expected);
+                assert_eq!(area.bottom - 8, 1360);
+            }
+        }
+        let work = Rect::new(7, 6, 2520, 1320);
+        for bar in [
+            None,
+            Some(Rect::default()),
+            Some(monitor),
+            Some(Rect::new(0, 1368, 2560, 1440)),
+            Some(Rect::new(2560, 1368, 5120, 1440)),
+        ] {
+            assert_eq!(
+                available_for_popup(MonitorInfo { monitor, work }, bar),
+                work
+            );
+        }
+    }
+
+    #[test]
+    fn popup_respects_other_taskbar_edges_and_monitor_offsets() {
+        let monitor = Rect::new(-100, 50, 1820, 1130);
+        let m = MonitorInfo {
+            monitor,
+            work: monitor,
+        };
+        for (bar, expected) in [
+            (
+                Rect::new(-100, 3, 1820, 51),
+                Rect::new(-100, 98, 1820, 1130),
+            ),
+            (
+                Rect::new(-148, 50, -100, 1130),
+                Rect::new(-52, 50, 1820, 1130),
+            ),
+            (
+                Rect::new(1818, 50, 1866, 1130),
+                Rect::new(-100, 50, 1772, 1130),
+            ),
+        ] {
+            assert_eq!(available_for_popup(m, Some(bar)), expected);
+        }
+    }
+
+    #[test]
     fn auto_hide_bottom_taskbar_reserves_expanded_band_on_primary_edge() {
         // 实机数据：自动隐藏时工作区等于整屏，任务栏矩形保留完整展开厚度。
         let screen = Rect::new(0, 0, 1707, 960);
@@ -2686,6 +2632,19 @@ mod tests {
         assert!(layout(&s, 96, screen, screen, Edge::Bottom, 0).is_none());
         // 工作区被压缩到放不下摘要时不强行显示。
         assert!(layout(&s, 96, screen, Rect::new(0, 0, 1707, 30), Edge::Bottom, 48).is_none());
+    }
+
+    #[test]
+    fn empty_ball_keeps_brand_entry_only_while_enabled() {
+        let mut s = summary(vec![], 0);
+        assert!(show_entry(&s, SummaryMode::Ball));
+        assert!(!show_entry(&s, SummaryMode::Smart));
+        s.visible = false;
+        assert!(!show_entry(&s, SummaryMode::Ball));
+        s.cells.push(cell("DS", "45%", Some(45), Tone::Green));
+        assert!(!show_entry(&s, SummaryMode::Ball));
+        s.visible = true;
+        assert!(show_entry(&s, SummaryMode::Ball));
     }
 
     #[test]
@@ -2803,44 +2762,37 @@ mod tests {
     }
 
     #[test]
-    fn tooltip_size_scales_with_dpi_and_stays_near_card() {
-        let lines: Vec<String> = vec![
-            "DS · 45%".to_owned(),
-            "DS 个人 · ID 1".to_owned(),
-            "  窗口 45% · 重置 2 小时".to_owned(),
-        ];
-        let (width, height) = tooltip_layout(&lines, 96);
-        assert!((TIP_MIN_WIDTH_DIP..=TIP_MAX_WIDTH_DIP).contains(&width));
-        assert_eq!(height, TIP_PAD_DIP * 2 + TIP_LINE_DIP * 3);
-        let (wide_w, wide_h) = tooltip_layout(&lines, 144);
-        assert_eq!(wide_w, scale(width, 144));
-        assert_eq!(wide_h, scale(height, 144));
-        // 超长行不会把提示撑出屏幕宽度上限。
-        let long = vec!["很长".repeat(80)];
-        assert_eq!(tooltip_layout(&long, 96).0, TIP_MAX_WIDTH_DIP);
-        // 空行列表仍有最小尺寸，不会出现负宽高。
-        let (empty_w, empty_h) = tooltip_layout(&[], 96);
-        assert_eq!(empty_w, TIP_MIN_WIDTH_DIP);
-        assert_eq!(empty_h, TIP_PAD_DIP * 2);
-
-        let screen = monitor();
-        let anchor = Rect::new(900, 1000, 978, 1030);
-        let size = (200, 60);
-        let placed = tooltip_position(anchor, size, screen);
-        // 优先贴在卡片上方并水平居中。
-        assert_eq!(placed.bottom, anchor.top - scale(TIP_GAP_DIP, 96));
-        assert_eq!(placed.width(), 200);
-        assert_eq!(placed.left, anchor.left + (anchor.width() - 200) / 2);
-        assert!(screen.contains(placed));
-        // 上方放不下时改到下方。
-        let top_anchor = Rect::new(900, 2, 978, 32);
-        let below = tooltip_position(top_anchor, size, screen);
-        assert_eq!(below.top, top_anchor.bottom + scale(TIP_GAP_DIP, 96));
-        // 贴近左右边缘时夹在屏幕内。
-        let edge = Rect::new(1900, 1000, 1978, 1030);
-        let clamped = tooltip_position(edge, size, screen);
-        assert!(screen.contains(clamped));
-        assert_eq!(clamped.right, screen.right);
+    fn legacy_alpha_keeps_dot_centers_clickable_and_gaps_transparent() {
+        let dots = summary(
+            vec![
+                cell("DS", "", None, Tone::Gray),
+                cell("CX", "", Some(40), Tone::Gray),
+            ],
+            0,
+        );
+        let quiet = summary(vec![cell(QUIET_DOT_MARK, "", None, Tone::Gray)], 0);
+        for (mode, data) in [
+            (SummaryMode::Quiet, &quiet),
+            (SummaryMode::DotMatrix, &dots),
+        ] {
+            for dpi in [96, 120, 144, 168, 192] {
+                for edge in [Edge::Bottom, Edge::Left] {
+                    let layout =
+                        layout_for_mode(data, mode, dpi, monitor(), work(), edge, TASKBAR).unwrap();
+                    let w = layout.window.width() as usize;
+                    let h = layout.window.height() as usize;
+                    let mut pixels = [0, 255, 0, 0].repeat(w * h);
+                    finish_legacy_pixels(&mut pixels, &layout, true);
+                    for (i, &px) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                        let hit = hit_test(&layout, (i % w) as i32, (i / w) as i32);
+                        assert_eq!(px, [0, 0, 0, u8::from(hit != Hit::None)]);
+                    }
+                    let mut ordinary = [0, 255, 0, 0, 42, 70, 99, 0];
+                    finish_legacy_pixels(&mut ordinary, &layout, false);
+                    assert_eq!(ordinary, [0, 0, 0, 0, 42, 70, 99, 255]);
+                }
+            }
+        }
     }
 
     #[test]
@@ -2981,7 +2933,7 @@ mod tests {
         assert_eq!(fade_progress(80, 160), 0.5);
         assert_eq!(fade_progress(200, 160), 1.0);
         assert_eq!(fade_progress(100, 0), 1.0);
-        let from = rgb(31, 33, 48);
+        let from = rgb(17, 24, 39);
         let to = rgb(70, 212, 138);
         assert_eq!(blend_color(from, to, 0.0), from);
         assert_eq!(blend_color(from, to, 1.0), to);

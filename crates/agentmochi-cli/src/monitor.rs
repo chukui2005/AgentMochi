@@ -757,7 +757,7 @@ impl MonitorService {
     }
 
     /// 轻量摘要后台：只读本地配置、缓存快照与偏好，不联网、不读取凭据。
-    fn spawn_summary(&mut self) {
+    fn spawn_summary(&mut self, ready: Box<dyn FnOnce() + Send>) {
         if self.summary_handle.is_some() {
             return;
         }
@@ -776,6 +776,7 @@ impl MonitorService {
         self.summary_handle = Some(std::thread::spawn(move || {
             let _ = crate::settings::cleanup_history(&root, crate::quota::now_unix());
             let mut clock = CarouselClock::new();
+            let mut first = Some(ready);
             loop {
                 let text = match notice.lock() {
                     Ok(guard) => guard.clone(),
@@ -814,6 +815,12 @@ impl MonitorService {
                 match panel.write() {
                     Ok(mut slot) => *slot = next,
                     Err(poisoned) => *poisoned.into_inner() = next,
+                }
+                // Publish both snapshots and release their locks before waking the tray.
+                if let Some(signal) = first.take()
+                    && !stop.load(Ordering::SeqCst)
+                {
+                    signal();
                 }
                 match wake_rx.recv_timeout(SUMMARY_REFRESH) {
                     Ok(()) | Err(RecvTimeoutError::Timeout) => {}
@@ -943,11 +950,8 @@ impl MonitorService {
                     .map(|http| Arc::new(SharedTransport(Arc::new(http)))),
             };
             while !stop.load(Ordering::SeqCst) {
-                let action = match rx.recv_timeout(Duration::from_millis(200)) {
-                    Ok(action) => action,
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => break,
-                };
+                // stop() drops the sole sender, waking this thread without idle polling.
+                let Ok(action) = rx.recv() else { break };
                 let message = match action {
                     Action::Refresh(account) => {
                         let message = if stop.load(Ordering::SeqCst) {
@@ -993,11 +997,8 @@ impl MonitorService {
         self.settings_done = Some(done_rx);
         self.settings_handle = Some(std::thread::spawn(move || {
             while !stop.load(Ordering::SeqCst) {
-                let action = match rx.recv_timeout(Duration::from_millis(200)) {
-                    Ok(action) => action,
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => break,
-                };
+                // stop() drops the sole sender, waking this thread without idle polling.
+                let Ok(action) = rx.recv() else { break };
                 let message = apply_setting(&root, action);
                 publish_notice(&notice, wake.as_ref(), message);
             }
@@ -1238,6 +1239,33 @@ fn apply_setting(root: &Path, action: Action) -> String {
 }
 
 impl agentmochi_windows::TrayBackground for MonitorService {
+    fn session_reading(&self, reading: &str) {
+        if crate::summary::accept_session(&self.root, reading, crate::quota::now_unix()) {
+            self.accounts_changed();
+        }
+    }
+    fn accounts_changed(&self) {
+        if let Some(tx) = &self.summary_wake {
+            let _ = tx.send(());
+        }
+    }
+    fn account_creator(&self) -> Option<agentmochi_windows::AccountCreator> {
+        let root = self.root.clone();
+        let wake = self.summary_wake.clone();
+        Some(Arc::new(move |provider, alias, mut key| {
+            let account = crate::accounts::add_from_panel(
+                &root,
+                provider,
+                alias.trim(),
+                std::mem::take(&mut *key),
+            )
+            .ok()?;
+            if let Some(tx) = &wake {
+                let _ = tx.send(());
+            }
+            Some(account.id)
+        }))
+    }
     fn dashboard_loader(&self) -> Option<agentmochi_ui::Loader> {
         let root = self.root.clone();
         let panel = Arc::clone(&self.panel);
@@ -1254,7 +1282,11 @@ impl agentmochi_windows::TrayBackground for MonitorService {
         }))
     }
     fn start(&mut self) {
-        self.spawn_summary();
+        self.start_with_first_panel(Box::new(|| {}));
+    }
+
+    fn start_with_first_panel(&mut self, ready: Box<dyn FnOnce() + Send>) {
+        self.spawn_summary(ready);
         self.spawn();
         self.spawn_actions();
         self.spawn_settings();
@@ -1403,5 +1435,26 @@ fn push_events(slot: &Mutex<Vec<UiEvent>>, events: Vec<UiEvent>) {
     match slot.lock() {
         Ok(mut queue) => queue.extend(events),
         Err(poisoned) => poisoned.into_inner().extend(events),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentmochi_windows::TrayBackground;
+
+    #[test]
+    fn stopping_suppresses_late_first_panel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut service = MonitorService::new(tmp.path().join("AgentMochi"));
+        // Reproduce shutdown winning the race with the first local read.
+        service.summary_stop.store(true, Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        service.spawn_summary(Box::new(move || tx.send(()).unwrap()));
+        service.stop();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)),
+            Err(RecvTimeoutError::Disconnected)
+        );
     }
 }

@@ -1,0 +1,428 @@
+use super::*;
+use crate::surface::Surface;
+
+const AT: i64 = 1_790_000_000;
+
+#[derive(Default)]
+struct Trace(Vec<(Bounds, String)>);
+impl Paint for Trace {
+    fn tint(&mut self, _: Bounds, _: f32, _: u32, _: f32) {}
+    fn line(&mut self, _: Point, _: Point, _: f32, _: u32) {}
+    fn text(&mut self, b: Bounds, label: &str, _: f32, _: u32, _: i8, _: bool) {
+        assert!(
+            b[2] > 0. && b[3] > 0.,
+            "non-positive text bounds {b:?} for {label}"
+        );
+        self.0.push((b, label.to_owned()));
+    }
+    fn width(&mut self, label: &str, size: f32, _: bool) -> f32 {
+        label
+            .chars()
+            .map(|v| if v.is_ascii() { size * 0.55 } else { size })
+            .sum()
+    }
+    fn mark(&mut self, _: Bounds, _: &'static str) {}
+    fn area(&mut self, _: &[Point], _: f32, _: f32) {}
+}
+fn frame(view: &mut View, board: &Board) -> (Action, Trace) {
+    let action = view.update(Some(board));
+    let mut trace = Trace::default();
+    view.draw(&mut trace, Some(board), AT, false);
+    for (i, &(bounds, hit)) in view.controls.iter().enumerate() {
+        let [x, y, w, h] = bounds;
+        assert!(
+            x >= 0. && y >= 0. && x + w <= 440. && y + h <= board.height(),
+            "{hit:?} bounds {bounds:?}"
+        );
+        for &([a, b, u, v], other) in &view.controls[..i] {
+            assert!(
+                x >= a + u || y >= b + v || x + w <= a || y + h <= b,
+                "{hit:?} overlaps {other:?}"
+            );
+            assert_ne!(hit, other, "ambiguous focus");
+        }
+    }
+    (action, trace)
+}
+fn click(v: &mut View, p: Point) {
+    v.mouse(true, p);
+    v.mouse(false, p);
+}
+fn quotas(n: usize) -> Board {
+    let series = (0..n)
+        .map(|i| Series {
+            key: i.to_string(),
+            label: format!("{} h", i + 1),
+            unit: "%".into(),
+            value: Some("50".into()),
+            reset: Some(AT + (n - i) as i64 * 300),
+            points: vec![(AT - 2000, 90.), (AT - 1940, 82.), (AT, 50.)],
+            ..Default::default()
+        })
+        .collect();
+    Board {
+        entries: vec![Entry {
+            id: 42,
+            alias: "Work".into(),
+            provider: "Codex",
+            mark: "CX",
+            series,
+            ..Default::default()
+        }],
+    }
+}
+
+#[test]
+fn compact_software_actions_follow_visible_focus() {
+    for en in [true, false] {
+        for data in [Board::default(), quotas(0)] {
+            let expected = prompt(data.entries.first(), en).action;
+            let h = data.height() as usize;
+            let mut v = View::new(None, en);
+            let mut s = Surface::default();
+            let mut draw = |v: &mut View| {
+                let action = v.update(Some(&data));
+                v.software(&mut s, Some(&data), AT, [440, h], 1., |_| None);
+                action
+            };
+            draw(&mut v);
+            for _ in 0..3 {
+                v.key(Key::Tab, false);
+                draw(&mut v);
+            }
+            v.key(Key::Enter, false);
+            assert_eq!(draw(&mut v), expected);
+            assert_eq!(draw(&mut v), Action::None);
+        }
+    }
+}
+
+#[test]
+fn software_dashboard_keyboard_opens_settings() {
+    let data = Board::default();
+    let mut v = View::new(None, false);
+    frame(&mut v, &data);
+    for shift in [false, false, true] {
+        v.key(Key::Tab, shift);
+        frame(&mut v, &data);
+    }
+    v.key(Key::Enter, false);
+    assert_eq!(frame(&mut v, &data).0, Action::Settings);
+}
+
+#[test]
+fn compact_hover_only_repaints_on_control_changes() {
+    let mut v = View::new(None, false);
+    frame(&mut v, &Board::default());
+    assert!(!v.move_pointer([10., 110.]));
+    assert!(v.move_pointer([60., 170.]));
+    assert!(!v.move_pointer([80., 170.]));
+    assert!(v.move_pointer([180., 170.]));
+    assert!(!v.move_pointer([182., 170.]));
+    assert!(!v.move_pointer([140., 351.])); // no plot on an empty board
+    assert_eq!(v.controls.len(), 3);
+    let board = quotas(2);
+    frame(&mut v, &board);
+    v.leave();
+    assert!(v.move_pointer([140., 351.]));
+    assert!(!v.move_pointer([150., 351.]));
+    assert!(v.move_pointer([350., 351.]));
+    assert!(v.move_pointer([350., 423.]));
+    assert!(!v.move_pointer([370., 423.]));
+}
+
+#[test]
+fn stable_hit_boxes_and_no_invisible_click_target() {
+    let mut v = View::new(None, false);
+    let b = quotas(3);
+    frame(&mut v, &b);
+    let before = v.controls.clone();
+    assert!(v.move_pointer([330., 226.]));
+    frame(&mut v, &b);
+    assert_eq!(v.controls, before);
+    for pos in [
+        [57., 286.],
+        [332., 286.],
+        [411., 286.],
+        [320., 470.],
+        [185., 490.],
+    ] {
+        click(&mut v, pos);
+        assert_eq!(frame(&mut v, &b).0, Action::None);
+        assert_eq!(v.metric, 0);
+    }
+    v.mouse(true, [52., 223.]);
+    v.mouse(false, [52., 177.]);
+    frame(&mut v, &b);
+    assert_eq!(v.metric, 0);
+    click(&mut v, [370., 286.]);
+    frame(&mut v, &b);
+    assert_eq!(v.metric, 1);
+    click(&mut v, [370., 286.]);
+    frame(&mut v, &b);
+    assert_eq!(v.metric, 2);
+    click(&mut v, [370., 286.]);
+    frame(&mut v, &b);
+    assert_eq!(v.metric, 0);
+    click(&mut v, [360., 490.]);
+    assert_eq!(frame(&mut v, &b).0, Action::Details(42));
+}
+
+#[test]
+fn keyboard_plot_and_pointer_inspect_the_same_raw_values() {
+    let b = quotas(2);
+    let mut v = View::new(None, false);
+    frame(&mut v, &b);
+    for _ in 0..v.controls.len() {
+        v.key(Key::Tab, false);
+        if v.focus == Some(Hit::Plot) {
+            break;
+        }
+    }
+    assert_eq!(v.focus, Some(Hit::Plot));
+    for (key, value) in [
+        (Key::Home, 90),
+        (Key::ArrowRight, 82),
+        (Key::End, 50),
+        (Key::ArrowLeft, 82),
+    ] {
+        v.key(key, false);
+        let (_, t) = frame(&mut v, &b);
+        assert!(
+            t.0.iter()
+                .any(|(_, label)| label.ends_with(&format!("   {value}%")))
+        );
+    }
+    let (_, keyboard) = frame(&mut v, &b);
+    v.key(Key::Tab, false);
+    v.move_pointer([118., 367.]);
+    let (_, mouse) = frame(&mut v, &b);
+    assert_eq!(keyboard.0, mouse.0);
+    v.leave();
+    let (_, normal) = frame(&mut v, &b);
+    assert!(normal.0.iter().any(|(_, s)| s == "1 小时剩余趋势"));
+}
+
+#[test]
+fn reset_pages_open_the_exact_account_and_metric() {
+    let mut b = quotas(12);
+    b.entries.push(Entry {
+        id: 9,
+        provider: "Codex",
+        mark: "CX",
+        alias: "Personal".into(),
+        ..Default::default()
+    });
+    let mut v = View::new(Some(9), true);
+    frame(&mut v, &b);
+    click(&mut v, [245., 24.]);
+    frame(&mut v, &b);
+    for i in [1, 2] {
+        click(&mut v, [399., 492.]);
+        frame(&mut v, &b);
+        assert_eq!(v.page, Some(i));
+    }
+    click(&mut v, [40., 490.]);
+    frame(&mut v, &b);
+    assert_eq!(v.page, Some(1));
+    click(&mut v, [177., 215.]);
+    frame(&mut v, &b);
+    assert_eq!((v.page, v.account, v.metric), (None, Some(42), 6));
+    b.entries[0].series.reverse();
+    frame(&mut v, &b);
+    assert_eq!(v.metric, 5);
+    click(&mut v, [320., 74.]);
+    frame(&mut v, &b);
+    assert_eq!((v.account, v.metric), (Some(9), 0));
+    click(&mut v, [105., 315.]);
+    assert_eq!(frame(&mut v, &b).0, Action::Details(9));
+}
+
+#[test]
+fn no_fake_curve_on_error_or_single_sample() {
+    let mut v = View::new(None, false);
+    for len in 0..=2 {
+        let mut b = quotas(1);
+        b.entries[0].series[0].points.truncate(len);
+        b.entries[0].history_error = len == 2;
+        let (_, t) = frame(&mut v, &b);
+        assert!(!v.controls.iter().any(|(_, hit)| *hit == Hit::Plot));
+        assert!(
+            t.0.iter()
+                .any(|(_, s)| s.contains(["历史记录", "一个读数", "无法读取历史记录"][len]))
+        );
+    }
+}
+
+#[test]
+fn cold_start_adopts_language_and_account_without_discarding_input() {
+    let mut board = quotas(2);
+    board.entries.push(Entry {
+        id: 7,
+        provider: "DeepSeek",
+        mark: "DS",
+        ..Default::default()
+    });
+    for ready_first in [true, false] {
+        let mut v = View::new(None, false);
+        if !ready_first {
+            frame(&mut v, &board);
+        }
+        assert!(v.first_preferences(Some(7), true));
+        let (_, copy) = frame(&mut v, &board);
+        assert_eq!(v.account, Some(7));
+        assert!(copy.0.iter().any(|(_, s)| s == "Settings"));
+        assert!(!v.first_preferences(Some(7), true));
+    }
+    let mut v = View::new(None, false);
+    frame(&mut v, &board);
+    click(&mut v, [174., 217.]);
+    frame(&mut v, &board);
+    assert_eq!(v.metric, 1);
+    assert!(v.first_preferences(Some(7), true));
+    frame(&mut v, &board);
+    assert_eq!((v.account, v.metric, v.en), (Some(42), 1, true));
+}
+
+#[test]
+fn switching_among_visible_tabs_keeps_their_hit_areas() {
+    let mut b = quotas(1);
+    for id in 43..=46 {
+        b.entries.push(Entry {
+            id,
+            provider: "DeepSeek",
+            mark: "DS",
+            alias: format!("Test {id}"),
+            ..Default::default()
+        });
+    }
+    let mut v = View::new(Some(44), false);
+    frame(&mut v, &b);
+    click(&mut v, [408., 73.]);
+    frame(&mut v, &b);
+    assert_eq!((v.account, v.first_tab), (Some(45), 1));
+    let tabs = |v: &View| {
+        v.controls
+            .iter()
+            .filter(|(_, h)| matches!(h, Hit::Tab(_)))
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    let before = tabs(&v);
+    click(&mut v, [116., 73.]);
+    frame(&mut v, &b);
+    assert_eq!(v.account, Some(43));
+    assert_eq!(tabs(&v), before);
+    click(&mut v, [32., 73.]);
+    frame(&mut v, &b);
+    assert_eq!((v.account, v.first_tab), (Some(42), 0));
+    click(&mut v, [32., 73.]);
+    frame(&mut v, &b);
+    assert_eq!((v.account, v.first_tab), (Some(46), 2));
+    assert_eq!(tabs(&v).len(), 3);
+    b.entries.truncate(2);
+    frame(&mut v, &b);
+    assert_eq!((v.account, v.first_tab), (Some(42), 0));
+}
+
+#[test]
+fn steppers_retain_keyboard_focus_while_destinations_change() {
+    let mut b = quotas(12);
+    b.entries.push(Entry {
+        id: 7,
+        provider: "Kimi",
+        ..Default::default()
+    });
+    let mut v = View::new(None, false);
+    frame(&mut v, &b);
+    v.focus = Some(Hit::Next(7));
+    for expected in [7, 42] {
+        v.key(Key::Enter, false);
+        frame(&mut v, &b);
+        assert_eq!(v.account, Some(expected));
+        assert!(matches!(v.focus, Some(Hit::Next(_))));
+    }
+    v.focus = Some(Hit::Cycle(42, 1));
+    for expected in 1..5 {
+        v.key(Key::Space, false);
+        frame(&mut v, &b);
+        assert_eq!(v.metric, expected);
+        assert_eq!(v.focus, Some(Hit::Cycle(42, expected + 1)));
+    }
+    click(&mut v, [245., 24.]);
+    frame(&mut v, &b);
+    v.focus = Some(Hit::Page {
+        target: 1,
+        forward: true,
+    });
+    for expected in [1, 2] {
+        v.key(Key::Enter, false);
+        frame(&mut v, &b);
+        assert_eq!(v.page, Some(expected));
+    }
+    assert_eq!(v.focus, None); // No forward control on the last page.
+}
+
+#[test]
+fn subcent_balances_and_raw_percentages_remain_legible() {
+    let mut series = Series {
+        label: "Balance".into(),
+        unit: "CNY".into(),
+        ..Default::default()
+    };
+    assert_eq!(series.ticks(0.001, 0.003), ["0.001", "0.002", "0.003"]);
+    assert_eq!(series.ticks(12.01, 15.91), ["12.01", "13.96", "15.91"]);
+    assert_eq!(series.ticks(5., 5.), ["5.00", "5.00", "5.00"]);
+    assert_eq!(series.ticks(-0.00000002, 0.)[0], "-2.00e-8");
+    series.unit = "raw %".into();
+    series.label = "Tokens".into();
+    assert_eq!(series.ticks(10., 22.), ["10%", "16%", "22%"]);
+    assert!(!series.trend_title(true).contains("Remaining"));
+    assert!(!series.trend_title(false).contains("剩余"));
+}
+
+#[test]
+fn keyboard_inspection_takes_priority_over_a_stationary_mouse() {
+    let mut v = View::new(None, false);
+    let b = quotas(2);
+    frame(&mut v, &b);
+    click(&mut v, [245., 24.]);
+    frame(&mut v, &b);
+    v.move_pointer([120., 221.]);
+    v.focus = v.hit_at([120., 221.]);
+    v.key(Key::Tab, false);
+    let (_, copy) = frame(&mut v, &b);
+    assert!(copy.0.iter().any(|(_, label)| label == "10 分钟后重置"));
+    assert!(v.move_pointer([120., 220.]));
+    let (_, copy) = frame(&mut v, &b);
+    assert!(copy.0.iter().any(|(_, label)| label == "5 分钟后重置"));
+}
+
+#[test]
+fn quota_labels_distinguish_unlimited_unknown_and_raw_percent() {
+    let mut board = quotas(2);
+    let e = &mut board.entries[0];
+    e.series[0] = Series {
+        label: "premium_interactions".into(),
+        unit: "%".into(),
+        unlimited: true,
+        ..Default::default()
+    };
+    e.series[1] = Series {
+        label: "TokensLimit".into(),
+        unit: "raw %".into(),
+        value: Some("52".into()),
+        ..Default::default()
+    };
+    for (en, expected) in [
+        (false, ["高级请求", "不限", "Token · 原始比例", "52%"]),
+        (true, ["Premium", "Unlimited", "Tokens · Reported %", "52%"]),
+    ] {
+        let mut v = View::new(None, en);
+        let (_, content) = frame(&mut v, &board);
+        for label in expected {
+            assert!(content.0.iter().any(|(_, s)| s == label), "missing {label}");
+        }
+        assert!(!content.0.iter().any(|(_, s)| s == "100%" || s == "0%"));
+    }
+}

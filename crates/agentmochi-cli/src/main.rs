@@ -41,6 +41,7 @@ const USAGE: &str = "AgentMochi • Windows
   agentmochi add-key <account-id>
   agentmochi balance <account-id> [--account]
   agentmochi claude-bridge <account-id>
+  agentmochi tray --codex-once <account-id> --codex-exe <绝对 codex.exe 路径>
   agentmochi quota <account-id> [--codex-exe <绝对 codex.exe 路径>]
   agentmochi refresh [<account-id>] [--codex-exe <绝对 codex.exe 路径>] [--copilot-runtime <绝对 copilot-runtime.exe 路径>]
   agentmochi status --json
@@ -161,8 +162,38 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         .filter(|p| p.is_absolute())
         .ok_or("APPDATA 路径无效")?;
     let root = base.join("AgentMochi");
+    #[cfg(windows)]
+    if args.as_slice() == ["--settings-window"] {
+        use agentmochi_windows::TrayBackground;
+        if io::stdin().is_terminal() || io::stdout().is_terminal() {
+            return Err("请通过 AgentMochi 打开设置。".into());
+        }
+        // This process owns only the form. Never start a second monitor.
+        let creator = monitor::MonitorService::new(root.clone())
+            .account_creator()
+            .ok_or("账号服务不可用")?;
+        agentmochi_windows::run_settings_window(
+            creator,
+            agentmochi_cli::connections::service(root),
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let store = ConfigStore::new(&root);
     match args.as_slice() {
+        ["tray", "--codex-once", id, "--codex-exe", path] => {
+            let id = id.parse::<u64>().map_err(|_| "账号 ID 无效")?;
+            let result = run_codex_quota(
+                &store,
+                id,
+                path,
+                &StdCodexFactory,
+                &confirm_codex,
+                &now_unix,
+            )?;
+            summary::set_session_quota(&root, result)?;
+            agentmochi_windows::run_tray_with(Some(Box::new(monitor::MonitorService::new(root))))?;
+            return Ok(ExitCode::SUCCESS);
+        }
         ["config", "init"] => {
             store.init()?;
             println!("已创建 {}", store.path().display());

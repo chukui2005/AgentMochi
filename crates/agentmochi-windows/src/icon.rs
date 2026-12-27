@@ -1,258 +1,508 @@
-//! Direct2D quota glyphs with a supersampled GDI fallback. Both output premultiplied BGRA.
-use windows_sys::Win32::Foundation::RECT;
-use windows_sys::Win32::Graphics::Gdi::*;
+//! Coverage sampled at subpixel resolution, premultiplied BGRA for both Shell and layered windows.
+use crate::RingStyle;
+use agentmochi_core::summary::{Cell, Tone};
+use agentmochi_ui::palette;
+use std::f32::consts::{PI, TAU};
 pub const ICON_SIZE: usize = 32;
-const N: usize = 128;
 
-// Render the system typeface on black and use its coverage as an alpha mask.
-fn digits(n: u8) -> Vec<u8> {
-    let mut mask = vec![0; N * N];
+#[cfg(not(local_provider_masks))]
+pub(crate) fn logo(_: &str) -> Option<&'static [u8; 9216]> {
+    None
+}
+
+#[cfg(local_provider_masks)]
+// 96 × 96 alpha masks from @lobehub/icons-static-svg 1.107.0. See marks/LICENSE.
+pub(crate) fn logo(mark: &str) -> Option<&'static [u8; 9216]> {
+    Some(match mark {
+        "DS" => include_bytes!("marks/deepseek.alpha"),
+        "CL" => include_bytes!("marks/claude.alpha"),
+        "CX" => include_bytes!("marks/codex.alpha"),
+        "KM" => include_bytes!("marks/kimi.alpha"),
+        "GH" => include_bytes!("marks/githubcopilot.alpha"),
+        "CU" => include_bytes!("marks/cursor.alpha"),
+        "GL" => include_bytes!("marks/zhipu.alpha"),
+        "SF" => include_bytes!("marks/siliconcloud.alpha"),
+        "OR" => include_bytes!("marks/openrouter.alpha"),
+        _ => return None,
+    })
+}
+pub fn preference(name: &str) -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    let mut value = 1u32;
     unsafe {
-        let dc = CreateCompatibleDC(std::ptr::null_mut());
-        if dc.is_null() {
-            return mask;
-        }
-        let mut info = BITMAPINFO::default();
-        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        info.bmiHeader.biWidth = N as i32;
-        info.bmiHeader.biHeight = -(N as i32);
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        let mut ptr = std::ptr::null_mut();
-        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, std::ptr::null_mut(), 0);
-        let font = CreateFontW(
-            if n == 100 { -51 } else { -73 },
-            0,
-            0,
-            0,
-            700,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            ANTIALIASED_QUALITY as u32,
-            0,
-            windows_sys::core::w!("Segoe UI"),
-        );
-        if !bmp.is_null() && !font.is_null() {
-            let prev = SelectObject(dc, bmp);
-            let old = SelectObject(dc, font);
-            PatBlt(dc, 0, 0, 128, 128, BLACKNESS);
-            SetTextColor(dc, 0xffffff);
-            SetBkColor(dc, 0);
-            let mut r = RECT {
-                left: 0,
-                top: -4,
-                right: 128,
-                bottom: 124,
-            };
-            let chars: Vec<_> = n.to_string().encode_utf16().collect();
-            DrawTextW(
-                dc,
-                chars.as_ptr(),
-                chars.len() as i32,
-                &mut r,
-                DT_CENTER | DT_SINGLELINE | DT_VCENTER,
-            );
-            GdiFlush();
-            for (i, a) in mask.iter_mut().enumerate() {
-                *a = *ptr.cast::<u8>().add(4 * i + 1);
-            }
-            SelectObject(dc, old);
-            SelectObject(dc, prev);
-        }
-        DeleteObject(font);
-        DeleteObject(bmp);
-        DeleteDC(dc);
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            windows_sys::core::w!(
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+            ),
+            crate::wide(name).as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut value as *mut u32).cast(),
+            &mut 4,
+        ) == 0
+            && value != 0
     }
-    mask
+}
+pub fn light() -> bool {
+    preference("SystemUsesLightTheme")
+}
+pub fn render_bgra() -> Vec<u8> {
+    ring(None, ICON_SIZE, true)
 }
 
-pub fn render_bgra() -> Vec<u8> {
-    ball(None)
+const TRACK: u32 = 54;
+
+// Endpoint caps are part of the measured sweep. Do not let two caps close
+// the remaining gap at 99%, or turn 0% into a colored dot.
+fn rounded_arc(offset: f32, span: f32, radius: f32, radial: f32, half: f32) -> bool {
+    let start = half / radius;
+    let end = (span - start).max(start);
+    let distance = (offset - offset.clamp(start, end)).abs();
+    radial.hypot(radius * distance) <= half
 }
-fn fallback(cell: Option<&agentmochi_core::summary::Cell>) -> Vec<u8> {
-    use agentmochi_core::summary::Tone;
-    let pct = cell.and_then(|c| c.percent).map(|n| n.min(100));
-    let color = match cell.map(|v| v.tone) {
-        Some(Tone::Red) => [122., 101., 255.],
-        Some(Tone::Yellow) => [95., 194., 255.],
-        Some(Tone::Gray) => [208., 182., 162.],
-        _ => [207., 230., 93.],
-    };
-    let mask = pct.map(digits);
-    let mut sums = vec![0u16; 32 * 32 * 4];
-    for y in 0..N {
-        for x in 0..N {
-            let dx = x as f32 - 63.5;
-            let dy = y as f32 - 63.5;
-            let d = dx.hypot(dy);
-            if d > 63. {
-                continue;
+
+fn coverage(x: f32, y: f32, pct: Option<u8>, width: f32, style: RingStyle) -> u32 {
+    let half = width * 0.5;
+    let radius = 0.48 - half;
+    let radial = (x.hypot(y) - radius).abs();
+    if radial > half {
+        return 0;
+    }
+    let a = y.atan2(x).rem_euclid(TAU);
+    let (offset, span, percent) = match style {
+        RingStyle::Split(parts) => {
+            let upper = y < 0.;
+            let gap = 0.125;
+            let offset = (a - PI).abs() - gap;
+            let span = PI - 2. * gap;
+            if !rounded_arc(offset, span, radius, radial, half) {
+                return 0;
             }
-            let i = 4 * (y / 4 * 32 + x / 4);
-            let ink = [37., 26., 16.];
-            let rgb = if d >= 51. {
-                if pct.is_none_or(|n| {
-                    dx.atan2(-dy).rem_euclid(std::f32::consts::TAU)
-                        < std::f32::consts::TAU * n as f32 / 100.
-                }) {
-                    color
+            (offset, span, parts[usize::from(!upper)].0)
+        }
+        RingStyle::Balance => return 160,
+        RingStyle::Standard => match pct {
+            Some(n) => (a, TAU, n),
+            None => {
+                let d = ((a * 10.).rem_euclid(TAU) - PI).abs();
+                return if radial.hypot((d - 1.15).max(0.) * radius * 0.1) <= half {
+                    160
                 } else {
-                    [112., 93., 77.]
-                }
-            } else if let Some(alpha) = &mask {
-                let a = alpha[y * N + x] as f32 / 255.;
-                ink.map(|v| v * (1. - a) + 255. * a)
-            } else if ((dx.abs() - 10.).powi(2) + (dy.abs() - 4.).max(0.).powi(2)) < 25. {
-                ink
-            } else if d < 31. || (dx.abs() < 31. && (0.0..22.0).contains(&dy)) {
-                color
-            } else {
-                ink
-            };
-            for j in 0..3 {
-                sums[i + j] += rgb[j] as u16;
+                    0
+                };
             }
-            sums[i + 3] += 255;
+        },
+    };
+    if percent == 0 {
+        return 80;
+    }
+    let end = span * f32::from(percent) / 100.;
+    if percent >= 100 || rounded_arc(offset, end, radius, radial, half) {
+        255
+    } else {
+        TRACK
+    }
+}
+
+fn hover_ink(color: u32, light: bool, hovered: bool) -> u32 {
+    if !hovered {
+        return color;
+    }
+    let channel = |shift: u32| {
+        let c = (color >> shift) as u8;
+        let c = if light {
+            c.saturating_sub(12)
+        } else {
+            c.saturating_add(12)
+        };
+        u32::from(c) << shift
+    };
+    channel(0) | channel(8) | channel(16)
+}
+
+// The empty-account icon has its own surface. Use the shared brand geometry
+// directly so even a Direct2D failure cannot turn it into a provider ring.
+fn brand(side: usize, light: bool, hovered: bool) -> Vec<u8> {
+    let mut result = vec![0; side * side * 4];
+    let scale = side as f32 / 32.;
+    for ([x, y, w, h], radius, color) in agentmochi_ui::brand_parts(scale, scale, 30. * scale) {
+        let face = color == palette::TEXT;
+        let ink = if face == light {
+            palette::TEXT
+        } else {
+            palette::CARD
+        };
+        let ink = hover_ink(ink, light, hovered && face);
+        for (i, pixel) in result.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let px = (i % side) as f32 + 0.5;
+            let py = (i / side) as f32 + 0.5;
+            let dx = (px - x - w * 0.5).abs();
+            let dy = ((py - y - h * 0.5).abs() - (h - w) * 0.5).max(0.);
+            let alpha = ((radius + 0.5 - dx.hypot(dy)).clamp(0., 1.) * 255.).round() as u32;
+            for (j, channel) in pixel.iter_mut().enumerate() {
+                let src = if j == 3 { 255 } else { (ink >> (j * 8)) & 255 };
+                *channel = ((src * alpha + u32::from(*channel) * (255 - alpha) + 127) / 255) as u8;
+            }
         }
     }
-    sums.into_iter().map(|v| ((v + 8) / 16) as u8).collect()
+    result
+}
+
+pub fn ring(cell: Option<&Cell>, side: usize, light: bool) -> Vec<u8> {
+    styled(cell, side, light, RingStyle::Standard)
+}
+pub fn styled(cell: Option<&Cell>, side: usize, light: bool, style: RingStyle) -> Vec<u8> {
+    styled_for_hover(cell, side, light, style, false)
+}
+pub(crate) fn styled_for_hover(
+    cell: Option<&Cell>,
+    side: usize,
+    light: bool,
+    style: RingStyle,
+    hovered: bool,
+) -> Vec<u8> {
+    let Some(cell) = cell else {
+        return brand(side, light, hovered);
+    };
+    let mark = cell.mark.as_str();
+    let mask = logo(mark);
+    let (style, pct) = if cell.tone == Tone::Gray {
+        (RingStyle::Standard, None)
+    } else {
+        (style, cell.percent)
+    };
+    let ink = if light {
+        palette::TEXT
+    } else {
+        palette::BACKGROUND
+    };
+    let stroke = |tone| match tone {
+        Tone::Yellow => {
+            if light {
+                0xb15c04
+            } else {
+                0xffbf55
+            }
+        }
+        Tone::Red => {
+            if light {
+                0xd03536
+            } else {
+                0xff6761
+            }
+        }
+        _ => ink,
+    };
+    let center = match mark {
+        "DS" => {
+            if light {
+                0x315ff0
+            } else {
+                0x82b1ff
+            }
+        }
+        "CL" => {
+            if light {
+                0xbd502a
+            } else {
+                0xff996f
+            }
+        }
+        _ => ink,
+    };
+    let mut result = vec![0; side * side * 4];
+    if mask.is_none()
+        && let Ok(p) = crate::native::paint(side as u32, side as u32, side as f32 / 32., |c| {
+            c.text(
+                [5., 4., 22., 23.],
+                mark,
+                if mark.len() == 1 { 14. } else { 11. },
+                center,
+                0,
+                true,
+            )
+        })
+    {
+        result = p
+    }
+    const SS: usize = 6;
+    // A 1.5 DIP stroke in a 24 DIP taskbar slot, with a pixel floor for small icons.
+    let width = (1.5_f32 / 24.).max(1.25 / side as f32);
+    let track_ink = hover_ink(ink, light, hovered);
+    for (i, pixel) in result.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let mut alpha = 0;
+        let tone = match style {
+            RingStyle::Split(parts) => parts[usize::from(i / side >= side / 2)].1,
+            RingStyle::Standard if pct.is_none() => Tone::Gray,
+            _ => cell.tone,
+        };
+        let mut color = hover_ink(stroke(tone), light, hovered);
+        let mut track = 0;
+        for j in 0..SS * SS {
+            let coord =
+                |v: usize, s: usize| (v as f32 + (s as f32 + 0.5) / SS as f32) / side as f32 - 0.5;
+            let x = coord(i % side, j % SS);
+            let y = coord(i / side, j / SS);
+            if x.hypot(y) < 0.35 {
+                if let Some(m) = mask {
+                    let sample = |z: f32| (z * 160. + 48.) as isize;
+                    let (u, v) = (sample(x), sample(y));
+                    if (0..96).contains(&u) && (0..96).contains(&v) {
+                        alpha += m[(v * 96 + u) as usize] as u32;
+                        color = center;
+                    }
+                }
+            } else {
+                let sample = coverage(x, y, pct, width, style);
+                if sample == TRACK {
+                    track += sample
+                }
+                alpha += sample;
+            }
+        }
+        if alpha != 0 {
+            let a = (alpha + 18) / 36;
+            for (j, c) in pixel[..3].iter_mut().enumerate() {
+                let channel = |rgb: u32| (rgb >> (8 * j)) & 255;
+                let value = (channel(color) * (alpha - track) + channel(track_ink) * track) / alpha;
+                *c = (value * a / 255) as u8
+            }
+            pixel[3] = a as u8;
+        }
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(local_provider_masks)]
+    #[test]
+    fn claude_replaces_both_brand_eyes_and_leaves_the_gaps_clear() {
+        let cell = Cell {
+            mark: "CL".into(),
+            text: String::new(),
+            tone: Tone::Green,
+            percent: Some(42),
+        };
+        for side in [16, 24, 30, 36, 48] {
+            for light in [true, false] {
+                let empty = ring(None, side, light);
+                let claude = ring(Some(&cell), side, light);
+                let bgra = if light {
+                    [0x2a, 0x50, 0xbd]
+                } else {
+                    [0x6f, 0x99, 0xff]
+                };
+                let mut clear = 0;
+                let mut ink = 0;
+                for (i, px) in claude.as_chunks::<4>().0.iter().enumerate() {
+                    let x = (i % side) as f32 + 0.5 - side as f32 * 0.5;
+                    let y = (i / side) as f32 + 0.5 - side as f32 * 0.5;
+                    if x.hypot(y) > side as f32 * 0.34 {
+                        continue;
+                    }
+                    assert_eq!(empty[i * 4 + 3], 255);
+                    // Every covered subpixel, including the two former eye
+                    // locations, must be Claude ink on a transparent surface.
+                    for channel in 0..3 {
+                        assert_eq!(
+                            u32::from(px[channel]),
+                            bgra[channel] * u32::from(px[3]) / 255
+                        );
+                    }
+                    clear += usize::from(px[3] == 0);
+                    ink += usize::from(px[3] > 128);
+                }
+                assert!(clear > 0 && ink > 0);
+                assert_eq!(empty, ring(None, side, light));
+            }
+        }
+    }
 
     #[test]
-    fn quota_ball_distinguishes_empty_full_and_unavailable() {
-        use agentmochi_core::summary::{Cell, Tone};
-        let draw = |percent| {
-            ball(Some(&Cell {
-                mark: "CX".into(),
-                text: String::new(),
-                percent,
-                tone: Tone::Green,
-            }))
+    fn hover_is_a_small_color_change_only_and_stale_data_drops_both_arcs() {
+        let mut cell = Cell {
+            mark: "CL".into(),
+            text: String::new(),
+            tone: Tone::Yellow,
+            percent: Some(13),
         };
-        assert_ne!(draw(None), draw(Some(0)));
-        assert_ne!(draw(Some(100)), draw(Some(0)));
-        for n in 0..=100 {
-            let pixels = draw(Some(n));
+        let split = RingStyle::Split([(13, Tone::Yellow), (80, Tone::Green)]);
+        for light in [true, false] {
+            let base = styled(Some(&cell), 36, light, split);
+            let hover = styled_for_hover(Some(&cell), 36, light, split, true);
+            assert_ne!(base, hover);
+            for (i, (a, b)) in base.iter().zip(hover).enumerate() {
+                let x = (i / 4 % 36) as f32 - 17.5;
+                let y = (i / 4 / 36) as f32 - 17.5;
+                if i % 4 == 3 || x.hypot(y) < 14. {
+                    assert_eq!(*a, b);
+                }
+                assert!(a.abs_diff(b) <= 12);
+            }
+        }
+        cell.tone = Tone::Gray;
+        let stale = styled(Some(&cell), 36, true, split);
+        cell.tone = Tone::Green;
+        cell.percent = None;
+        assert_eq!(stale, ring(Some(&cell), 36, true));
+        assert_ne!(stale, styled(Some(&cell), 36, true, RingStyle::Balance));
+    }
+
+    #[test]
+    fn split_windows_keep_their_own_caps_and_endpoint_gaps() {
+        let split = |n| RingStyle::Split([(n, Tone::Green), (0, Tone::Red)]);
+        let at = |angle: f32, n| {
+            let width = 1.5 / 24.;
+            let radius = 0.48 - width * 0.5;
+            coverage(
+                radius * angle.cos(),
+                radius * angle.sin(),
+                None,
+                width,
+                split(n),
+            )
+        };
+        assert_eq!(at(0., 100), 0);
+        assert_eq!(at(PI, 100), 0);
+        assert_eq!(at(PI * 1.5, 0), 80);
+        assert_eq!(at(PI * 1.5, 100), 255);
+        assert_eq!(at(PI * 0.5, 100), 80);
+        assert_eq!(at(TAU - 0.14, 99), TRACK);
+        assert_eq!(at(TAU - 0.14, 100), 255);
+    }
+
+    #[test]
+    fn identity_and_track() {
+        let draw = |mark: &str, tone, percent| {
+            ring(
+                Some(&Cell {
+                    mark: mark.into(),
+                    text: String::new(),
+                    tone,
+                    percent,
+                }),
+                36,
+                true,
+            )
+        };
+        let ds = draw("DS", Tone::Green, Some(25));
+        let red = draw("DS", Tone::Red, Some(25));
+        assert_ne!(ds, red);
+        assert_ne!(ds, draw("OR", Tone::Green, Some(25)));
+        assert_eq!(
+            draw("DS", Tone::Gray, Some(25)),
+            draw("DS", Tone::Green, None)
+        );
+        for i in 0..36 * 36 {
+            if (8..28).contains(&(i % 36)) && (8..28).contains(&(i / 36)) {
+                assert_eq!(ds[i * 4..i * 4 + 4], red[i * 4..i * 4 + 4])
+            }
+        }
+        let mut last = 0;
+        for n in [0, 1, 25, 50, 99, 100] {
+            let p = draw("DS", Tone::Green, Some(n));
+            let opaque = p.as_chunks::<4>().0.iter().filter(|c| c[3] > 210).count();
+            assert!(opaque > last);
+            last = opaque;
             assert!(
-                pixels
-                    .as_chunks::<4>()
+                p.as_chunks::<4>()
                     .0
                     .iter()
-                    .any(|p| p[0] > 235 && p[1] > 235 && p[2] > 235)
+                    .all(|c| c[..3].iter().all(|x| *x <= c[3]))
             );
-            for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
-                if *pixel == [255; 4] {
-                    assert!(
-                        ((i % 32) as f32 - 15.5).hypot((i / 32) as f32 - 15.5) < 13.,
-                        "{n}"
-                    );
-                }
-            }
-            assert_eq!(pixels.len(), 32 * 32 * 4);
-            assert_eq!(pixels[3], 0);
-            assert_eq!(pixel_at(&pixels, 16, 16)[3], 255);
+            assert_eq!(p[3], 0);
         }
     }
-    fn pixel_at(pixels: &[u8], x: usize, y: usize) -> [u8; 4] {
-        let index = (y * ICON_SIZE + x) * 4;
-        [
-            pixels[index],
-            pixels[index + 1],
-            pixels[index + 2],
-            pixels[index + 3],
-        ]
-    }
-
     #[test]
-    fn icon_has_transparent_background_and_opaque_mochi_center() {
-        let pixels = render_bgra();
-        assert_eq!(pixels.len(), ICON_SIZE * ICON_SIZE * 4);
-        for (x, y) in [(0, 0), (31, 0), (0, 31), (31, 31)] {
-            assert_eq!(pixel_at(&pixels, x, y)[3], 0, "corner {x},{y}");
-        }
-        assert_eq!(pixel_at(&pixels, 15, 18)[3], 255);
-        assert!(
-            pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|p| (1..255).contains(&p[3]))
-        );
-        assert_ne!(pixel_at(&pixels, 13, 16), pixel_at(&pixels, 16, 16));
-    }
-}
-pub fn ball(cell: Option<&agentmochi_core::summary::Cell>) -> Vec<u8> {
-    orb(cell, ICON_SIZE as u32).unwrap_or_else(|_| fallback(cell))
-}
-pub(crate) fn orb(
-    cell: Option<&agentmochi_core::summary::Cell>,
-    size: u32,
-) -> windows::core::Result<Vec<u8>> {
-    use agentmochi_core::summary::Tone;
-    let pct = cell.and_then(|c| c.percent).map(|n| n.min(100));
-    let (top, base) = match cell.map(|c| c.tone) {
-        Some(Tone::Red) => (0xee526d, 0xaf1247),
-        Some(Tone::Yellow) => (0xe48a23, 0xa94a09),
-        Some(Tone::Gray) => (0x818da8, 0x48536d),
-        _ => (0x8676fa, 0x4933c7),
-    };
-    crate::native::paint(size, size, size as f32 / 32., |c| {
-        c.gradient([0., 0., 32., 32.], 16., 0xdadfff, top)?;
-        let inner = [1.3, 1.3, 29.4, 29.4];
-        c.gradient(inner, 14.7, 0x465177, 0x1e2545)?;
-        if let Some(n) = pct {
-            let h = 29.4 * n as f32 / 100.;
-            if n > 0 {
-                c.clip([0., 30.7 - h, 32., h], || {
-                    c.gradient(inner, 14.7, top, base)
-                })?;
-            }
-            c.text(
-                [0., -0.7, 32., 32.],
-                n.to_string(),
-                if n == 100 { 14. } else { 20. },
-                0xffffff,
-                0,
-                true,
-            )?;
-        } else {
-            c.gradient(inner, 14.7, top, base)?;
-            for x in [10., 18.] {
-                c.fill([x, 11., 4., 10.], 2., 0xffffff)
-            }
-        }
-        Ok(())
-    })
-}
-#[cfg(test)]
-#[test]
-fn native_levels() {
-    use agentmochi_core::summary::{Cell, Tone};
-    let mut prev = vec![];
-    let mut samples = vec![];
-    for tone in [Tone::Green, Tone::Yellow, Tone::Red, Tone::Gray] {
-        for percent in [None, Some(0), Some(8), Some(50), Some(76), Some(100)] {
-            let cell = Cell {
-                mark: String::new(),
-                text: String::new(),
-                tone,
-                percent,
-            };
-            let p = orb(Some(&cell), 32).unwrap();
-            assert_ne!(prev, p);
-            prev = p.clone();
-            samples.extend(p);
+    #[cfg(not(local_provider_masks))]
+    fn packaged_icons_omit_masks() {
+        for mark in ["DS", "CL", "CX", "KM", "CU", "GH", "GL", "SF", "OR"] {
+            assert!(logo(mark).is_none());
         }
     }
-    if let Some(path) = std::env::var_os("MOCHI_TEST_SWATCHES") {
-        std::fs::write(path, samples).unwrap()
+    #[test]
+    fn swatches() {
+        let Some(dir) = std::env::var_os("MOCHI_RING_PROOFS") else {
+            return;
+        };
+        for size in [16, 20, 22, 24, 28, 30, 32, 33, 36, 44, 48] {
+            for light in [true, false] {
+                // Include the exact two-window fixture that exposed the collision.
+                let mut identities = ring(None, size, light);
+                for (mark, tone, percent, style) in [
+                    (
+                        "CL",
+                        Tone::Green,
+                        Some(42),
+                        RingStyle::Split([(75, Tone::Green), (42, Tone::Green)]),
+                    ),
+                    ("DS", Tone::Green, None, RingStyle::Balance),
+                    ("CX", Tone::Yellow, Some(18), RingStyle::Standard),
+                    ("CL", Tone::Red, Some(5), RingStyle::Standard),
+                    ("CL", Tone::Gray, None, RingStyle::Standard),
+                ] {
+                    let cell = Cell {
+                        mark: mark.into(),
+                        text: String::new(),
+                        percent,
+                        tone,
+                    };
+                    identities.extend(styled(Some(&cell), size, light, style));
+                }
+                std::fs::write(
+                    std::path::Path::new(&dir).join(format!("identity-{size}-{light}")),
+                    identities,
+                )
+                .unwrap();
+                let mut out = vec![];
+                for mark in ["DS", "CL", "CX", "KM", "CU", "GH", "GL", "SF", "OR", "AB"] {
+                    out.extend(ring(
+                        Some(&Cell {
+                            mark: mark.into(),
+                            tone: Tone::Green,
+                            percent: Some(72),
+                            text: String::new(),
+                        }),
+                        size,
+                        light,
+                    ));
+                }
+                for (mark, style, pct) in [
+                    (
+                        "CX",
+                        RingStyle::Split([(76, Tone::Green), (5, Tone::Red)]),
+                        5,
+                    ),
+                    (
+                        "CL",
+                        RingStyle::Split([(14, Tone::Yellow), (86, Tone::Green)]),
+                        14,
+                    ),
+                    ("OR", RingStyle::Standard, 68),
+                    ("DS", RingStyle::Balance, 0),
+                    ("KM", RingStyle::Balance, 0),
+                ] {
+                    out.extend(styled(
+                        Some(&Cell {
+                            mark: mark.into(),
+                            tone: Tone::Green,
+                            percent: (pct > 0).then_some(pct),
+                            text: String::new(),
+                        }),
+                        size,
+                        light,
+                        style,
+                    ));
+                }
+                std::fs::write(
+                    std::path::Path::new(&dir).join(format!("{size}-{light}")),
+                    out,
+                )
+                .unwrap()
+            }
+        }
     }
 }

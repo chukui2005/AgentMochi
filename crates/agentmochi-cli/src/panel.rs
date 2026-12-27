@@ -17,9 +17,10 @@ use agentmochi_core::{
         SummaryInput, SummaryMode, URGENT_MARK, summarize, summarize_with_risk_at_page_lang,
     },
 };
-use agentmochi_windows::{Detail, Panel};
+use agentmochi_windows::{Detail, Panel, RingStyle};
 use std::path::Path;
 
+mod hover;
 use crate::risk::{self, AccountRiskView};
 use crate::{
     cache,
@@ -69,6 +70,86 @@ pub fn build_panel_with_clock(
     build_panel_internal(root, now_unix, notice, settings, None, Some(clock)).0
 }
 
+fn ring_style(local: &LocalAccount, settings: &Settings, now: i64) -> RingStyle {
+    use agentmochi_core::summary::Value;
+    if local.observation.state != DataState::Ok {
+        return RingStyle::Standard;
+    }
+    if matches!(local.account.provider, Provider::Deepseek | Provider::Kimi)
+        && local
+            .observation
+            .values
+            .iter()
+            .any(|v| matches!(v, Value::Amount { .. }))
+    {
+        return RingStyle::Balance;
+    }
+    let mut windows = Vec::new();
+    match &local.data {
+        LocalData::Claude(sample) => {
+            for w in &sample.windows {
+                if w.reset_at_unix.is_none_or(|r| r > now) {
+                    windows.push((w.duration_minutes, w.remaining_percent()));
+                }
+            }
+        }
+        LocalData::Snapshot(s) if local.account.provider == Provider::Codex => {
+            for m in &s.metrics {
+                if let SafeMetric::Cli(CliMetric::Quota {
+                    duration_minutes,
+                    remaining_percent,
+                    expired,
+                    reset_at_unix,
+                    ..
+                }) = m
+                    && *expired != Some(true)
+                    && reset_at_unix.is_none_or(|r| r > now)
+                {
+                    windows.push((*duration_minutes, *remaining_percent));
+                }
+            }
+        }
+        _ => {}
+    }
+    split_style(&mut windows, settings)
+}
+fn split_style(windows: &mut [(Option<u32>, Option<Decimal>)], settings: &Settings) -> RingStyle {
+    use agentmochi_core::summary::{Tone, format_percent};
+    windows.sort_by_key(|w| w.0);
+    let [(Some(a), Some(short)), (Some(b), Some(long))] = *windows else {
+        return RingStyle::Standard;
+    };
+    if a == 0 || a == b {
+        return RingStyle::Standard;
+    }
+    RingStyle::Split([short, long].map(|v| {
+        let tone = if v <= Decimal::from(settings.alerts.emergency_percent) {
+            Tone::Red
+        } else if v <= Decimal::from(settings.alerts.warning_percent) {
+            Tone::Yellow
+        } else {
+            Tone::Green
+        };
+        (format_percent(v).0, tone)
+    }))
+}
+#[test]
+fn split_is_stable_by_duration() {
+    use agentmochi_core::summary::Tone;
+    let settings = Settings::default();
+    let mut pair = [
+        (Some(10080), Some(Decimal::from(4))),
+        (Some(300), Some(Decimal::from(77))),
+    ];
+    assert_eq!(
+        split_style(&mut pair, &settings),
+        RingStyle::Split([(77, Tone::Green), (4, Tone::Red)])
+    );
+    pair[0].0 = Some(10080);
+    assert_eq!(split_style(&mut pair, &settings), RingStyle::Standard);
+    assert_eq!(split_style(&mut pair[..1], &settings), RingStyle::Standard);
+}
+
 fn build_panel_internal(
     root: &Path,
     now_unix: i64,
@@ -80,7 +161,7 @@ fn build_panel_internal(
     let preferences = load_preferences(root);
     let store = ConfigStore::new(root);
     let config = store.load().ok();
-    let locals = config
+    let mut locals = config
         .as_ref()
         .map(|config| local_accounts(root, config, now_unix))
         .unwrap_or_default();
@@ -90,6 +171,9 @@ fn build_panel_internal(
             crate::activity::update_activity(root, config, &locals, &preferences, now_unix)
         })
         .unwrap_or_default();
+    if let Some(cfg) = &config {
+        crate::summary::apply_session(root, &mut locals, now_unix, cfg.refresh_seconds);
+    }
     let risks = config
         .as_ref()
         .map(|config| risk::assess_locals(root, config, &locals, settings, now_unix))
@@ -113,6 +197,21 @@ fn build_panel_internal(
             settings.language,
         );
         ball_account = selected;
+        // Keep the CLI and multi-cell progress palette separate from ring risk.
+        if preferences.mode == SummaryMode::Ball
+            && let Some(cell) = summary.cells.first_mut()
+        {
+            use agentmochi_core::{risk::RiskLevel, summary::Tone};
+            if cell.tone == Tone::Gray {
+                cell.percent = None;
+            } else if let Some(risk) = selected.and_then(|id| overrides.get(&id)) {
+                cell.tone = match risk.level {
+                    RiskLevel::Normal => Tone::Green,
+                    RiskLevel::Warning => Tone::Yellow,
+                    RiskLevel::Emergency | RiskLevel::Exhausted => Tone::Red,
+                };
+            }
+        }
         if explicit_page.is_none()
             && let Some(clock) = clock
         {
@@ -160,6 +259,10 @@ fn build_panel_internal(
         .collect();
     (
         Panel {
+            ring_style: locals
+                .iter()
+                .find(|l| Some(l.account.id) == ball_account)
+                .map_or(RingStyle::Standard, |l| ring_style(l, settings, now_unix)),
             ball_account,
             summary,
             preferences,
@@ -246,18 +349,21 @@ fn detail_for(
     let language = settings.language;
     let confirmation = refresh_confirmation(&local.account);
     let mut lines = Vec::new();
-    lines.push(format!(
-        "{}：{}",
-        localized(language, "状态", "Status"),
-        state_label(local.observation.state, language)
+    lines.push(reading(
+        language,
+        "状态",
+        "Status",
+        state_label(local.observation.state, language),
     ));
     lines.push(match local.observation.last_success_unix {
-        Some(sampled) => format!(
-            "{}：{} {}",
-            localized(language, "采样", "Sampled"),
-            localized(language, "距今", "age"),
-            format_age(now_unix.saturating_sub(sampled), language)
-        ),
+        Some(sampled) => {
+            let age = format_age(now_unix.saturating_sub(sampled), language);
+            if language.is_en() {
+                format!("Sampled: {age} ago")
+            } else {
+                format!("采样：距今 {age}")
+            }
+        }
         None => localized(
             language,
             "采样：暂无成功记录",
@@ -265,16 +371,11 @@ fn detail_for(
         ),
     });
     let is_default = settings.default_account(local.account.provider) == Some(local.account.id);
-    lines.push(localized(
+    lines.push(reading(
         language,
-        &format!(
-            "默认摘要账号：{}（切换查看只改变麻薯查看对象，不改变第三方登录、配置或计费）",
-            if is_default { "是" } else { "否" }
-        ),
-        &format!(
-            "Default summary account: {} (switching view only changes what AgentMochi shows; third-party login, config and billing stay unchanged)",
-            if is_default { "yes" } else { "no" }
-        ),
+        "默认摘要账号",
+        "Default summary account",
+        yes_no(language, is_default),
     ));
     match &local.data {
         LocalData::Claude(sample) => push_claude_lines(&mut lines, sample, now_unix, language),
@@ -287,15 +388,15 @@ fn detail_for(
                     lines.push(
                         localized(
                             language,
-                            "尚无 Claude Code 本地样本；在 statusLine 接入 agentmochi claude-bridge 后可刷新",
+                            "先配置 Claude Code 状态栏桥接，再刷新账号。",
                             "No Claude Code local sample yet; connect agentmochi claude-bridge in statusLine, then refresh",
                         ),
                     );
                 } else {
                     lines.push(localized(
                         language,
-                        "尚无本地快照；确认后可刷新或运行 agentmochi refresh",
-                        "No local snapshot yet; confirm to refresh or run agentmochi refresh",
+                        "点击“刷新账号”并确认，即可查询本次用量。",
+                        "Select Refresh and confirm to check usage once.",
                     ));
                 }
             }
@@ -316,6 +417,7 @@ fn detail_for(
     Detail {
         account: local.account.clone(),
         urgent,
+        hover: hover::summary(local, risk_view, now_unix, language).into(),
         lines,
         confirmation,
     }
@@ -351,52 +453,81 @@ fn money(currency: &str, amount: Decimal) -> String {
 
 fn format_age(seconds: i64, language: Language) -> String {
     let seconds = seconds.max(0);
-    if language.is_en() {
-        if seconds < 60 {
-            return format!("{seconds}s");
-        }
-        if seconds < 3_600 {
-            return format!("{}m", seconds / 60);
-        }
-        if seconds < 86_400 {
-            return format!("{}h", seconds / 3_600);
-        }
-        return format!("{}d", seconds / 86_400);
-    }
-    if seconds < 60 {
-        format!("{seconds} 秒")
-    } else if seconds < 3_600 {
-        let minutes = seconds / 60;
-        let rest = seconds % 60;
-        if rest == 0 {
-            format!("{minutes} 分")
-        } else {
-            format!("{minutes} 分 {rest} 秒")
-        }
-    } else if seconds < 86_400 {
-        let hours = seconds / 3_600;
-        let minutes = (seconds % 3_600) / 60;
-        if minutes == 0 {
-            format!("{hours} 小时")
-        } else {
-            format!("{hours} 小时 {minutes} 分")
-        }
+    let [s, m, h, d] = if language.is_en() {
+        ["s", "m", "h", "d"]
     } else {
-        let days = seconds / 86_400;
-        let hours = (seconds % 86_400) / 3_600;
-        if hours == 0 {
-            format!("{days} 天")
-        } else {
-            format!("{days} 天 {hours} 小时")
-        }
+        [" 秒", " 分", " 小时", " 天"]
+    };
+    let (value, unit, remainder, subunit) = match seconds {
+        0..60 => return format!("{seconds}{s}"),
+        60..3600 => (seconds / 60, m, seconds % 60, s),
+        3600..86400 => (seconds / 3600, h, seconds / 60 % 60, m),
+        _ => (seconds / 86400, d, seconds / 3600 % 24, h),
+    };
+    if remainder == 0 {
+        format!("{value}{unit}")
+    } else {
+        format!("{value}{unit} {remainder}{subunit}")
     }
 }
 
-fn window_label(limit_id: &str) -> &'static str {
-    match limit_id {
-        CLAUDE_FIVE_HOUR_LIMIT_ID => "5 小时窗口",
-        CLAUDE_SEVEN_DAY_LIMIT_ID => "7 天窗口",
-        _ => "窗口",
+#[test]
+fn localized_reset_keeps_the_second_unit_and_unknowns() {
+    let mut lines = Vec::new();
+    push_quota_lines(
+        &mut lines,
+        CLAUDE_FIVE_HOUR_LIMIT_ID,
+        Some(3900),
+        Some(25.into()),
+        None,
+        None,
+        0,
+        Language::EnUs,
+    );
+    assert_eq!(
+        lines,
+        [
+            "5-hour window: 75% left (25% used)",
+            "5-hour window resets in: 1h 5m"
+        ]
+    );
+    assert_eq!(format_age(3900, Language::ZhCn), "1 小时 5 分");
+    lines.clear();
+    push_quota_lines(
+        &mut lines,
+        "other",
+        Some(0),
+        None,
+        None,
+        None,
+        0,
+        Language::EnUs,
+    );
+    push_credits_state_lines(
+        &mut lines,
+        CreditsState::Unknown,
+        None,
+        None,
+        None,
+        Language::EnUs,
+    );
+    assert_eq!(
+        lines,
+        [
+            "Window: reset, awaiting a new reading",
+            "Credit status: unknown"
+        ]
+    );
+}
+
+fn window_label(limit_id: &str, language: Language) -> &'static str {
+    match (limit_id, language.is_en()) {
+        (CLAUDE_FIVE_HOUR_LIMIT_ID, false) => "5 小时窗口",
+        (CLAUDE_SEVEN_DAY_LIMIT_ID, false) => "7 天窗口",
+        (CLAUDE_FIVE_HOUR_LIMIT_ID, true) => "5-hour window",
+        (CLAUDE_SEVEN_DAY_LIMIT_ID, true) => "7-day window",
+        (_, false) => "窗口",
+        (_, true) => "Window",
     }
 }
 
@@ -407,35 +538,27 @@ fn push_claude_lines(
     language: Language,
 ) {
     if sample.windows.is_empty() {
-        lines.push("无有效窗口".to_owned());
+        lines.push(localized(language, "无有效窗口", "No valid quota windows"));
         return;
     }
     for window in &sample.windows {
-        let label = window_label(&window.limit_id);
-        let reset_passed = window.reset_at_unix.is_some_and(|reset| reset <= now_unix);
-        if reset_passed {
-            lines.push(format!("{label}：已重置，等待新样本"));
-        } else if let Some(remaining) = window.remaining_percent() {
-            let used = window
-                .used_percent
-                .map(exact)
-                .unwrap_or_else(|| "未知".to_owned());
-            lines.push(format!(
-                "{label}：剩余 {}%（已用 {used}%）",
-                exact(remaining)
-            ));
-        } else {
-            lines.push(format!("{label}：未知"));
-        }
-        match window.reset_at_unix {
-            Some(reset) if reset > now_unix => {
-                lines.push(format!(
-                    "{label}重置倒计时：{}",
-                    format_age(reset - now_unix, language)
-                ));
-            }
-            Some(_) => {}
-            None => lines.push(format!("{label}重置时间：未知")),
+        push_quota_lines(
+            lines,
+            &window.limit_id,
+            window.reset_at_unix,
+            window.used_percent,
+            window.remaining_percent(),
+            None,
+            now_unix,
+            language,
+        );
+        if window.reset_at_unix.is_none() {
+            let label = window_label(&window.limit_id, language);
+            lines.push(if language.is_en() {
+                format!("{label} reset time: unknown")
+            } else {
+                format!("{label}重置时间：未知")
+            });
         }
     }
 }
@@ -447,24 +570,25 @@ fn push_snapshot_lines(
     language: Language,
 ) {
     if snapshot.metrics.is_empty() {
-        lines.push("尚无有效指标".to_owned());
+        lines.push(localized(language, "尚无有效指标", "No readings available"));
         return;
     }
     for metric in &snapshot.metrics {
         match metric {
             SafeMetric::Balance(BalanceMetric::Balance(amount)) => {
-                push_balance_lines(lines, amount);
+                push_balance_lines(lines, amount, language);
             }
             SafeMetric::Balance(BalanceMetric::KeyLimit(info)) => {
-                push_key_limit_lines(lines, info);
+                push_key_limit_lines(lines, info, language);
             }
             SafeMetric::Balance(BalanceMetric::Credits(info)) => {
-                push_credits_lines(lines, info);
+                push_credits_lines(lines, info, language);
             }
             SafeMetric::Glm(limit) => push_glm_lines(lines, limit, now_unix, language),
             SafeMetric::Copilot(limit) => push_copilot_lines(lines, limit, now_unix, language),
             SafeMetric::Cli(CliMetric::Quota {
                 limit_id,
+                duration_minutes,
                 reset_at_unix,
                 used_percent,
                 remaining_percent,
@@ -472,7 +596,11 @@ fn push_snapshot_lines(
                 ..
             }) => push_quota_lines(
                 lines,
-                limit_id,
+                match duration_minutes {
+                    Some(300) => CLAUDE_FIVE_HOUR_LIMIT_ID,
+                    Some(10080) => CLAUDE_SEVEN_DAY_LIMIT_ID,
+                    _ => limit_id,
+                },
                 *reset_at_unix,
                 *used_percent,
                 *remaining_percent,
@@ -486,111 +614,185 @@ fn push_snapshot_lines(
                 unlimited,
                 balance,
                 ..
-            }) => push_credits_state_lines(lines, *state, *has_credits, *unlimited, *balance),
+            }) => push_credits_state_lines(
+                lines,
+                *state,
+                *has_credits,
+                *unlimited,
+                *balance,
+                language,
+            ),
         }
     }
 }
 
-fn push_balance_lines(lines: &mut Vec<String>, amount: &BalanceAmount) {
+fn reading(language: Language, zh: &str, en: &str, value: impl std::fmt::Display) -> String {
+    if language.is_en() {
+        format!("{en}: {value}")
+    } else {
+        format!("{zh}：{value}")
+    }
+}
+
+fn yes_no(language: Language, value: bool) -> &'static str {
+    match (language.is_en(), value) {
+        (false, true) => "是",
+        (false, false) => "否",
+        (true, true) => "yes",
+        (true, false) => "no",
+    }
+}
+
+fn push_balance_lines(lines: &mut Vec<String>, amount: &BalanceAmount, language: Language) {
     let currency = amount.currency.code();
-    match amount.available {
-        Some(value) => lines.push(format!("可用余额：{}", money(currency, value))),
-        None => lines.push("可用余额：未知".to_owned()),
-    }
-    if let Some(value) = amount.granted {
-        lines.push(format!(
-            "赠金：{}（已含在可用余额内）",
-            money(currency, value)
-        ));
-    }
-    if let Some(value) = amount.topped_up {
-        lines.push(format!(
-            "充值金：{}（已含在可用余额内）",
-            money(currency, value)
-        ));
+    let available = amount
+        .available
+        .map(|v| money(currency, v))
+        .unwrap_or_else(|| localized(language, "未知", "unknown"));
+    lines.push(reading(
+        language,
+        "可用余额",
+        "Available balance",
+        available,
+    ));
+    for (value, zh, en) in [
+        (amount.granted, "赠金", "Granted"),
+        (amount.topped_up, "充值金", "Top-ups"),
+    ] {
+        if let Some(value) = value {
+            let amount = money(currency, value);
+            lines.push(if language.is_en() {
+                format!("{en}: {amount} (included in available balance)")
+            } else {
+                format!("{zh}：{amount}（已含在可用余额内）")
+            });
+        }
     }
     if let Some(value) = amount.cash {
-        lines.push(format!("现金余额：{}", money(currency, value)));
+        lines.push(reading(
+            language,
+            "现金余额",
+            "Cash balance",
+            money(currency, value),
+        ));
     }
     if let Some(value) = amount.voucher {
-        lines.push(format!("代金券余额：{}", money(currency, value)));
+        lines.push(reading(
+            language,
+            "代金券余额",
+            "Voucher balance",
+            money(currency, value),
+        ));
     }
     if let Some(usable) = amount.usable {
-        lines.push(format!(
-            "服务标记可用：{}",
-            if usable { "是" } else { "否" }
+        lines.push(reading(
+            language,
+            "服务标记可用",
+            "Usable according to provider",
+            yes_no(language, usable),
         ));
     }
 }
 
-fn push_key_limit_lines(lines: &mut Vec<String>, info: &KeyLimitInfo) {
+fn push_key_limit_lines(lines: &mut Vec<String>, info: &KeyLimitInfo, language: Language) {
     let currency = info.currency.code();
-    match info.limit_state {
-        KeyLimitState::Unlimited => lines.push("Key 限额：未设上限".to_owned()),
-        KeyLimitState::Limited => match info.limit {
-            Some(limit) => lines.push(format!("Key 限额：{}", money(currency, limit))),
-            None => lines.push("Key 限额：未知".to_owned()),
-        },
-        KeyLimitState::Unknown => lines.push("Key 限额：未知".to_owned()),
+    let limit = match (info.limit_state, info.limit) {
+        (KeyLimitState::Unlimited, _) => localized(language, "未设上限", "unlimited"),
+        (KeyLimitState::Limited, Some(v)) => money(currency, v),
+        _ => localized(language, "未知", "unknown"),
+    };
+    lines.push(reading(language, "Key 限额", "Key limit", limit));
+    if let Some(v) = info.remaining {
+        lines.push(reading(
+            language,
+            "Key 剩余",
+            "Key remaining",
+            money(currency, v),
+        ));
     }
-    if let Some(remaining) = info.remaining {
-        lines.push(format!("Key 剩余：{}", money(currency, remaining)));
-    }
-    if let Some(used) = info.used {
-        lines.push(format!("Key 已用：{}", money(currency, used)));
+    if let Some(v) = info.used {
+        lines.push(reading(
+            language,
+            "Key 已用",
+            "Key used",
+            money(currency, v),
+        ));
     }
     if let Some(reset) = &info.reset {
-        lines.push(format!("Key 重置周期：{reset}"));
+        lines.push(reading(language, "Key 重置周期", "Key reset period", reset));
     }
 }
 
-fn push_credits_lines(lines: &mut Vec<String>, info: &CreditsInfo) {
+fn push_credits_lines(lines: &mut Vec<String>, info: &CreditsInfo, language: Language) {
     let currency = info.currency.code();
-    if let Some(total) = info.total {
-        lines.push(format!("账户总额：{}", money(currency, total)));
+    let start = lines.len();
+    for (value, zh, en) in [
+        (info.total, "账户总额", "Account total"),
+        (info.used, "账户已用", "Account used"),
+        (info.remaining, "账户剩余", "Account remaining"),
+    ] {
+        if let Some(value) = value {
+            lines.push(reading(language, zh, en, money(currency, value)));
+        }
     }
-    if let Some(used) = info.used {
-        lines.push(format!("账户已用：{}", money(currency, used)));
-    }
-    if let Some(remaining) = info.remaining {
-        lines.push(format!("账户剩余：{}", money(currency, remaining)));
-    }
-    if info.total.is_none() && info.used.is_none() && info.remaining.is_none() {
-        lines.push("账户额度：未知".to_owned());
+    if lines.len() == start {
+        lines.push(localized(
+            language,
+            "账户额度：未知",
+            "Account quota: unknown",
+        ));
     }
 }
 
 fn push_glm_lines(lines: &mut Vec<String>, limit: &GlmLimit, now_unix: i64, language: Language) {
-    let label = match limit.kind {
-        GlmKind::TokensLimit => "Tokens 限额",
-        GlmKind::TimeLimit => "时间限额",
+    let (zh, en) = match limit.kind {
+        GlmKind::TokensLimit => ("Tokens 限额", "Token limit"),
+        GlmKind::TimeLimit => ("时间限额", "Time limit"),
     };
     if let Some(percentage) = limit.percentage {
-        lines.push(format!(
-            "{label}原始百分比：{}%（服务原始值，方向未实测，不推算剩余）",
-            exact(percentage)
-        ));
+        let raw = exact(percentage);
+        lines.push(if language.is_en() {
+            format!("{en} raw percentage: {raw}% (provider value, direction unverified, remaining quota unknown)")
+        } else {
+            format!("{zh}原始百分比：{raw}%（服务原始值，方向未实测，不推算剩余）")
+        });
     }
+    let field = |a: &str, b: &str, value: String| {
+        if language.is_en() {
+            format!("{en} {b}: {value}")
+        } else {
+            format!("{zh}{a}：{value}")
+        }
+    };
     if let Some(current) = limit.current_value {
-        lines.push(format!("{label}当前值：{current}"));
+        lines.push(field("当前值", "current value", current.to_string()));
     }
     if let Some(total) = limit.total {
-        lines.push(format!("{label}工具调用总次数：{total}"));
+        lines.push(field(
+            "工具调用总次数",
+            "total tool calls",
+            total.to_string(),
+        ));
     }
     if let Some(unit) = limit.unit {
-        lines.push(format!("{label}单位：{unit}"));
+        lines.push(field("单位", "unit", unit.to_string()));
     }
     if let Some(number) = limit.number {
-        lines.push(format!("{label}周期数：{number}"));
+        lines.push(field("周期数", "period count", number.to_string()));
     }
     if let Some(reset) = limit.reset_at_unix {
         if reset > now_unix {
-            lines.push(format!(
-                "{label}重置倒计时：{}",
-                format_age(reset - now_unix, language)
+            lines.push(field(
+                "重置倒计时",
+                "resets in",
+                format_age(reset - now_unix, language),
             ));
         } else {
-            lines.push(format!("{label}重置：已到期"));
+            lines.push(field(
+                "重置",
+                "reset",
+                localized(language, "已到期", "passed"),
+            ));
         }
     }
 }
@@ -670,31 +872,50 @@ fn push_quota_lines(
     now_unix: i64,
     language: Language,
 ) {
-    let label = window_label(limit_id);
+    let label = window_label(limit_id, language);
     let reset_passed = reset_at_unix.is_some_and(|reset| reset <= now_unix);
+    let en = language.is_en();
     if expired == Some(true) || reset_passed {
-        lines.push(format!("{label}：已重置，等待新样本"));
+        lines.push(if en {
+            format!("{label}: reset, awaiting a new reading")
+        } else {
+            format!("{label}：已重置，等待新样本")
+        });
     } else {
-        let remaining = remaining_percent
-            .or_else(|| used_percent.and_then(|used| Decimal::ONE_HUNDRED.checked_sub(used)));
+        let remaining = remaining_percent.or_else(|| {
+            used_percent
+                .filter(|v| (Decimal::ZERO..=Decimal::ONE_HUNDRED).contains(v))
+                .map(|used| Decimal::ONE_HUNDRED - used)
+        });
         match remaining {
             Some(remaining) => {
-                let used = used_percent.map(exact).unwrap_or_else(|| "未知".to_owned());
-                lines.push(format!(
-                    "{label}：剩余 {}%（已用 {used}%）",
-                    exact(remaining)
-                ));
+                let remaining = exact(remaining);
+                let used = used_percent
+                    .map(|v| format!("{}%", exact(v)))
+                    .unwrap_or_else(|| localized(language, "未知", "unknown"));
+                lines.push(if en {
+                    format!("{label}: {remaining}% left ({used} used)")
+                } else {
+                    format!("{label}：剩余 {remaining}%（已用 {used}）")
+                });
             }
-            None => lines.push(format!("{label}：未知")),
+            None => lines.push(reading(
+                language,
+                label,
+                label,
+                localized(language, "未知", "unknown"),
+            )),
         }
     }
     if let Some(reset) = reset_at_unix
         && reset > now_unix
     {
-        lines.push(format!(
-            "{label}重置倒计时：{}",
-            format_age(reset - now_unix, language)
-        ));
+        let time = format_age(reset - now_unix, language);
+        lines.push(if en {
+            format!("{label} resets in: {time}")
+        } else {
+            format!("{label}重置倒计时：{time}")
+        });
     }
 }
 
@@ -704,28 +925,43 @@ fn push_credits_state_lines(
     has_credits: Option<bool>,
     unlimited: Option<bool>,
     balance: Option<Decimal>,
+    language: Language,
 ) {
-    let label = match state {
-        CreditsState::Missing => "缺失",
-        CreditsState::Unlimited => "无限量",
-        CreditsState::Zero => "零",
-        CreditsState::Available => "可用",
-        CreditsState::Unknown => "未知",
+    let (zh, en) = match state {
+        CreditsState::Missing => ("缺失", "missing"),
+        CreditsState::Unlimited => ("无限量", "unlimited"),
+        CreditsState::Zero => ("零", "zero"),
+        CreditsState::Available => ("可用", "available"),
+        CreditsState::Unknown => ("未知", "unknown"),
     };
-    lines.push(format!("积分状态：{label}"));
-    if let Some(unlimited) = unlimited {
-        lines.push(format!(
-            "无限量标记：{}",
-            if unlimited { "是" } else { "否" }
+    lines.push(reading(
+        language,
+        "积分状态",
+        "Credit status",
+        if language.is_en() { en } else { zh },
+    ));
+    if let Some(value) = unlimited {
+        lines.push(reading(
+            language,
+            "无限量标记",
+            "Unlimited credits",
+            yes_no(language, value),
         ));
     }
-    if let Some(has_credits) = has_credits {
-        lines.push(format!(
-            "有积分标记：{}",
-            if has_credits { "是" } else { "否" }
+    if let Some(value) = has_credits {
+        lines.push(reading(
+            language,
+            "有积分标记",
+            "Has credits",
+            yes_no(language, value),
         ));
     }
-    if let Some(balance) = balance {
-        lines.push(format!("积分余额：{}", exact(balance)));
+    if let Some(value) = balance {
+        lines.push(reading(
+            language,
+            "积分余额",
+            "Credit balance",
+            exact(value),
+        ));
     }
 }

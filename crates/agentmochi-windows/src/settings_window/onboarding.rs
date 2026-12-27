@@ -1,0 +1,305 @@
+use super::*;
+use agentmochi_core::{accounts::validate_alias, model::Provider};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use zeroize::{Zeroize, Zeroizing};
+pub(super) const SERVICES: [(Provider, &str); 9] = [
+    (Provider::Deepseek, "DeepSeek"),
+    (Provider::Kimi, "Kimi"),
+    (Provider::Glm, "GLM"),
+    (Provider::Openrouter, "OpenRouter"),
+    (Provider::ClaudeCode, "Claude Code"),
+    (Provider::Codex, "Codex"),
+    (Provider::GithubCopilot, "GitHub Copilot"),
+    (Provider::Cursor, "Cursor"),
+    (Provider::Siliconflow, "SiliconFlow"),
+];
+
+#[derive(Default)]
+pub(super) struct Form {
+    pub creator: Option<crate::AccountCreator>,
+    service: usize,
+    alias: String,
+    key: Zeroizing<String>,
+    pending: Option<Receiver<Option<u64>>>,
+    message: String,
+    added: Option<u64>,
+}
+impl Form {
+    pub fn prepare(&mut self, provider: Provider) {
+        if self.pending.is_some() {
+            return;
+        }
+        self.clear_key();
+        self.alias.clear();
+        self.message.clear();
+        self.added = None;
+        self.service = SERVICES
+            .iter()
+            .position(|(p, _)| *p == provider)
+            .unwrap_or_default();
+    }
+    pub fn finish(&mut self) {
+        self.clear_key();
+        if let Some(pending) = self.pending.take() {
+            // A close must not interrupt an already confirmed local write.
+            let _ = pending.recv();
+        }
+    }
+    pub fn clear_key(&mut self) {
+        self.key.zeroize()
+    }
+    fn fields(&mut self, u: &mut Ui, en: bool) {
+        let tr = |zh, eng| if en { eng } else { zh };
+
+        group(u, |u| {
+            u.horizontal(|u| {
+                u.set_height(ROW);
+                u.label(tr("服务", "Service"));
+                u.with_layout(Layout::right_to_left(Align::Center), |u| {
+                    service_picker(
+                        u,
+                        picker("account_service", 216., 348.),
+                        Some(SERVICES[self.service].0),
+                        "",
+                        |u| {
+                            for (i, (provider, name)) in SERVICES.iter().enumerate() {
+                                let mark = agentmochi_core::summary::provider_mark(*provider);
+                                if nav(u, name, i == self.service, Some(Symbol::Service(mark))) {
+                                    if self.service != i {
+                                        self.clear_key();
+                                        self.message.clear();
+                                        self.added = None;
+                                        self.service = i;
+                                    }
+                                    u.close();
+                                }
+                            }
+                        },
+                    );
+                });
+            });
+            field(u, tr("账号名称", "Account name"), &mut self.alias, 216.);
+            if self.service < 4 {
+                u.horizontal(|u| {
+                    u.set_height(ROW);
+                    u.label("API Key");
+                    u.with_layout(Layout::right_to_left(Align::Center), |u| {
+                        let mut out = TextEdit::singleline(&mut *self.key)
+                            .id_salt(("private-key", self.service))
+                            .password(true)
+                            .desired_width(216.)
+                            .margin(Margin::symmetric(9, 5))
+                            .show(u);
+                        out.state.clear_undoer();
+                    });
+                });
+            }
+        });
+        let note = match SERVICES[self.service].0 {
+            Provider::ClaudeCode => tr(
+                "仅创建本地账号。需先配置 Claude Code 状态栏桥接，才能在详情中读取额度。",
+                "Local account only. Configure the Claude Code status line bridge before refreshing.",
+            ),
+            Provider::Codex | Provider::GithubCopilot => tr(
+                "添加后在「连接与授权」核对本机程序，确认当前登录后即可测试。",
+                "After adding, verify the executable and current sign-in in Connections.",
+            ),
+            Provider::Cursor | Provider::Siliconflow => tr(
+                "仅创建本地账号。当前没有可用的个人余额查询接口。",
+                "Local account only. Personal balance queries are currently unavailable.",
+            ),
+            _ => tr(
+                "Windows 会在本机加密保存 API Key。查询前需要你确认。",
+                "Windows encrypts the key on this PC. Confirm each manual query.",
+            ),
+        };
+        u.label(RichText::new(note).size(14.).color(SUB));
+        u.add_space(8.);
+        u.label(
+            RichText::new(tr(
+                "添加账号不会开启后台监控。",
+                "Background monitoring stays off.",
+            ))
+            .size(14.)
+            .color(SUB),
+        );
+    }
+    pub fn draw(&mut self, ui: &mut Ui, en: bool) -> Option<Command> {
+        let tr = |zh, eng| if en { eng } else { zh };
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => ui
+                    .ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100)),
+                result => {
+                    self.pending = None;
+                    if let Ok(Some(id)) = result {
+                        self.message.clear();
+                        self.added = Some(id);
+                    } else {
+                        self.message = tr(
+                            "保存失败，请检查本机配置与写入权限。",
+                            "Save failed. Check configuration and permissions.",
+                        )
+                        .into()
+                    }
+                }
+            }
+        }
+        if let Some(id) = self.added {
+            let mut action = None;
+            header(
+                ui,
+                tr("账号已添加", "Account added"),
+                tr(
+                    "账号保存在本机。可在「连接与授权」管理监控。",
+                    "Saved on this PC. Manage monitoring in Connections.",
+                ),
+            );
+            body(ui, ("added", id), |u| {
+                group(u, |u| {
+                    u.horizontal(|u| {
+                        account_icon(
+                            u,
+                            agentmochi_core::summary::provider_mark(SERVICES[self.service].0),
+                        );
+                        u.add_space(4.);
+                        u.vertical(|u| {
+                            u.label(
+                                RichText::new(format!(
+                                    "{}   {}",
+                                    SERVICES[self.service].1,
+                                    self.alias.trim()
+                                ))
+                                .size(19.),
+                            );
+                            u.label(
+                                RichText::new(format!(
+                                    "#{id}    {}",
+                                    tr(
+                                        "添加账号不会自动查询。",
+                                        "Adding an account does not start a query."
+                                    )
+                                ))
+                                .color(SUB),
+                            );
+                        });
+                    });
+                });
+            });
+            footer(ui, |u| {
+                if primary(u, tr("连接与授权", "Connections")).clicked() {
+                    action = Some(Command::Connect(id));
+                }
+                if u.button(tr("账号详情", "Account details")).clicked() {
+                    action = Some(Command::Details(id));
+                }
+                if u.button(tr("继续添加", "Add another")).clicked() {
+                    self.added = None;
+                    self.alias.clear();
+                    self.message.clear();
+                }
+                if u.button(tr("关闭", "Close")).clicked() {
+                    action = Some(Command::Close);
+                }
+            });
+            return action;
+        }
+        let (zh, eng, sub, desc) = PAGES[4];
+        header(ui, if en { eng } else { zh }, if en { desc } else { sub });
+        let busy = self.pending.is_some();
+        body(ui, 4, |u| {
+            u.add_enabled_ui(!busy, |u| self.fields(u, en));
+        });
+        let mut action = None;
+        footer(ui, |u| {
+            if u.add_enabled_ui(!busy, |u| {
+                primary(u, tr("添加账号", "Add account")).clicked()
+            })
+            .inner
+            {
+                let name = self.alias.trim();
+                let key = self.key.trim();
+                if !validate_alias(name) {
+                    self.message = tr(
+                        "请输入 1–64 个字符的账号名称。",
+                        "Enter a name of 1–64 characters.",
+                    )
+                    .into()
+                } else if self.service < 4
+                    && (key.is_empty() || key.chars().any(char::is_whitespace))
+                {
+                    self.message = tr(
+                        "请输入不含空格的 API Key。",
+                        "Enter an API key without spaces.",
+                    )
+                    .into()
+                } else if let Some(create) = self.creator.clone() {
+                    let name = name.to_owned();
+                    let key = Zeroizing::new(key.to_owned());
+                    self.clear_key();
+                    let provider = SERVICES[self.service].0;
+                    let (tx, rx) = mpsc::channel();
+                    self.pending = Some(rx);
+                    self.message = tr("正在保存…", "Saving…").into();
+                    let _ = std::thread::Builder::new()
+                        .name("local-account".into())
+                        .spawn(move || {
+                            let _ = tx.send(create(provider, name, key));
+                        });
+                    u.ctx().request_repaint();
+                } else {
+                    self.message = tr("账号服务不可用。", "Account service unavailable.").into()
+                }
+            }
+            if u.add(Button::new(tr("关闭", "Close")).min_size(vec2(80., 32.)))
+                .clicked()
+            {
+                action = Some(Command::Close)
+            }
+            u.label(RichText::new(&self.message).size(13.).color(SUB));
+        });
+        action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentmochi_ui::{
+        egui::{Event, PointerButton, pos2},
+        surface::Surface,
+    };
+
+    #[test]
+    fn service_picker_exposes_the_last_service_and_clears_a_previous_draft() {
+        let mut form = Form::default();
+        let mut surface = Surface::default();
+        let mut click = |form: &mut Form, x, y| {
+            let pos = pos2(x, y);
+            surface.input.events.push(Event::PointerMoved(pos));
+            for state in [None, Some(true), Some(false), None, None] {
+                if let Some(pressed) = state {
+                    surface.input.events.push(Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: PointerButton::Primary,
+                        modifiers: Default::default(),
+                    });
+                }
+                surface.frame(824, 574, 1., |u| {
+                    background(u);
+                    assert!(form.draw(u, false).is_none());
+                });
+            }
+        };
+        form.key.push_str("local-test-only");
+        click(&mut form, 584., 119.);
+        click(&mut form, 611., 462.);
+        assert_eq!(SERVICES[form.service].0, Provider::Siliconflow);
+        assert!(form.key.is_empty());
+        click(&mut form, 660., 119.);
+        click(&mut form, 615., 157.);
+        assert_eq!(SERVICES[form.service].0, Provider::Deepseek);
+    }
+}

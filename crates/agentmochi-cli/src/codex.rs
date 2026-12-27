@@ -1,6 +1,6 @@
 //! Codex 本地 app-server 单次额度读取。
 //!
-//! 仅在用户于交互终端确认后，用绝对 codex.exe 路径无 shell 启动 app-server，
+//! 仅在用户于交互终端或设置中确认后，用绝对 codex.exe 路径无 shell 启动 app-server，
 //! 通过 stdio JSON-RPC 读取额度。不读取凭据或日志，不保存路径或原始响应。
 
 use agentmochi_adapters::{CodexQuotaReport, parse_codex_rate_limits};
@@ -142,7 +142,13 @@ pub struct StdCodexConnection {
 
 impl StdCodexConnection {
     pub fn spawn(exe: &Path) -> Result<Self, CodexError> {
-        let mut child = Command::new(exe)
+        let mut command = Command::new(exe);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let mut child = command
             .arg("app-server")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
