@@ -33,6 +33,8 @@ const USAGE: &str = "AgentMochi • Windows
   agentmochi                 打开仪表盘并启动托盘
   agentmochi --version
   agentmochi skin apply <服务> <skin.json> | skin reset <服务>
+  agentmochi update check | update verify <directory>
+  agentmochi update download <version> <portable|installer>
   agentmochi providers
   agentmochi config init | check | restore
   agentmochi config interval <seconds>
@@ -105,7 +107,7 @@ activity authorize 只记录明确授权的本地日志文件路径并仅检查�
 settings 保存中英文、提醒阈值、皮肤选择、历史保留期等本地偏好，并导入导出无凭据配置；
 导入不会复制凭据、授权、本地路径或登录自启，也不会启用账号。
 account 管理本地账号：添加分配永不复用的新 ID，启用默认不授予后台监控；disable 撤销
-后台授权并丢弃迟到结果；default 仅切换麻薯查看账号，不改变第三方登录、配置或计费。
+后台授权并丢弃迟到结果；default 仅切换 AgentMochi 查看账号，不改变第三方登录、配置或计费。
 account delete 与 history clear 需要交互确认，删除会清理该账号本地凭据、历史、授权和缓存。
 history <账号 ID> --json 与 diagnostics --json 只读本地 SQLite，默认保留历史 30 天、
 诊断 7 天，单次最多 500 条；输出重新校验安全字段，不读取凭据或联网。";
@@ -134,6 +136,11 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         }
         ["--version"] => {
             println!("AgentMochi {}", env!("CARGO_PKG_VERSION"));
+            return Ok(ExitCode::SUCCESS);
+        }
+        ["update", "verify", directory] => {
+            let version = agentmochi_core::update::verify_directory(Path::new(directory))?;
+            println!("AgentMochi {version}: Ed25519 + SHA-256 OK");
             return Ok(ExitCode::SUCCESS);
         }
         ["providers"] => {
@@ -177,6 +184,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             agentmochi_windows::services::Services {
                 connector: agentmochi_cli::connections::service(root.clone()),
                 statistics: agentmochi_cli::statistics::service(root.clone()),
+                updates: agentmochi_cli::updates::service(root.clone()),
                 plans: std::sync::Arc::new({
                     let root = root.clone();
                     move |task| agentmochi_core::subscriptions::execute(&root, task)
@@ -188,6 +196,43 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     }
     let store = ConfigStore::new(&root);
     match args.as_slice() {
+        [
+            "update",
+            "download",
+            version,
+            kind @ ("portable" | "installer"),
+        ] => {
+            use agentmochi_core::update::{Artifact, Job};
+            let job = Job::Download {
+                version: (*version).to_owned(),
+                kind: if *kind == "portable" {
+                    Artifact::Portable
+                } else {
+                    Artifact::Installer
+                },
+            };
+            let state = agentmochi_cli::updates::execute(
+                &root,
+                job,
+                &std::sync::atomic::AtomicBool::new(false),
+            )?;
+            let file = state.downloaded.ok_or("未获得可验证的文件")?;
+            println!(
+                "Verified {}",
+                file.file_name().ok_or("无效文件名")?.to_string_lossy()
+            );
+        }
+        ["update", "check"] => {
+            let state = agentmochi_cli::updates::execute(
+                &root,
+                agentmochi_core::update::Job::Check,
+                &std::sync::atomic::AtomicBool::new(false),
+            )?;
+            println!(
+                "Verified AgentMochi {}",
+                state.latest.as_deref().unwrap_or("—")
+            );
+        }
         ["tray", "--codex-once", id, "--codex-exe", path] => {
             let id = id.parse::<u64>().map_err(|_| "账号 ID 无效")?;
             let result = run_codex_quota(

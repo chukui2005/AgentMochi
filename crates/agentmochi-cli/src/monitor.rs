@@ -871,7 +871,22 @@ impl MonitorService {
                 let mut tasks: tokio::task::JoinSet<u64> = tokio::task::JoinSet::new();
                 let mut inflight: HashSet<u64> = HashSet::new();
                 let mut cursor: u64 = 0;
+                let mut next_update = std::time::Instant::now();
                 while !stop.load(Ordering::SeqCst) {
+                    // No extra resident worker or wake-up. Check the local opt-in
+                    // at most once per 15 minutes. A network check is limited to daily.
+                    if std::time::Instant::now() >= next_update {
+                        next_update =
+                            std::time::Instant::now() + std::time::Duration::from_secs(900);
+                        if agentmochi_core::update::automatic_due(&root, crate::quota::now_unix()) {
+                            let base = root.clone();
+                            let stop = Arc::clone(&stop);
+                            tasks.spawn_blocking(move || {
+                                crate::updates::scheduled(&base, &stop);
+                                0 // account IDs start at 1
+                            });
+                        }
+                    }
                     while let Some(finished) = tasks.try_join_next() {
                         if let Ok(account_id) = finished {
                             inflight.remove(&account_id);

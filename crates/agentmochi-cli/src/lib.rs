@@ -24,3 +24,4 @@ pub mod settings;
 pub mod statistics;
 pub mod status;
 pub mod summary;
+pub mod updates;

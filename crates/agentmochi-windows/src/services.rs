@@ -8,6 +8,7 @@ pub struct Services {
     pub relays: Relays,
     pub plans: Plans,
     pub statistics: Statistics,
+    pub updates: Updates,
 }
 
 use agentmochi_core::subscriptions::{Overview, Result as PlanResult, Task};
@@ -52,3 +53,10 @@ pub enum StatisticsReply {
     Site(u64, SiteUsage),
 }
 pub type Statistics = Arc<dyn Fn(StatisticsJob) -> UsageResult<StatisticsReply> + Send + Sync>;
+
+use agentmochi_core::update;
+pub type Updates = Arc<
+    dyn Fn(update::Job, Arc<std::sync::atomic::AtomicBool>) -> update::Result<update::Info>
+        + Send
+        + Sync,
+>;

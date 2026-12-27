@@ -1,5 +1,7 @@
 # 命令行：providers、add-key、refresh 与 status --json（0.0.5）
 
+v0.0.20 新增 [检查、下载与离线验签](releases/distribution.md)。`update check` 主动请求 GitHub，`update download <version> portable|installer` 仅下载本机已经核验的指定版本，`update verify <directory>` 离线验证同目录中的发布清单、签名及两个包。命令均不自动安装。
+
 [返回需求导读](README.md) · [余额查询](balance.md) · [额度读取](quota.md) · [本地数据](local-data.md) · [核验表](providers.md)
 
 0.0.5 补齐四个本地命令，用于查看九家服务支持范围、为本机 DPAPI 保存 API Key、刷新余额/额度并读取统一状态。本文全部示例使用虚构账号与虚构数值，未使用真实账号对账；GLM 的实测记录待按[核验表](providers.md)补充。四个命令的离线验收见[审查记录](reviews/v0.0.5.md)。

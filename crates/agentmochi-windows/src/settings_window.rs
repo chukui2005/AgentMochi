@@ -4,6 +4,7 @@ mod onboarding;
 mod relays;
 mod statistics;
 mod subscriptions;
+mod updates;
 use crate::{interact::Request, panels::*, tray::post_request};
 use agentmochi_core::{
     model::Provider,
@@ -30,7 +31,7 @@ pub(crate) fn service_name(provider: Provider) -> &'static str {
 
 const WINDOW_TITLE_ZH: &str = "AgentMochi 设置";
 const WINDOW_TITLE_EN: &str = "AgentMochi Settings";
-const PAGES: [(&str, &str, &str, &str); 9] = [
+const PAGES: [(&str, &str, &str, &str); 10] = [
     (
         "通用",
         "General",
@@ -84,6 +85,12 @@ const PAGES: [(&str, &str, &str, &str); 9] = [
         "Usage",
         "查看 Token 日报、站点用量和服务状态。",
         "Review daily tokens, relay usage and service status.",
+    ),
+    (
+        "更新",
+        "Updates",
+        "检查新版本并下载已验证的 Windows 安装包或便携包。",
+        "Check and download verified Windows releases.",
     ),
 ];
 
@@ -314,6 +321,7 @@ pub struct Draft {
     relays: relays::Form,
     plans: subscriptions::Form,
     statistics: statistics::Form,
+    updates: updates::Form,
     skin_jobs: Vec<std::thread::JoinHandle<()>>,
     form: SettingsForm,
     refresh: String,
@@ -350,6 +358,7 @@ pub enum Command {
     Browse(Provider),
     ImportDaily,
     Status(Provider),
+    UpdateFolder,
 }
 impl Draft {
     fn new(f: SettingsForm, notice: &str) -> Self {
@@ -360,6 +369,7 @@ impl Draft {
             relays: Default::default(),
             plans: Default::default(),
             statistics: Default::default(),
+            updates: Default::default(),
             skin_jobs: Vec::new(),
             refresh: f.refresh_seconds.to_string(),
             retention: f.history_retention_days.to_string(),
@@ -501,6 +511,8 @@ impl SettingsWindow {
         draft.relays.service = Some(services.relays);
         draft.plans.service = Some(services.plans);
         draft.statistics.service = Some(services.statistics);
+        draft.updates.service = Some(services.updates);
+        draft.updates.open();
         self.state.replace(draft);
         self.recall(page);
     }
@@ -531,6 +543,7 @@ impl SettingsWindow {
         draft.connections.finish();
         draft.relays.finish();
         draft.plans.finish();
+        draft.updates.finish();
         draft.statistics.finish();
         for work in draft.skin_jobs.drain(..) {
             let _ = work.join();
@@ -636,6 +649,7 @@ fn field(ui: &mut Ui, name: &str, value: &mut String, width: f32) {
 impl Content for Draft {
     type Action = Command;
     fn closing(&mut self) {
+        self.updates.cancel();
         self.account.clear_key()
     }
     const CLASS: &'static str = "AgentMochiSettings";
@@ -648,6 +662,7 @@ impl Content for Draft {
         let en = f.language.is_en();
         let t = labels(f.language);
         let private = f.privacy || self.saved_privacy;
+        self.updates.poll(ui);
         sidebar(ui, if en { "Settings" } else { "设置" }, |u| {
             let symbols = [
                 Symbol::General,
@@ -659,6 +674,7 @@ impl Content for Draft {
                 Symbol::Relay,
                 Symbol::Calendar,
                 Symbol::Stats,
+                Symbol::Updates,
             ];
             for (i, ((zh, eng, ..), symbol)) in PAGES.iter().zip(symbols).enumerate() {
                 if i == 4 {
@@ -671,11 +687,24 @@ impl Content for Draft {
                         .hline(r.shrink2(vec2(12., 0.)).x_range(), r.center().y, (1., LINE));
                     u.add_space(6.);
                 }
-                if nav(u, if en { eng } else { zh }, i == self.page, Some(symbol)) && self.page != i
-                {
+                let title = if i == 9 && self.updates.info.newer() {
+                    if en {
+                        "Update available"
+                    } else {
+                        "更新  ·  有新版本"
+                    }
+                } else if en {
+                    eng
+                } else {
+                    zh
+                };
+                if nav(u, title, i == self.page, Some(symbol)) && self.page != i {
                     self.account.clear_key();
                     if self.page == 6 {
                         self.relays.clear();
+                    }
+                    if i == 9 {
+                        self.updates.open();
                     }
                     if i == 8 && !private {
                         self.statistics.open();
@@ -694,7 +723,7 @@ impl Content for Draft {
             }
         });
         let (zh, eng, sub, desc) = PAGES[self.page];
-        if private && self.page >= 4 {
+        if private && (4..=8).contains(&self.page) {
             header(
                 ui,
                 if en { eng } else { zh },
@@ -724,6 +753,9 @@ impl Content for Draft {
         header(ui, if en { eng } else { zh }, if en { desc } else { sub });
         if self.page == 5 {
             return self.connections.draw(ui, en);
+        }
+        if self.page == 9 {
+            return self.updates.draw(ui, en);
         }
         if self.page == 8 {
             return self.statistics.draw(ui, en);
@@ -899,6 +931,10 @@ impl Content for Draft {
                 if let Some(path) = skin_menu::pick_file(w.hwnd, "JSON (*.json)\0*.json\0") {
                     w.state.borrow_mut().statistics.preview(path.into());
                 }
+            }
+            Command::UpdateFolder => {
+                w.state.borrow_mut().updates.open_folder(w.hwnd);
+                w.redraw();
             }
             Command::Status(provider) => {
                 if !statistics::open_status(w.hwnd, provider) {

@@ -6,6 +6,7 @@ use egui::*;
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 
 pub use egui;
+mod brand_geometry;
 pub mod dashboard;
 pub mod palette;
 pub mod surface;
@@ -230,18 +231,7 @@ pub enum Action {
 }
 /// Shared silhouette and two eyes in logical pixels for egui and Direct2D.
 pub fn brand_parts(x: f32, y: f32, size: f32) -> [([f32; 4], f32, u32); 3] {
-    let eye = |offset: f32| {
-        (
-            [x + size * offset, y + size * 0.36, size * 0.12, size * 0.28],
-            size * 0.06,
-            palette::CARD,
-        )
-    };
-    [
-        ([x, y, size, size], size * 0.5, palette::TEXT),
-        eye(0.32),
-        eye(0.56),
-    ]
+    brand_geometry::parts(x, y, size, palette::TEXT, palette::CARD)
 }
 pub fn brand(p: &Painter, center: Pos2, size: f32) {
     for ([x, y, w, h], radius, color) in

@@ -8,8 +8,8 @@ description = "服务数据适配器"
 
 [dependencies]
 agentmochi-core = { path = "../agentmochi-core" }
-# 禁用默认 features，仅启用阻塞客户端与 rustls，不引入 OpenSSL。
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+# 只启用阻塞客户端、rustls 与系统代理。保持 HTTPS 校验，不引入 OpenSSL。
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "system-proxy"] }
 rust_decimal = { version = "1", default-features = false, features = ["serde-str"] }
 serde = { version = "1", features = ["derive"] }
 # arbitrary_precision 保留十进制文本，避免金额经 f64 舍入。

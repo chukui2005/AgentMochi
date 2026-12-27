@@ -1,0 +1,147 @@
+"""Package an already built, trusted Windows x64 executable. Does not publish."""
+import argparse
+import hashlib
+from pathlib import Path
+import subprocess as sp
+import tempfile
+import tomllib
+import zipfile
+
+import yaml
+import sign_release
+
+ROOT = Path(__file__).resolve().parents[1]
+VERSION = tomllib.loads((ROOT / 'Cargo.toml').read_text('utf8'))['workspace']['package']['version']
+TAG = 'v' + VERSION
+NAME = f'AgentMochi-{TAG}-windows-x64'
+REPO = 'https://github.com/chukui2005/AgentMochi'
+RELEASE = f'{REPO}/releases/tag/{TAG}'
+ID = 'chukui2005.AgentMochi.Preview'
+SCHEMA = '1.10.0'
+
+
+def run(*cmd):
+    return sp.run(cmd, check=True, stdout=sp.PIPE, creationflags=sp.CREATE_NO_WINDOW).stdout
+
+
+def checksum(path):
+    with path.open('rb') as file:
+        return hashlib.file_digest(file, 'sha256').hexdigest()
+
+
+def archive(path, contents):
+    with zipfile.ZipFile(path, 'w') as z:
+        for name, file in contents:
+            info = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+            z.writestr(info, file.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+    with zipfile.ZipFile(path) as z:
+        if z.testzip() is not None or z.namelist() != [name for name, _ in contents]:
+            raise ValueError('Invalid release archive')
+        for name, file in contents:
+            if z.read(name) != file.read_bytes():
+                raise ValueError('Archive content mismatch')
+
+
+def compile_installer(compiler, icon, binary, output, version, fault=False):
+    flags = ['/DTEST_AFTER_SWAP'] if fault else []
+    run(compiler, '/WX', '/V2', '/INPUTCHARSET', 'UTF8', f'/DVERSION={version}',
+        f'/DICON_PATH={icon}', f'/DOUTPUT={output}', f'/DBINARY={binary}',
+        *flags, ROOT / 'packaging' / 'AgentMochi.nsi')
+
+
+def manifest(directory, installer):
+    directory.mkdir()
+    identity = dict(PackageIdentifier=ID, PackageVersion=VERSION)
+    digest = checksum(installer).upper()
+    url = f'{REPO}/releases/download/{TAG}/{installer.name}'
+
+    def write(suffix, kind, **fields):
+        obj = {**identity, **fields, 'ManifestType': kind, 'ManifestVersion': SCHEMA}
+        schema = f'https://aka.ms/winget-manifest.{kind}.{SCHEMA}.schema.json'
+        text = f'# yaml-language-server: $schema={schema}\n\n' + yaml.safe_dump(
+            obj, allow_unicode=True, sort_keys=False)
+        if yaml.safe_load(text) != obj:
+            raise ValueError('WinGet serialization error')
+        (directory / f'{ID}{suffix}.yaml').write_text(text, encoding='utf8', newline='\n')
+
+    write('', 'version', DefaultLocale='en-US')
+    write('.installer', 'installer', InstallerType='nullsoft', Scope='user',
+          InstallModes=['interactive', 'silent'],
+          InstallerSwitches=dict(Silent='/S', SilentWithProgress='/S',
+                                 InstallLocation='/D=<INSTALLPATH>'),
+          UpgradeBehavior='install',
+          AppsAndFeaturesEntries=[dict(DisplayName='AgentMochi', Publisher='chukui2005',
+                                       ProductCode='AgentMochi')],
+          Installers=[dict(Architecture='x64', InstallerUrl=url, InstallerSha256=digest)])
+    for locale, kind, summary in [
+        ('en-US', 'defaultLocale', 'Windows taskbar monitor for AI usage, balances and reset times. Development pre-release.'),
+        ('zh-CN', 'locale', '在 Windows 任务栏查看 AI 用量、余额和重置时间。开发预发布。'),
+    ]:
+        write('.locale.' + locale, kind, PackageLocale=locale, Publisher='chukui2005',
+              PublisherUrl='https://github.com/chukui2005', PackageName='AgentMochi',
+              PackageUrl=REPO, License='Apache-2.0', LicenseUrl=f'{REPO}/blob/{TAG}/LICENSE',
+              ShortDescription=summary, ReleaseNotesUrl=RELEASE)
+    # Validation only. Never install, update local settings or submit a manifest.
+    run('winget', 'validate', '--manifest', directory, '--disable-interactivity')
+    print('Validated WinGet manifests', ID, VERSION)
+
+
+def build(args):
+    folder = args.folder.resolve()
+    folder.mkdir(parents=True, exist_ok=True)
+    compiler = args.makensis.resolve(strict=True)
+    icon = args.icon.resolve(strict=True)
+    binary = (args.binary or folder / 'agentmochi.exe').resolve(strict=True)
+    if run(binary, '--version').strip() != f'AgentMochi {VERSION}'.encode():
+        raise ValueError('Executable version does not match the workspace')
+    notes = ROOT / 'docs' / 'releases' / (TAG + '.md')
+    with tempfile.TemporaryDirectory(dir=folder, prefix='package-') as tmp:
+        tmp = Path(tmp)
+        installer = tmp / (NAME + '-setup.exe')
+        portable = tmp / (NAME + '.zip')
+        winget = tmp / f'AgentMochi-{TAG}-winget.zip'
+        compile_installer(compiler, icon, binary, installer, VERSION)
+        archive(portable, [('agentmochi.exe', binary), ('LICENSE', ROOT / 'LICENSE'),
+                           ('README.md', notes)])
+        manifests = tmp / 'winget'
+        manifest(manifests, installer)
+        archive(winget, [(p.name, p) for p in sorted(manifests.glob('*.yaml'))])
+        files = [portable, installer]
+        if args.sign:
+            sign_release.sign(tmp, VERSION)
+            run(binary, 'update', 'verify', tmp)
+            files.extend([tmp / 'update.json', tmp / 'update.sig'])
+        files.append(winget)
+        checks = tmp / 'SHA256SUMS'
+        checks.write_text(''.join(f'{checksum(p)}  {p.name}\n' for p in files),
+                          encoding='ascii', newline='\n')
+        for file in [*files, checks]:
+            file.replace(folder / file.name)
+        if args.qa and args.baseline:
+            from smoke_install import exercise
+            baseline = args.baseline.resolve(strict=True)
+            version = run(baseline, '--version').decode('ascii').strip().split()[-1]
+            previous, fault, mismatch = (tmp / f'{key}.exe' for key in ('previous', 'fault', 'bad'))
+            compile_installer(compiler, icon, baseline, previous, version)
+            compile_installer(compiler, icon, binary, fault, VERSION, fault=True)
+            compile_installer(compiler, icon, baseline, mismatch, VERSION)
+            with tempfile.TemporaryDirectory(dir=tmp) as test:
+                exercise(Path(test), argparse.Namespace(
+                    setup=folder / installer.name, binary=binary, version=VERSION,
+                    baseline=previous, old_version=version, fault=fault, wrong_binary=mismatch))
+    print((folder / 'SHA256SUMS').read_text('ascii'), end='')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--folder', type=Path, default=ROOT / 'target' / 'releases' / TAG)
+    parser.add_argument('--binary', type=Path)
+    parser.add_argument('--icon', type=Path, required=True)
+    parser.add_argument('--makensis', type=Path, required=True)
+    parser.add_argument('--sign', action='store_true', help='Requires the local DPAPI key')
+    parser.add_argument('--qa', action='store_true', help='Exercise upgrade and rollback in /LOCAL mode')
+    parser.add_argument('--baseline', type=Path, help='Trusted previous version of agentmochi.exe')
+    options = parser.parse_args()
+    if options.qa and not options.baseline:
+        parser.error('--qa requires --baseline')
+    build(options)

@@ -1,6 +1,10 @@
 # AgentMochi
 
-**Windows x64 development builds** · [Releases and checksums](https://github.com/chukui2005/AgentMochi/releases) · [Connection guide](docs/releases/v0.0.16.md)
+**Windows x64 development pre-release** · [v0.0.20 downloads](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.20) · [Install and verify](docs/releases/distribution.md) · [Connection guide](docs/releases/v0.0.16.md)
+
+Choose per-user Setup or extract the portable ZIP into a separate folder. Exit the old tray instance before switching. **Settings → Updates** verifies signed releases and lets you opt into daily checks. Files only download on request. No Windows Authenticode certificate.
+
+[Relay queries](docs/releases/v0.0.17.md) · [Usage pace, plans and privacy](docs/releases/v0.0.18.md) · [Token totals and service health](docs/releases/v0.0.19.md) · [What's new](docs/releases/v0.0.20.md)
 
 In **Settings → Add account**, save a local account. Open **Connections** to verify the target or local executable and authorize one test. Background monitoring and **General → Start when I sign in** are separate opt-ins. Development packages use text marks and exclude external HD artwork.
 

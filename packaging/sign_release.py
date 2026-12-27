@@ -1,0 +1,123 @@
+"""Create the project key once, sign a specific release, or verify its assets.
+
+The raw signing seed never leaves this process. The DPAPI blob stays outside
+the checkout. Regenerating the key would break trust for existing users.
+"""
+import argparse
+import ctypes as ct
+from ctypes import wintypes as win
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+
+ROOT = Path(__file__).resolve().parents[1]
+PIN = ROOT / 'packaging' / 'update-key.pub'
+
+
+class Blob(ct.Structure):
+    _fields_ = [('length', win.DWORD), ('bytes', ct.POINTER(ct.c_ubyte))]
+
+
+def dpapi(value: bytes, seal: bool) -> bytes:
+    crypt = ct.WinDLL('crypt32', use_last_error=True)
+    free = ct.WinDLL('kernel32', use_last_error=True).LocalFree
+    free.argtypes, free.restype = [ct.c_void_p], ct.c_void_p
+    data = (ct.c_ubyte * len(value)).from_buffer_copy(value)
+    source = Blob(len(data), data)
+    output = Blob()
+    fn = crypt.CryptProtectData if seal else crypt.CryptUnprotectData
+    fn.argtypes = [ct.POINTER(Blob), ct.c_void_p, ct.c_void_p, ct.c_void_p,
+                   ct.c_void_p, win.DWORD, ct.POINTER(Blob)]
+    fn.restype = win.BOOL
+    try:
+        # CRYPTPROTECT_UI_FORBIDDEN, current user, no machine-wide key.
+        if not fn(ct.byref(source), None, None, None, None, 1, ct.byref(output)):
+            raise OSError("DPAPI operation failed")
+        return ct.string_at(output.bytes, output.length)
+    finally:
+        ct.memset(data, 0, len(data))
+        if output.bytes:
+            ct.memset(output.bytes, 0, output.length)
+            free(output.bytes)
+
+
+def local_key() -> Path:
+    directory = (Path(os.environ['LOCALAPPDATA']) / 'AgentMochiRelease').resolve()
+    if directory.is_relative_to(ROOT) or not directory.is_absolute():
+        raise ValueError('Signing key must be outside the checkout')
+    return directory / 'ed25519-user.dpapi'
+
+
+def init_key() -> None:
+    key_file = local_key()
+    if PIN.exists() or key_file.exists():
+        raise ValueError('Existing signing key or pin. Refusing to replace either.')
+    key = Ed25519PrivateKey.generate()
+    sealed = dpapi(key.private_bytes_raw(), True)
+    if Ed25519PrivateKey.from_private_bytes(dpapi(sealed, False)).public_key() != key.public_key():
+        raise ValueError('DPAPI round trip failed')
+    key_file.parent.mkdir(parents=True, exist_ok=True)
+    with key_file.open('xb') as f:
+        f.write(sealed)
+    with PIN.open('x', encoding='ascii', newline='\n') as f:
+        f.write(key.public_key().public_bytes_raw().hex() + '\n')
+    print('Pinned public key in packaging/update-key.pub. Keep the DPAPI file private.')
+
+
+def release_data(folder: Path, version: str) -> bytes:
+    if not re.fullmatch(r'(0|[1-9][0-9]{0,5})(\.(0|[1-9][0-9]{0,5})){2}', version):
+        raise ValueError('Invalid version')
+    payload = dict(schema=1, version=version, platform='windows-x64', channel='development')
+    for field, suffix in [('portable', '.zip'), ('installer', '-setup.exe')]:
+        path = folder / f'AgentMochi-v{version}-windows-x64{suffix}'
+        if path.is_symlink() or not path.is_file() or not 100000 <= path.stat().st_size <= 64000000:
+            raise ValueError('Invalid package: ' + path.name)
+        with path.open('rb') as file:
+            digest = hashlib.file_digest(file, 'sha256').hexdigest()
+        payload[field] = dict(size=path.stat().st_size, sha256=digest)
+    return (json.dumps(payload, separators=(',', ':'), sort_keys=True) + '\n').encode('ascii')
+
+
+def verify(folder: Path, version: str) -> None:
+    pin = Ed25519PublicKey.from_public_bytes(bytes.fromhex(PIN.read_text('ascii').strip()))
+    raw = (folder / 'update.json').read_bytes()
+    pin.verify((folder / 'update.sig').read_bytes(), raw)
+    if raw != release_data(folder, version):
+        raise ValueError('Artifacts or version changed since signing')
+    print('Verified Ed25519 manifest and both Windows packages for', version)
+
+
+def sign(folder: Path, version: str) -> None:
+    import tomllib
+    manifest = tomllib.loads((ROOT / 'Cargo.toml').read_text('utf8'))
+    if manifest['workspace']['package']['version'] != version:
+        raise ValueError('Release does not match the source version')
+    key = Ed25519PrivateKey.from_private_bytes(dpapi(local_key().read_bytes(), False))
+    if key.public_key().public_bytes_raw().hex() != PIN.read_text('ascii').strip():
+        raise ValueError('Key mismatch')
+    raw = release_data(folder, version)
+    signed = key.sign(raw)
+    key.public_key().verify(signed, raw)
+    (folder / 'update.json').write_bytes(raw)
+    (folder / 'update.sig').write_bytes(signed)
+    verify(folder, version)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('operation', choices=['init-key', 'sign', 'verify'])
+    parser.add_argument('--version')
+    parser.add_argument('--folder', type=Path)
+    args = parser.parse_args()
+    if args.operation == 'init-key':
+        init_key()
+    elif not args.folder or not args.version:
+        parser.error('Pass --version and --folder')
+    elif args.operation == 'sign':
+        sign(args.folder.resolve(), args.version)
+    else:
+        verify(args.folder.resolve(), args.version)

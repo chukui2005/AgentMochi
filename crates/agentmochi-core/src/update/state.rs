@@ -1,0 +1,180 @@
+use super::*;
+const PREFS: &str = "updates.json";
+const DAY: i64 = 86400;
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct State {
+    automatic: bool,
+    attempted: Option<i64>,
+    checked: Option<i64>,
+    offer: Option<Signed>,
+}
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Policy {
+    Manual,
+    Scheduled,
+}
+#[derive(Debug, Clone)]
+pub enum Job {
+    View,
+    SetAutomatic(bool),
+    Check,
+    Download { version: String, kind: Artifact },
+}
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct Info {
+    pub automatic: bool,
+    pub checked: Option<i64>,
+    pub failed: bool,
+    pub latest: Option<String>,
+    pub installer_bytes: u64,
+    pub portable_bytes: u64,
+    pub downloaded: Option<PathBuf>,
+}
+impl Info {
+    pub fn newer(&self) -> bool {
+        self.latest
+            .as_deref()
+            .and_then(|s| version(s).ok())
+            .is_some_and(|v| version(CURRENT).is_ok_and(|c| v > c))
+    }
+}
+fn read(root: &Path) -> Result<State> {
+    let path = root.join(PREFS);
+    if !path.try_exists().map_err(|_| Issue::Storage)? {
+        return Ok(State::default());
+    }
+    let s: State =
+        serde_json::from_slice(&read_small(&path, 16384)?).map_err(|_| Issue::Storage)?;
+    if s.checked.is_some() != s.offer.is_some()
+        || s.checked.is_some_and(|n| n < 0)
+        || s.attempted.is_some_and(|n| n < 0)
+    {
+        return Err(Issue::Storage);
+    }
+    Ok(s)
+}
+fn info(s: &State) -> Result<Info> {
+    let mut current = Info {
+        automatic: s.automatic,
+        checked: s.checked,
+        failed: s.attempted.is_some() && s.attempted > s.checked,
+        ..Default::default()
+    };
+    if let Some(raw) = &s.offer {
+        let r = raw.verified()?;
+        if version(r.version())? >= version(CURRENT)? {
+            current.installer_bytes = r.size(Artifact::Installer);
+            current.portable_bytes = r.size(Artifact::Portable);
+            current.latest = Some(r.version().to_owned());
+        }
+    }
+    Ok(current)
+}
+fn lock(root: &Path, file: &str) -> Result<fs::File> {
+    fs::create_dir_all(root).map_err(|_| Issue::Storage)?;
+    let handle = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(file))
+        .map_err(|_| Issue::Storage)?;
+    handle.try_lock().map_err(|_| Issue::Busy)?;
+    Ok(handle)
+}
+fn edit(root: &Path, f: impl FnOnce(&mut State) -> Result<()>) -> Result<Info> {
+    let _guard = lock(root, "updates.lock")?;
+    let mut state = read(root)?;
+    f(&mut state)?;
+    let view = info(&state)?;
+    let bytes = serde_json::to_vec(&state).map_err(|_| Issue::Storage)?;
+    if bytes.len() > 16384 {
+        return Err(Issue::Storage);
+    }
+    crate::config::atomic_write(&root.join(PREFS), &bytes).map_err(|_| Issue::Storage)?;
+    Ok(view)
+}
+pub fn load(root: &Path) -> Result<Info> {
+    info(&read(root)?)
+}
+pub fn selected(root: &Path, expected: &str) -> Result<Release> {
+    let r = read(root)?.offer.ok_or(Issue::NotFound)?.verified()?;
+    r.accepts(expected, CURRENT)?;
+    Ok(r)
+}
+pub fn set_automatic(root: &Path, value: bool) -> Result<Info> {
+    edit(root, |s| {
+        // A broken signed cache must never prevent revoking consent.
+        if s.offer.as_ref().is_some_and(|raw| raw.verified().is_err()) {
+            s.offer = None;
+            s.checked = None;
+            s.attempted = None;
+        }
+        s.automatic = value;
+        Ok(())
+    })
+}
+fn due(state: &State, now: i64) -> bool {
+    state.automatic
+        && now >= 0
+        && state
+            .attempted
+            .is_none_or(|t| now.saturating_sub(t) >= DAY || t > now.saturating_add(DAY))
+}
+pub fn automatic_due(root: &Path, now: i64) -> bool {
+    read(root).is_ok_and(|s| due(&s, now) && info(&s).is_ok())
+}
+/// Only a manual request or an explicitly enabled schedule reaches 'fetch'.
+/// The short preference lock is not held during any network access.
+pub fn check(
+    root: &Path,
+    policy: Policy,
+    now: i64,
+    cancel: &AtomicBool,
+    fetch: impl FnOnce() -> Result<(String, Signed)>,
+) -> Result<Info> {
+    cancelled(cancel)?;
+    if policy == Policy::Scheduled && !automatic_due(root, now) {
+        return load(root);
+    }
+    let _checking = lock(root, "updates-check.lock")?;
+    let base = read(root)?;
+    if policy == Policy::Scheduled && !due(&base, now) {
+        return info(&base);
+    }
+    let previous = match info(&base) {
+        // A fresh manual verification can repair a broken cache. It still
+        // requires the pinned key and at least the installed version.
+        Err(Issue::Signature | Issue::Manifest) if policy == Policy::Manual => Info::default(),
+        other => other?,
+    };
+    if now < 0 {
+        return Err(Issue::Storage);
+    }
+    if policy == Policy::Scheduled {
+        edit(root, |s| {
+            if !due(s, now) {
+                return Err(Issue::Cancelled);
+            }
+            s.attempted = Some(now);
+            Ok(())
+        })?;
+    }
+    cancelled(cancel)?;
+    let (tag, raw) = fetch()?;
+    cancelled(cancel)?;
+    let release = raw.verified()?;
+    release.accepts(&tag, previous.latest.as_deref().unwrap_or(CURRENT))?;
+    edit(root, |s| {
+        cancelled(cancel)?;
+        if policy == Policy::Scheduled && !s.automatic {
+            return Err(Issue::Cancelled);
+        }
+        s.attempted = Some(now);
+        s.checked = Some(now);
+        s.offer = Some(raw);
+        Ok(())
+    })
+}

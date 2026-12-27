@@ -11,6 +11,7 @@ pub mod parse;
 pub mod quota;
 pub mod relay;
 pub mod transport;
+pub mod update;
 
 pub use copilot::{
     CopilotMetricKind, CopilotQuotaLimit, CopilotQuotaReport, parse_copilot_quota,

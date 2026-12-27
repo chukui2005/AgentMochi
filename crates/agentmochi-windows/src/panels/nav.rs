@@ -14,6 +14,7 @@ pub enum Symbol {
     Relay,
     Calendar,
     Stats,
+    Updates,
     Service(&'static str),
 }
 impl Symbol {
@@ -87,6 +88,18 @@ impl Symbol {
                 ]);
                 p.line_segment([pt(5., -8.), pt(5., -2.)], stroke);
                 p.line_segment([pt(2., -5.), pt(8., -5.)], stroke);
+            }
+            Self::Updates => {
+                path(&[[0., -8.], [0., 3.]]);
+                path(&[[-4., -1.], [0., 3.], [4., -1.]]);
+                path(&[
+                    [-7.5, 3.],
+                    [-7.5, 6.],
+                    [-6.5, 7.],
+                    [6.5, 7.],
+                    [7.5, 6.],
+                    [7.5, 3.],
+                ]);
             }
             Self::Stats => {
                 path(&[[-8., -7.], [-8., 7.], [8., 7.]]);
