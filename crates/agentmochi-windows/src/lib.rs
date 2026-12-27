@@ -33,6 +33,7 @@ mod overlay;
 mod panels;
 #[cfg(windows)]
 mod ring;
+pub mod services;
 #[cfg(windows)]
 mod settings_host;
 #[cfg(windows)]

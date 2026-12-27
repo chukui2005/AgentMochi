@@ -1,6 +1,7 @@
 //! Settings drafts and independent account onboarding.
 mod connections;
 mod onboarding;
+mod relays;
 use crate::{interact::Request, panels::*, tray::post_request};
 use agentmochi_core::{
     model::Provider,
@@ -27,7 +28,7 @@ pub(crate) fn service_name(provider: Provider) -> &'static str {
 
 const WINDOW_TITLE_ZH: &str = "AgentMochi 设置";
 const WINDOW_TITLE_EN: &str = "AgentMochi Settings";
-const PAGES: [(&str, &str, &str, &str); 6] = [
+const PAGES: [(&str, &str, &str, &str); 7] = [
     (
         "通用",
         "General",
@@ -63,6 +64,12 @@ const PAGES: [(&str, &str, &str, &str); 6] = [
         "Connections",
         "识别只检查本机程序。测试和后台监控分别授权。",
         "Detection checks local executables. Authorize tests and monitoring separately.",
+    ),
+    (
+        "中转站",
+        "Relays",
+        "手动查询余额。每个站点使用独立的密钥。",
+        "Check balances manually. Each site uses its own key.",
     ),
 ];
 
@@ -289,6 +296,7 @@ pub type SettingsWindow = Window<Draft>;
 pub struct Draft {
     account: onboarding::Form,
     connections: connections::Form,
+    relays: relays::Form,
     skin_jobs: Vec<std::thread::JoinHandle<()>>,
     form: SettingsForm,
     refresh: String,
@@ -329,6 +337,7 @@ impl Draft {
         Self {
             account: Default::default(),
             connections: Default::default(),
+            relays: Default::default(),
             skin_jobs: Vec::new(),
             refresh: f.refresh_seconds.to_string(),
             retention: f.history_retention_days.to_string(),
@@ -461,18 +470,34 @@ impl SettingsWindow {
         form: SettingsForm,
         notice: &str,
         creator: crate::AccountCreator,
-        accounts: bool,
-        connector: crate::connections::Connector,
+        page: crate::settings_host::Page,
+        services: crate::services::Services,
     ) {
         let mut draft = Draft::new(form, notice);
         draft.account.creator = Some(creator);
-        draft.connections.service = Some(connector);
+        draft.connections.service = Some(services.connector);
+        draft.relays.service = Some(services.relays);
         self.state.replace(draft);
-        self.recall(accounts);
+        self.recall(page);
     }
-    pub fn recall(&self, accounts: bool) {
-        if accounts {
-            self.state.borrow_mut().page = 4;
+    pub fn recall(&self, page: crate::settings_host::Page) {
+        use crate::settings_host::Page;
+        match page {
+            Page::Add => self.state.borrow_mut().page = 4,
+            Page::General => {}
+            Page::Connection(id) => {
+                let mut draft = self.state.borrow_mut();
+                draft.account.clear_key();
+                draft.relays.clear();
+                draft.page = 5;
+                draft.connections.inspect(Some(id));
+            }
+            Page::Relay(id) => {
+                let mut draft = self.state.borrow_mut();
+                draft.account.clear_key();
+                draft.page = 6;
+                draft.relays.open(Some(id));
+            }
         }
         self.open();
     }
@@ -480,6 +505,7 @@ impl SettingsWindow {
         let mut draft = self.state.borrow_mut();
         draft.account.finish();
         draft.connections.finish();
+        draft.relays.finish();
         for work in draft.skin_jobs.drain(..) {
             let _ = work.join();
         }
@@ -593,11 +619,18 @@ impl Content for Draft {
                 Symbol::Sprites,
                 Symbol::Add,
                 Symbol::Connect,
+                Symbol::Relay,
             ];
             for (i, ((zh, eng, ..), symbol)) in PAGES.iter().zip(symbols).enumerate() {
                 if nav(u, if en { eng } else { zh }, i == self.page, Some(symbol)) && self.page != i
                 {
                     self.account.clear_key();
+                    if self.page == 6 {
+                        self.relays.clear();
+                    }
+                    if i == 6 {
+                        self.relays.open(None)
+                    }
                     if i == 5 {
                         self.connections.inspect(None);
                     }
@@ -612,6 +645,9 @@ impl Content for Draft {
         header(ui, if en { eng } else { zh }, if en { desc } else { sub });
         if self.page == 5 {
             return self.connections.draw(ui, en);
+        }
+        if self.page == 6 {
+            return self.relays.draw(ui, en);
         }
         body(ui, self.page, |u| {
             u.push_id(self.page, |u| match self.page {

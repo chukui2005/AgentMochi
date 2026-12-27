@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     error::Error,
     fmt, fs,
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -178,15 +178,7 @@ fn hidden_default() -> Preferences {
     }
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    fs::create_dir_all(parent)?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|error| error.error)?;
-    Ok(())
-}
+use agentmochi_core::config::atomic_write;
 
 /// 原子写入独立偏好文件，与 `config.json` 互不影响。
 pub fn save_preferences(root: &Path, preferences: &Preferences) -> io::Result<()> {
@@ -805,5 +797,36 @@ fn metric_value(metric: &SafeMetric, now_unix: i64) -> Option<Value> {
                 amount,
             })
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod sharing_tests {
+    use super::*;
+    use std::{os::windows::fs::OpenOptionsExt, thread, time::Duration};
+    #[test]
+    fn a_short_windows_read_lock_does_not_drop_a_pin_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut prefs = Preferences {
+            pins: vec![Provider::Kimi, Provider::Deepseek],
+            ..Default::default()
+        };
+        save_preferences(root, &prefs).unwrap();
+        // FILE_SHARE_READ | FILE_SHARE_WRITE, intentionally no FILE_SHARE_DELETE.
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(preferences_path(root))
+            .unwrap();
+        let reader = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(45));
+            drop(file)
+        });
+        prefs.pins.remove(0);
+        let written = save_preferences(root, &prefs);
+        reader.join().unwrap();
+        written.unwrap();
+        assert_eq!(load_preferences(root).pins, prefs.pins);
     }
 }

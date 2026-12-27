@@ -1,6 +1,6 @@
 //! 服务数据适配器：把官方余额接口的响应转换为领域数据。
 //!
-//! 传输与解析分离，便于离线模拟；请求地址固定在 [`endpoint`] 内，不接受外部输入。
+//! 内置服务地址固定在 [`endpoint`]。用户主动配置的 [`relay`] 与其凭据完全独立。
 
 pub mod copilot;
 pub mod endpoint;
@@ -9,6 +9,7 @@ pub mod fetch;
 pub mod glm;
 pub mod parse;
 pub mod quota;
+pub mod relay;
 pub mod transport;
 
 pub use copilot::{

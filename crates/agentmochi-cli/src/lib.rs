@@ -17,6 +17,7 @@ pub mod query;
 pub mod quota;
 pub mod records;
 pub mod refresh;
+pub mod relays;
 pub mod report;
 pub mod risk;
 pub mod settings;

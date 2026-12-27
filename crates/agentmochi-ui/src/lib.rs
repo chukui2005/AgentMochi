@@ -138,6 +138,8 @@ impl Series {
     }
     pub fn title(&self, en: bool) -> String {
         match (self.label.as_str(), en) {
+            ("Relay", false) => "站点剩余".into(),
+            ("Relay", true) => "Remaining".into(),
             ("Balance", false) => "可用余额".into(),
             ("Credits", false) => "积分".into(),
             ("Key", false) => "Key 余额".into(),
@@ -220,6 +222,7 @@ pub enum Action {
     Close,
     Settings,
     AddAccount,
+    Relay(u64),
     Details(u64),
 }
 /// Shared silhouette and two eyes in logical pixels for egui and Direct2D.

@@ -11,6 +11,7 @@ pub enum Symbol {
     Sprites,
     Add,
     Connect,
+    Relay,
     Service(&'static str),
 }
 impl Symbol {
@@ -84,6 +85,17 @@ impl Symbol {
                 ]);
                 p.line_segment([pt(5., -8.), pt(5., -2.)], stroke);
                 p.line_segment([pt(2., -5.), pt(8., -5.)], stroke);
+            }
+            Self::Relay => {
+                for y in [-4., 4.] {
+                    p.rect_stroke(
+                        Rect::from_center_size(pt(0., y), vec2(15., 5.5)),
+                        1.5,
+                        stroke,
+                        StrokeKind::Middle,
+                    );
+                    p.circle_filled(pt(-4., y), 1., INK);
+                }
             }
             Self::Connect => {
                 path(&[

@@ -19,8 +19,10 @@ use crate::model::Provider;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex, Weak},
     time::Duration,
 };
 
@@ -182,6 +184,22 @@ pub struct DiagnosticRecord {
     pub outcome: DiagnosticOutcome,
 }
 
+// SQLite grants one write transaction at a time. Queue local writers before
+// BEGIN IMMEDIATE so a burst of four accounts does not exhaust the SQLite
+// busy timeout on a slow disk. Readers and other database roots stay independent.
+fn writer_for(root: &Path) -> Arc<Mutex<()>> {
+    type Writers = Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>;
+    static WRITERS: LazyLock<Writers> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(gate) = writers.get(root).and_then(Weak::upgrade) {
+        return gate;
+    }
+    writers.retain(|_, weak| weak.strong_count() > 0);
+    let gate = Arc::new(Mutex::new(()));
+    writers.insert(root.to_owned(), Arc::downgrade(&gate));
+    gate
+}
+
 /// 本地历史与诊断存储。只保存路径与保留期，每次操作使用独立连接。
 #[derive(Clone, Debug)]
 pub struct HistoryStore {
@@ -229,6 +247,8 @@ impl HistoryStore {
         if !valid_metrics_json(metrics_json) {
             return Err(HistoryError::Invalid);
         }
+        let writers = writer_for(&self.root);
+        let _writer = writers.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.open_write()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -367,6 +387,8 @@ impl HistoryStore {
     ) -> Result<(), HistoryError> {
         validate_account(account_id)?;
         validate_time(recorded_unix)?;
+        let writers = writer_for(&self.root);
+        let _writer = writers.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.open_write()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -445,6 +467,8 @@ impl HistoryStore {
         account_id: u64,
     ) -> Result<usize, HistoryError> {
         validate_account(account_id)?;
+        let writers = writer_for(&self.root);
+        let _writer = writers.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut conn) = self.open_existing_write()? else {
             return Ok(0);
         };
@@ -477,6 +501,8 @@ impl HistoryStore {
     /// 缺库或尚未初始化时返回 0 且不创建文件。
     pub fn cleanup(&self, now_unix: i64) -> Result<usize, HistoryError> {
         validate_time(now_unix)?;
+        let writers = writer_for(&self.root);
+        let _writer = writers.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut conn) = self.open_existing_write()? else {
             return Ok(0);
         };

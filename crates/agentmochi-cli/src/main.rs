@@ -174,7 +174,10 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             .ok_or("账号服务不可用")?;
         agentmochi_windows::run_settings_window(
             creator,
-            agentmochi_cli::connections::service(root),
+            agentmochi_windows::services::Services {
+                connector: agentmochi_cli::connections::service(root.clone()),
+                relays: agentmochi_cli::relays::service(root),
+            },
         )?;
         return Ok(ExitCode::SUCCESS);
     }

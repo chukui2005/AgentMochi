@@ -781,8 +781,10 @@ fn apply_request(runtime: &TrayRuntime, request: Request) {
         Request::OpenForRefresh => {
             open_details(runtime, View::All, Some("选择账号后点击“刷新账号”。"))
         }
-        Request::OpenSettings => open_settings(runtime, false),
-        Request::OpenAccounts => open_settings(runtime, true),
+        Request::OpenSettings => open_settings(runtime, settings_host::Page::General),
+        Request::OpenAccounts => open_settings(runtime, settings_host::Page::Add),
+        Request::OpenConnection(id) => open_settings(runtime, settings_host::Page::Connection(id)),
+        Request::OpenRelay(id) => open_settings(runtime, settings_host::Page::Relay(id)),
         Request::Preview(source, kind, title, lang) => {
             let en = lang == Language::EnUs;
             if crate::desktop_dnd() || crate::desktop_fullscreen() {
@@ -853,13 +855,13 @@ fn settings_events(runtime: &TrayRuntime) {
         }
     }
 }
-fn open_settings(runtime: &TrayRuntime, accounts: bool) {
+fn open_settings(runtime: &TrayRuntime, page: settings_host::Page) {
     settings_events(runtime);
     if runtime
         .settings_window
         .borrow_mut()
         .as_mut()
-        .is_some_and(|c| c.recall(accounts))
+        .is_some_and(|c| c.recall(page))
     {
         return;
     }
@@ -882,7 +884,7 @@ fn open_settings(runtime: &TrayRuntime, accounts: bool) {
         &panel.preferences,
         refresh_seconds,
     );
-    match settings_host::Client::start(&runtime.exe, runtime.hwnd, form, panel.notice, accounts) {
+    match settings_host::Client::start(&runtime.exe, runtime.hwnd, form, panel.notice, page) {
         Ok(client) => {
             runtime.settings_window.replace(Some(client));
         }

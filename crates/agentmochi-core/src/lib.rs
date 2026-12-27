@@ -8,6 +8,7 @@ pub mod credentials;
 pub mod forecast;
 pub mod history;
 pub mod model;
+pub mod relay;
 pub mod risk;
 pub mod scheduler;
 pub mod settings;

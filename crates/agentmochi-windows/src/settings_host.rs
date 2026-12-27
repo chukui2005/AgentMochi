@@ -35,10 +35,17 @@ use windows_sys::Win32::{
 pub(crate) const MESSAGE: u32 = WM_APP + 37;
 const LIMIT: u64 = 32 * 1024;
 
+#[derive(Serialize, Deserialize, Copy, Clone)]
+pub(crate) enum Page {
+    General,
+    Add,
+    Relay(u64),
+    Connection(u64),
+}
 #[derive(Serialize, Deserialize)]
 enum Input {
-    Start(Box<SettingsForm>, String, bool),
-    Show(bool),
+    Start(Box<SettingsForm>, String, Page),
+    Show(Page),
     Notice(String),
     Error(String),
 }
@@ -86,7 +93,7 @@ impl Client {
         tray: HWND,
         form: SettingsForm,
         notice: String,
-        accounts: bool,
+        accounts: Page,
     ) -> io::Result<Self> {
         let mut child = Command::new(exe)
             .arg("--settings-window")
@@ -140,7 +147,7 @@ impl Client {
             notice,
         })
     }
-    pub fn recall(&mut self, accounts: bool) -> bool {
+    pub fn recall(&mut self, accounts: Page) -> bool {
         if !matches!(self.child.try_wait(), Ok(None)) {
             return false;
         }
@@ -168,7 +175,8 @@ fn reply(value: Reply) -> io::Result<()> {
 
 /// Only a user action in this process can start a test. No user-supplied
 /// string is interpreted as a path, executable, or command from the pipes.
-pub fn run(creator: AccountCreator, connector: crate::connections::Connector) -> io::Result<()> {
+pub fn run(creator: AccountCreator, mut services: crate::services::Services) -> io::Result<()> {
+    let connector = services.connector;
     let mut input = BufReader::new(io::stdin());
     let Input::Start(form, notice, accounts) = receive(&mut input)? else {
         return Err(invalid());
@@ -217,7 +225,8 @@ pub fn run(creator: AccountCreator, connector: crate::connections::Connector) ->
         }
         Ok(report)
     });
-    window.start_form(*form, &notice, create, accounts, connect);
+    services.connector = connect;
+    window.start_form(*form, &notice, create, accounts, services);
     let mut msg = MSG::default();
     while window.visible() {
         if unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } <= 0 {

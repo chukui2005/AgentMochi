@@ -157,7 +157,7 @@ fn authorization_header(
 }
 
 /// 读取有上限的正文：超过上限即失败，不截断解析。
-fn read_limited(reader: impl Read, limit: usize) -> Result<String, TransportError> {
+pub(crate) fn read_limited(reader: impl Read, limit: usize) -> Result<String, TransportError> {
     let mut body = Vec::new();
     let mut limited = reader.take(limit as u64 + 1);
     limited.read_to_end(&mut body).map_err(map_read_error)?;

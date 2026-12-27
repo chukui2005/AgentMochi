@@ -483,6 +483,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         }
                         if action == Action::AddAccount {
                             post_request(p.tray, &p.requests, Request::OpenAccounts);
+                        } else if let Action::Relay(id) = action {
+                            post_request(p.tray, &p.requests, Request::OpenRelay(id));
                         } else if action == Action::Settings {
                             post_request(p.tray, &p.requests, Request::OpenSettings);
                         } else if let Action::Details(id) = action {

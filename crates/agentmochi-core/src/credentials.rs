@@ -74,6 +74,20 @@ impl AuthorizedCredential {
     }
 }
 
+/// Additional entropy binds a relay credential to one site, account and
+/// immutable mapping. The caller stores the sealed blob with that mapping.
+pub fn seal_relay(binding: &[u8], secret: &[u8]) -> Result<Vec<u8>> {
+    let mut scope = b"AgentMochi/relay/v1/".to_vec();
+    scope.extend_from_slice(binding);
+    dpapi(secret, &scope, Operation::Protect).map(|bytes| bytes.to_vec())
+}
+pub fn open_relay<T>(binding: &[u8], sealed: &[u8], apply: impl FnOnce(&[u8]) -> T) -> Result<T> {
+    let mut scope = b"AgentMochi/relay/v1/".to_vec();
+    scope.extend_from_slice(binding);
+    let value = dpapi(sealed, &scope, Operation::Unprotect)?;
+    Ok(apply(&value))
+}
+
 enum Operation {
     Protect,
     Unprotect,

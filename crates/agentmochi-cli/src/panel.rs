@@ -317,13 +317,13 @@ fn refresh_guidance(provider: Provider, language: Language) -> String {
     match provider {
         Provider::Codex => localized(
             language,
-            "面板暂不支持刷新 Codex；请在终端运行 agentmochi refresh <账号 ID> --codex-exe <绝对路径>",
-            "Refreshing Codex from the panel is not supported; run agentmochi refresh <account-id> --codex-exe <absolute path> in a terminal",
+            "点击「连接与授权」，核对 Codex 登录和本机程序后查询一次。",
+            "Open Connections and verify the Codex sign-in and executable for a one-time check.",
         ),
         Provider::GithubCopilot => localized(
             language,
-            "面板暂不支持刷新 GitHub Copilot；请在终端运行 agentmochi refresh <账号 ID> --copilot-runtime <绝对 copilot-runtime.exe 路径>",
-            "Refreshing GitHub Copilot from the panel is not supported; run agentmochi refresh <account-id> --copilot-runtime <absolute copilot-runtime.exe path> in a terminal",
+            "点击「连接与授权」，核对 Copilot 登录并选择 copilot-runtime.exe。",
+            "Open Connections and verify the current Copilot sign-in and copilot-runtime.exe.",
         ),
         Provider::Cursor => localized(
             language,

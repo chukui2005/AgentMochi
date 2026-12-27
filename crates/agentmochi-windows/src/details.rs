@@ -81,6 +81,7 @@ impl Accounts {
 }
 pub enum Command {
     Refresh(Detail),
+    Connect(u64),
     Switch(Detail),
     Provider,
     All,
@@ -253,11 +254,25 @@ impl Content for Accounts {
         });
         footer(ui, |u| {
             if let Some(r) = row {
-                if u.add_enabled_ui(r.confirmation.is_some() && r.account.enabled, |u| {
-                    primary(u, if en { "Refresh" } else { "刷新账号" })
-                })
-                .inner
-                .clicked()
+                use agentmochi_core::model::Provider;
+                if matches!(
+                    r.account.provider,
+                    Provider::Codex | Provider::GithubCopilot
+                ) {
+                    if u.add_enabled_ui(r.account.enabled, |u| {
+                        primary(u, if en { "Connections" } else { "连接与授权" })
+                    })
+                    .inner
+                    .clicked()
+                    {
+                        action = Some(Command::Connect(r.account.id));
+                    }
+                } else if u
+                    .add_enabled_ui(r.confirmation.is_some() && r.account.enabled, |u| {
+                        primary(u, if en { "Refresh" } else { "刷新账号" })
+                    })
+                    .inner
+                    .clicked()
                 {
                     action = Some(Command::Refresh(r.clone()));
                 }
@@ -297,6 +312,7 @@ impl Content for Accounts {
         let lang = w.state.borrow().panel.language;
         let mut notice = None;
         match a {
+            Command::Connect(id) => w.send(Request::OpenConnection(id)),
             Command::Refresh(r) => {
                 if r.account.enabled
                     && let (Some(prompt), Some(action)) =

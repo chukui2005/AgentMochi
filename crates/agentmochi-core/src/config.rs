@@ -64,12 +64,25 @@ impl Config {
     }
 }
 
-pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Write through a temporary file in the same directory. A Windows reader
+/// without FILE_SHARE_DELETE can temporarily block the final rename.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     fs::create_dir_all(parent)?;
     let mut temp = NamedTempFile::new_in(parent)?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
+    #[cfg(windows)]
+    for ms in [4, 12, 32, 64, 100] {
+        match temp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(e) if matches!(e.error.raw_os_error(), Some(5 | 32 | 33)) => {
+                temp = e.file;
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            Err(e) => return Err(e.error),
+        }
+    }
     temp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }

@@ -65,6 +65,8 @@ pub enum Request {
     /// 打开原生设置窗口。
     OpenSettings,
     OpenAccounts,
+    OpenRelay(u64),
+    OpenConnection(u64),
     Preview(
         SpriteSource,
         agentmochi_core::alerts::EventKind,

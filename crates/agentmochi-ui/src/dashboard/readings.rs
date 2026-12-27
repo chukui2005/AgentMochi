@@ -167,14 +167,22 @@ impl View {
         self.primary(
             c,
             [424. - w, 474., w, 36.],
-            Action::Details(e.id),
-            tr("账号详情", "Account details"),
+            if let Some(id) = s.key.strip_prefix("relay/").and_then(|s| s.parse().ok()) {
+                Action::Relay(id)
+            } else {
+                Action::Details(e.id)
+            },
+            if s.key.starts_with("relay/") {
+                tr("管理站点", "Manage site")
+            } else {
+                tr("账号详情", "Account details")
+            },
         );
     }
 
     fn single(&self, c: &mut dyn Paint, s: &Series, r: &Reading<'_>, title: &str, ink: u32) {
         let tr = tr(self.en);
-        let money = !s.is_percentage() && !s.unit.is_empty();
+        let money = !s.unlimited && !s.is_percentage() && !s.unit.is_empty();
         let limits = money && s.points.len() >= 2 && s.label == "Balance";
         let w = if limits { 212. } else { 376. };
         let suffix = if money && r.value.is_some() {

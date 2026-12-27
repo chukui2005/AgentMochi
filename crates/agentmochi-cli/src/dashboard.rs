@@ -132,9 +132,7 @@ fn append(series: &mut Vec<Series>, mut sample: Series, at: i64) {
 
 pub fn load(root: &Path, urgent: &[agentmochi_core::model::Account]) -> Board {
     let now = agentmochi_ui::now();
-    let Ok(config) = ConfigStore::new(root).load() else {
-        return Board::default();
-    };
+    let config = ConfigStore::new(root).load().unwrap_or_default();
     let mut board = Board::default();
     let mut locals = local_accounts(root, &config, now);
     crate::summary::apply_session(root, &mut locals, now, config.refresh_seconds);
@@ -194,6 +192,7 @@ pub fn load(root: &Path, urgent: &[agentmochi_core::model::Account]) -> Board {
             history_error,
         });
     }
+    crate::relays::append_to(&mut board, root, now);
     board
 }
 

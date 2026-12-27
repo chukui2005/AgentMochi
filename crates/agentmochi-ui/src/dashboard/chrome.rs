@@ -1,7 +1,10 @@
 use super::*;
 
 pub(super) fn focus(c: &mut dyn Paint, [x, y, w, h]: Bounds, hit: Hit) {
-    let primary = matches!(hit, Hit::Action(Action::Details(_) | Action::AddAccount));
+    let primary = matches!(
+        hit,
+        Hit::Action(Action::Details(_) | Action::AddAccount | Action::Relay(_))
+    );
     let ink = if primary { CARD } else { BLUE };
     for [a, b, dx, dy] in [
         [x + 3., y + 3., w - 6., 1.5],
