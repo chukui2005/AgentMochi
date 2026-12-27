@@ -185,6 +185,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 connector: agentmochi_cli::connections::service(root.clone()),
                 statistics: agentmochi_cli::statistics::service(root.clone()),
                 updates: agentmochi_cli::updates::service(root.clone()),
+                sprites: agentmochi_cli::sprites::service(root.clone()),
                 plans: std::sync::Arc::new({
                     let root = root.clone();
                     move |task| agentmochi_core::subscriptions::execute(&root, task)

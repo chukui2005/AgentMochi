@@ -2,6 +2,8 @@
 import argparse
 import hashlib
 from pathlib import Path
+import shutil
+import stat
 import subprocess as sp
 import tempfile
 import tomllib
@@ -86,6 +88,30 @@ def manifest(directory, installer):
     print('Validated WinGet manifests', ID, VERSION)
 
 
+SPRITES = ('claude_code', 'codex', 'deepseek', 'kimi', 'grok', 'gemini', 'doubao', 'qwen')
+
+
+def sprite_files(source):
+    """Only trusted local release tooling and the client's own fixed catalog."""
+    if source.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError('No redirected input directory')
+    paths = [source / f'{name}.pack' for name in SPRITES]
+    for path in paths:
+        if (path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or not path.is_file() or not 0 < path.stat().st_size <= 32 * 1024 * 1024):
+            raise ValueError('Invalid sprite asset')
+    cmd = ['cargo', 'run', '--offline', '--locked', '--quiet', '-p', 'agentmochi-cli',
+           '--features', 'agentmochi-windows/text-marks', '--example', 'sprite-catalog',
+           '--', source.resolve(strict=True)]
+    rows = sp.run(cmd, cwd=ROOT, check=True, stdout=sp.PIPE,
+                  creationflags=sp.CREATE_NO_WINDOW).stdout.decode('ascii').splitlines()
+    expected = [f'{p.name} {p.stat().st_size} {checksum(p)} 180' for p in paths]
+    if rows != expected:
+        raise ValueError('Pack list or digest differs from client catalog')
+    print('Verified eight AMHD v3 packs, 24 clips and 1,440 frames')
+    return paths
+
+
 def build(args):
     folder = args.folder.resolve()
     folder.mkdir(parents=True, exist_ok=True)
@@ -112,6 +138,15 @@ def build(args):
             run(binary, 'update', 'verify', tmp)
             files.extend([tmp / 'update.json', tmp / 'update.sig'])
         files.append(winget)
+        if args.sprite_packs:
+            # Copy by allowlist only. Full packs never enter the installer,
+            # portable archive, WinGet zip or two-artifact update manifest.
+            for pack in sprite_files(args.sprite_packs):
+                candidate = tmp / pack.name
+                shutil.copyfile(pack, candidate)
+                if checksum(candidate) != checksum(pack):
+                    raise ValueError('Pack changed during staging')
+                files.append(candidate)
         checks = tmp / 'SHA256SUMS'
         checks.write_text(''.join(f'{checksum(p)}  {p.name}\n' for p in files),
                           encoding='ascii', newline='\n')
@@ -138,6 +173,7 @@ if __name__ == '__main__':
     parser.add_argument('--binary', type=Path)
     parser.add_argument('--icon', type=Path, required=True)
     parser.add_argument('--makensis', type=Path, required=True)
+    parser.add_argument('--sprite-packs', type=Path, help='Approved standalone AMHD release inputs')
     parser.add_argument('--sign', action='store_true', help='Requires the local DPAPI key')
     parser.add_argument('--qa', action='store_true', help='Exercise upgrade and rollback in /LOCAL mode')
     parser.add_argument('--baseline', type=Path, help='Trusted previous version of agentmochi.exe')

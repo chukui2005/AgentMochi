@@ -605,21 +605,31 @@ pub fn set_session_quota(
     });
     Ok(())
 }
-pub(crate) fn apply_session(root: &Path, locals: &mut [LocalAccount], now: i64, refresh: u32) {
-    let Ok(mut slot) = SESSION.lock() else { return };
-    let Some(session) = slot.as_ref() else { return };
+pub(crate) fn apply_session(
+    root: &Path,
+    locals: &mut [LocalAccount],
+    now: i64,
+    refresh: u32,
+) -> i64 {
+    let Ok(mut slot) = SESSION.lock() else {
+        return 0;
+    };
+    let Some(session) = slot.as_ref() else {
+        return 0;
+    };
     if root != session.root {
-        return;
+        return 0;
     }
     let target = locals.iter_mut().find(|l| l.account == session.account);
     let Some(local) =
         target.filter(|_| now < session.expires && now >= session.snapshot.last_attempt_unix)
     else {
         *slot = None;
-        return;
+        return 0;
     };
     local.data = LocalData::Snapshot(session.snapshot.clone());
     local.observation = observe_local(&local.account, refresh, now, &local.data);
+    session.expires
 }
 
 fn observe_local(
@@ -723,7 +733,7 @@ fn observe_snapshot(
 }
 
 /// 把单个安全指标转为摘要值。GLM 原始 percentage 方向未实测，不推算剩余。
-fn metric_value(metric: &SafeMetric, now_unix: i64) -> Option<Value> {
+pub(crate) fn metric_value(metric: &SafeMetric, now_unix: i64) -> Option<Value> {
     match metric {
         SafeMetric::Balance(BalanceMetric::Balance(amount)) => {
             amount.available.map(|value| Value::Amount {

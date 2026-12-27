@@ -652,7 +652,7 @@ fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
         details.update(&panel, &panel.summary);
     }
     if let Some(client) = runtime.settings_window.borrow_mut().as_mut() {
-        client.update(&panel.notice, settings.privacy);
+        client.update(&panel.notice, settings.privacy, panel.sprite_links);
     }
     let entered_privacy = !runtime.private.replace(settings.privacy) && settings.privacy;
     if (entered_privacy || !settings.alerts.character_enabled)
@@ -894,7 +894,14 @@ fn open_settings(runtime: &TrayRuntime, page: settings_host::Page) {
         &panel.preferences,
         refresh_seconds,
     );
-    match settings_host::Client::start(&runtime.exe, runtime.hwnd, form, panel.notice, page) {
+    match settings_host::Client::start(
+        &runtime.exe,
+        runtime.hwnd,
+        form,
+        panel.notice,
+        page,
+        panel.sprite_links,
+    ) {
         Ok(client) => {
             runtime.settings_window.replace(Some(client));
         }

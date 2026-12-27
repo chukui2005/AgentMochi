@@ -10,6 +10,7 @@ use crate::{
 use agentmochi_core::{
     alerts::EventKind,
     settings::{Language, SettingsForm},
+    sprites::Links,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -44,11 +45,13 @@ pub(crate) enum Page {
 }
 #[derive(Serialize, Deserialize)]
 enum Input {
-    Start(Box<SettingsForm>, String, Page),
+    Start(Box<SettingsForm>, String, Page, Box<Links>),
+    Sprites(Box<Links>),
     Show(Page),
     Privacy(bool),
     Notice(String),
     Error(String),
+    Stop,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -87,6 +90,7 @@ pub(crate) struct Client {
     tx: SyncSender<Input>,
     pub replies: Receiver<Reply>,
     privacy: bool,
+    links: Links,
     notice: String,
 }
 impl Client {
@@ -96,6 +100,7 @@ impl Client {
         form: SettingsForm,
         notice: String,
         accounts: Page,
+        links: Links,
     ) -> io::Result<Self> {
         let mut child = Command::new(exe)
             .arg("--settings-window")
@@ -141,13 +146,20 @@ impl Client {
                 }
             })?;
         let privacy = form.privacy;
-        tx.try_send(Input::Start(Box::new(form), notice.clone(), accounts))
-            .map_err(|_| invalid())?;
+        let links = if privacy { Links::default() } else { links };
+        tx.try_send(Input::Start(
+            Box::new(form),
+            notice.clone(),
+            accounts,
+            Box::new(links),
+        ))
+        .map_err(|_| invalid())?;
         Ok(Self {
             child,
             tx,
             replies,
             privacy,
+            links,
             notice,
         })
     }
@@ -163,9 +175,13 @@ impl Client {
             Err(mpsc::TrySendError::Disconnected(_))
         )
     }
-    pub fn update(&mut self, notice: &str, privacy: bool) {
+    pub fn update(&mut self, notice: &str, privacy: bool, links: Links) {
         if self.privacy != privacy && self.tx.try_send(Input::Privacy(privacy)).is_ok() {
             self.privacy = privacy;
+        }
+        let links = if privacy { Links::default() } else { links };
+        if self.links != links && self.tx.try_send(Input::Sprites(Box::new(links))).is_ok() {
+            self.links = links;
         }
         if self.notice != notice && self.tx.try_send(Input::Notice(notice.into())).is_ok() {
             self.notice = notice.into();
@@ -185,7 +201,7 @@ fn reply(value: Reply) -> io::Result<()> {
 pub fn run(creator: AccountCreator, mut services: crate::services::Services) -> io::Result<()> {
     let connector = services.connector;
     let mut input = BufReader::new(io::stdin());
-    let Input::Start(form, notice, accounts) = receive(&mut input)? else {
+    let Input::Start(form, notice, accounts, links) = receive(&mut input)? else {
         return Err(invalid());
     };
     unsafe {
@@ -206,8 +222,9 @@ pub fn run(creator: AccountCreator, mut services: crate::services::Services) -> 
                     PostMessageW(hwnd as HWND, MESSAGE, 0, 0);
                 }
             }
+            let _ = tx.send(Input::Stop);
             unsafe {
-                PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+                PostMessageW(hwnd as HWND, MESSAGE, 0, 0);
             }
         })?;
     let icon = tray::create_icon().ok();
@@ -234,16 +251,19 @@ pub fn run(creator: AccountCreator, mut services: crate::services::Services) -> 
     });
     services.connector = connect;
     window.start_form(*form, &notice, create, accounts, services);
+    window.update_links(*links);
     let mut msg = MSG::default();
-    while window.visible() {
+    'editor: while window.visible() {
         if unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } <= 0 {
             break;
         }
         if msg.message == MESSAGE {
             for event in rx.try_iter() {
                 match event {
+                    Input::Stop => break 'editor,
                     Input::Show(accounts) => window.recall(accounts),
                     Input::Notice(s) => window.update_notice(&s),
+                    Input::Sprites(links) => window.update_links(*links),
                     Input::Privacy(enabled) => window.update_privacy(enabled),
                     Input::Error(s) => window.set_notice(Some(s)),
                     Input::Start(..) => return Err(invalid()),

@@ -1,7 +1,9 @@
 //! Settings drafts and independent account onboarding.
 mod connections;
 mod onboarding;
+mod portraits;
 mod relays;
+mod sprites;
 mod statistics;
 mod subscriptions;
 mod updates;
@@ -53,8 +55,8 @@ const PAGES: [(&str, &str, &str, &str); 10] = [
     (
         "精灵",
         "Sprites",
-        "触发预警时，精灵在屏幕右下角短暂出现。",
-        "Sprites appear briefly in the lower right on alerts.",
+        "按需安装皮肤。预警时，精灵在屏幕右下角显示 5 秒。",
+        "Download on demand. Alerts appear for five seconds.",
     ),
     (
         "添加账号",
@@ -135,7 +137,7 @@ pub fn labels(language: Language) -> Labels {
             slots3: "Three smart slots (off = two)",
             urgent: "Urgent services take priority",
             toast: "Windows notifications",
-            character: "Show a 5-second sprite alert",
+            character: "Show sprites on alerts",
             quiet_enabled: "Enable custom quiet hours",
             refresh: "Refresh interval (seconds)",
             warning: "Warning threshold (%)",
@@ -149,7 +151,7 @@ pub fn labels(language: Language) -> Labels {
             carousel_all: "Rotate normal services (off = pinned only)",
             carousel_interval: "Carousel interval (3–60 s)",
             active_window: "Activity expiry (s)",
-            skin_note: "Preview or import a skin…",
+            skin_note: "Local skins…",
             save: "Save",
             close: "Close",
             invalid: "Invalid settings (check thresholds, ranges and HH:MM). Nothing was saved.",
@@ -164,7 +166,7 @@ pub fn labels(language: Language) -> Labels {
             slots3: "显示三格（关闭时显示两格）",
             urgent: "优先显示告急服务",
             toast: "Windows 通知",
-            character: "显示 5 秒精灵动画",
+            character: "预警时显示精灵",
             quiet_enabled: "启用自定义免打扰时段",
             refresh: "刷新间隔 · 秒",
             warning: "警告阈值 · %",
@@ -178,7 +180,7 @@ pub fn labels(language: Language) -> Labels {
             carousel_all: "轮播全部正常服务 · 关闭时仅轮播置顶",
             carousel_interval: "轮播间隔 · 3–60 秒",
             active_window: "活跃过期窗口 · 秒",
-            skin_note: "预览或导入皮肤…",
+            skin_note: "本地皮肤…",
             save: "保存",
             close: "关闭",
             invalid: "设置无效（请检查阈值倒置、范围或 HH:MM），未保存任何更改。",
@@ -322,6 +324,7 @@ pub struct Draft {
     plans: subscriptions::Form,
     statistics: statistics::Form,
     updates: updates::Form,
+    sprites: sprites::Form,
     skin_jobs: Vec<std::thread::JoinHandle<()>>,
     form: SettingsForm,
     refresh: String,
@@ -352,6 +355,11 @@ pub enum Command {
     Save,
     Close,
     Skin(Pos2),
+    Preview(
+        agentmochi_core::sprites::Pack,
+        agentmochi_core::alerts::EventKind,
+    ),
+    ConnectService(Provider),
     Details(u64),
     Connect(u64),
     Add(Provider),
@@ -370,6 +378,7 @@ impl Draft {
             plans: Default::default(),
             statistics: Default::default(),
             updates: Default::default(),
+            sprites: Default::default(),
             skin_jobs: Vec::new(),
             refresh: f.refresh_seconds.to_string(),
             retention: f.history_retention_days.to_string(),
@@ -513,6 +522,7 @@ impl SettingsWindow {
         draft.statistics.service = Some(services.statistics);
         draft.updates.service = Some(services.updates);
         draft.updates.open();
+        draft.sprites.open(services.sprites);
         self.state.replace(draft);
         self.recall(page);
     }
@@ -544,6 +554,7 @@ impl SettingsWindow {
         draft.relays.finish();
         draft.plans.finish();
         draft.updates.finish();
+        draft.sprites.finish();
         draft.statistics.finish();
         for work in draft.skin_jobs.drain(..) {
             let _ = work.join();
@@ -572,6 +583,10 @@ impl SettingsWindow {
     #[cfg(test)]
     pub fn update(&self, panel: &crate::Panel, _settings: &Settings) {
         self.update_notice(&panel.notice);
+    }
+    pub fn update_links(&self, links: agentmochi_core::sprites::Links) {
+        self.state.borrow_mut().sprites.update_links(links);
+        self.redraw();
     }
     pub fn update_privacy(&self, enabled: bool) {
         let mut draft = self.state.borrow_mut();
@@ -648,7 +663,18 @@ fn field(ui: &mut Ui, name: &str, value: &mut String, width: f32) {
 }
 impl Content for Draft {
     type Action = Command;
+    fn allow_close(&mut self) -> bool {
+        if self.sprites.allow_close() {
+            true
+        } else {
+            self.account.clear_key();
+            self.relays.clear();
+            self.page = 3;
+            false
+        }
+    }
     fn closing(&mut self) {
+        self.sprites.cancel();
         self.updates.cancel();
         self.account.clear_key()
     }
@@ -663,6 +689,9 @@ impl Content for Draft {
         let t = labels(f.language);
         let private = f.privacy || self.saved_privacy;
         self.updates.poll(ui);
+        self.skin_jobs.retain(|job| !job.is_finished());
+        self.sprites.poll(ui, private, !self.skin_jobs.is_empty());
+        let recommendations = self.sprites.count();
         sidebar(ui, if en { "Settings" } else { "设置" }, |u| {
             let symbols = [
                 Symbol::General,
@@ -687,7 +716,11 @@ impl Content for Draft {
                         .hline(r.shrink2(vec2(12., 0.)).x_range(), r.center().y, (1., LINE));
                     u.add_space(6.);
                 }
-                let title = if i == 9 && self.updates.info.newer() {
+                let badge;
+                let title = if i == 3 && recommendations > 0 {
+                    badge = format!("{} · {recommendations}", if en { eng } else { zh });
+                    &badge
+                } else if i == 9 && self.updates.info.newer() {
                     if en {
                         "Update available"
                     } else {
@@ -700,8 +733,14 @@ impl Content for Draft {
                 };
                 if nav(u, title, i == self.page, Some(symbol)) && self.page != i {
                     self.account.clear_key();
+                    if self.page == 5 {
+                        self.sprites.hide_offer();
+                    }
                     if self.page == 6 {
                         self.relays.clear();
+                    }
+                    if i == 3 {
+                        self.sprites.refresh();
                     }
                     if i == 9 {
                         self.updates.open();
@@ -751,8 +790,13 @@ impl Content for Draft {
             return self.account.draw(ui, en);
         }
         header(ui, if en { eng } else { zh }, if en { desc } else { sub });
+        if self.page == 3 {
+            return self
+                .sprites
+                .draw(ui, en, &mut f.character_enabled, &self.notice);
+        }
         if self.page == 5 {
-            return self.connections.draw(ui, en);
+            return self.connections.draw(ui, en, &mut self.sprites);
         }
         if self.page == 9 {
             return self.updates.draw(ui, en);
@@ -858,16 +902,7 @@ impl Content for Draft {
                         }
                     });
                 }
-                _ => {
-                    group(u, |u| {
-                        toggle(u, t.character, &mut f.character_enabled);
-                        u.separator();
-                        let r = u.add(Button::new(RichText::new(t.skin_note).color(INK)).min_size(vec2(u.available_width(), 44.)));
-                        if r.clicked() {
-                            action = Some(Command::Skin(r.rect.left_bottom()));
-                        }
-                    });
-                }
+                _ => unreachable!("separate settings page"),
             });
         });
         footer(ui, |u| {
@@ -917,6 +952,25 @@ impl Content for Draft {
             Command::Details(id) => {
                 w.send(Request::Open(crate::interact::View::Account(id)));
             }
+            Command::Preview(pack, kind) => {
+                let lang = w.state.borrow().form.language;
+                let en = lang.is_en();
+                w.send(Request::Preview(
+                    crate::interact::SpriteSource::Downloaded(pack),
+                    kind,
+                    format!(
+                        "{} · {}",
+                        if en { "Preview" } else { "预览" },
+                        pack.name(en)
+                    ),
+                    lang,
+                ));
+            }
+            Command::ConnectService(provider) => {
+                let mut draft = w.state.borrow_mut();
+                draft.connections.for_provider(provider);
+                draft.page = 5;
+            }
             Command::Connect(id) => {
                 let mut draft = w.state.borrow_mut();
                 draft.connections.inspect(Some(id));
@@ -957,6 +1011,8 @@ impl Content for Draft {
             Command::Skin(pos) => {
                 let en = w.state.borrow().form.language.is_en();
                 skin_menu::show(w.hwnd, en, w, w.screen(pos));
+                w.state.borrow_mut().sprites.refresh();
+                w.redraw();
             }
         }
     }

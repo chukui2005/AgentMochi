@@ -8,7 +8,10 @@ description = "服务数据适配器"
 
 [dependencies]
 agentmochi-core = { path = "../agentmochi-core" }
-# 只启用阻塞客户端、rustls 与系统代理。保持 HTTPS 校验，不引入 OpenSSL。
+# 精灵下载在当前工作线程上运行，可在等待响应体时取消。复用现有依赖。
+bytes = "1"
+tokio = { version = "1", features = ["rt", "time"] }
+# 保持 HTTPS 校验和系统代理，不引入 OpenSSL。
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "system-proxy"] }
 rust_decimal = { version = "1", default-features = false, features = ["serde-str"] }
 serde = { version = "1", features = ["derive"] }

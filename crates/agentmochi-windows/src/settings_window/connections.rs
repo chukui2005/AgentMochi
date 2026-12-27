@@ -8,6 +8,7 @@ pub(super) struct Form {
     pending: Option<Receiver<Result<Report, State>>>,
     report: Report,
     selected: Option<u64>,
+    target: Option<Provider>,
     path: String,
     confirm: bool,
     detecting: bool,
@@ -47,6 +48,10 @@ impl Form {
             self.report.state = State::Failed
         }
     }
+    pub fn for_provider(&mut self, p: Provider) {
+        self.target = Some(p);
+        self.inspect(None);
+    }
     pub fn inspect(&mut self, id: Option<u64>) {
         if self.pending.is_some() {
             return;
@@ -72,7 +77,7 @@ impl Form {
         self.confirm = false;
         self.report.state = State::Ready;
     }
-    fn poll(&mut self, ui: &Ui) {
+    fn poll(&mut self, ui: &Ui, sprites: &mut sprites::Form) {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Err(TryRecvError::Empty) => ui
@@ -89,7 +94,16 @@ impl Form {
                             self.report = r;
                             if self.detecting {
                                 let selected = self
-                                    .selected
+                                    .target
+                                    .take()
+                                    .and_then(|p| {
+                                        self.report
+                                            .entries
+                                            .iter()
+                                            .find(|e| e.account.enabled && e.account.provider == p)
+                                            .map(|e| e.account.id)
+                                    })
+                                    .or(self.selected)
                                     .filter(|id| {
                                         self.report.entries.iter().any(|e| e.account.id == *id)
                                     })
@@ -98,12 +112,30 @@ impl Form {
                             }
                         }
                     }
+                    if !self.detecting
+                        && let Some(row) = self
+                            .report
+                            .entries
+                            .iter()
+                            .find(|e| Some(e.account.id) == self.selected)
+                    {
+                        let p = row.account.provider;
+                        match self.report.state {
+                            State::Success if row.account.enabled => sprites.connected(p),
+                            State::Disabled
+                            | State::Auth
+                            | State::Changed
+                            | State::Expired
+                            | State::Waiting => sprites.invalidate(p),
+                            _ => {}
+                        }
+                    }
                 }
             }
         }
     }
-    pub fn draw(&mut self, ui: &mut Ui, en: bool) -> Option<Command> {
-        self.poll(ui);
+    pub fn draw(&mut self, ui: &mut Ui, en: bool, sprites: &mut sprites::Form) -> Option<Command> {
+        self.poll(ui, sprites);
         let tr = |zh, eng| if en { eng } else { zh };
         let busy = self.pending.is_some();
         let mut action = None;
@@ -217,6 +249,7 @@ impl Form {
                             });
                         }
                     });
+                    if a.enabled {sprites.inline_row(u,p,en);}
                     if row.monitoring || (a.enabled && supported && !runtime) {
                         group(u, |u| {
                             u.horizontal(|u| {
@@ -289,8 +322,10 @@ impl Form {
             u.add(Label::new(RichText::new(msg).color(SUB).size(13.)).wrap());
         });
         if let Some(id) = picked {
+            sprites.hide_offer();
             self.choose(Some(id))
         } else if let Some(job) = job {
+            sprites.hide_offer();
             self.start(job)
         }
         action

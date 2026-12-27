@@ -9,6 +9,7 @@ pub struct Services {
     pub plans: Plans,
     pub statistics: Statistics,
     pub updates: Updates,
+    pub sprites: Sprites,
 }
 
 use agentmochi_core::subscriptions::{Overview, Result as PlanResult, Task};
@@ -54,7 +55,19 @@ pub enum StatisticsReply {
 }
 pub type Statistics = Arc<dyn Fn(StatisticsJob) -> UsageResult<StatisticsReply> + Send + Sync>;
 
+use agentmochi_core::sprites::{self, Pack, Transfer, store::Local};
 use agentmochi_core::update;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpriteJob {
+    Inspect { verify: bool },
+    Install,
+    Remove,
+    Dismiss,
+    Seen,
+}
+
+pub type Sprites = Arc<dyn Fn(SpriteJob, Pack, &Transfer) -> sprites::Result<Local> + Send + Sync>;
+
 pub type Updates = Arc<
     dyn Fn(update::Job, Arc<std::sync::atomic::AtomicBool>) -> update::Result<update::Info>
         + Send

@@ -46,42 +46,46 @@ fn client() -> Result<Client> {
         .build()
         .map_err(|_| Issue::Network)
 }
-fn get(
-    c: &Client,
+struct Reply<T> {
+    status: u16,
+    size: Option<u64>,
+    target: Option<String>,
+    body: T,
+}
+
+fn request<T>(
     location_str: &str,
     limit: u64,
     timeout: u64,
     cancel: &AtomicBool,
-) -> Result<Response> {
+    mut send: impl FnMut(&Url, Duration) -> Result<Reply<T>>,
+) -> Result<Reply<T>> {
     let mut url = Url::parse(location_str).map_err(|_| Issue::Location)?;
     let start = std::time::Instant::now();
     for _ in 0..4 {
         cancelled(cancel)?;
-        if !location(&url) {
+        if !location(&url)
+            || url.fragment().is_some()
+            || (url.domain() == Some("github.com") && url.as_str() != location_str)
+        {
             return Err(Issue::Location);
         }
         let left = Duration::from_secs(timeout)
             .checked_sub(start.elapsed())
+            .filter(|d| !d.is_zero())
             .ok_or(Issue::Network)?;
-        let r = c
-            .get(url.clone())
-            .timeout(left)
-            .send()
-            .map_err(|_| Issue::Network)?;
-        match r.status().as_u16() {
+        let r = send(&url, left)?;
+        cancelled(cancel)?;
+        match r.status {
             200 => {
-                if r.content_length().is_some_and(|n| n > limit) {
+                if r.size.is_some_and(|n| n > limit) {
                     return Err(Issue::Package);
                 }
                 return Ok(r);
             }
             301 | 302 | 303 | 307 | 308 if location_str != FEED => {
-                let target = r
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|h| h.to_str().ok())
-                    .ok_or(Issue::Location)?;
-                url = url.join(target).map_err(|_| Issue::Location)?;
+                let target = r.target.ok_or(Issue::Location)?;
+                url = url.join(&target).map_err(|_| Issue::Location)?;
             }
             404 => return Err(Issue::NotFound),
             _ => return Err(Issue::Network),
@@ -89,6 +93,146 @@ fn get(
     }
     Err(Issue::Location)
 }
+
+fn fetch(c: &Client, url: &Url, timeout: Duration) -> Result<Reply<Response>> {
+    let body = c
+        .get(url.clone())
+        .timeout(timeout)
+        .send()
+        .map_err(|_| Issue::Network)?;
+    Ok(Reply {
+        status: body.status().as_u16(),
+        size: body.content_length(),
+        target: body
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|h| h.to_str().ok())
+            .map(String::from),
+        body,
+    })
+}
+
+fn get(
+    c: &Client,
+    location_str: &str,
+    limit: u64,
+    timeout: u64,
+    cancel: &AtomicBool,
+) -> Result<Response> {
+    Ok(request(location_str, limit, timeout, cancel, |url, left| {
+        fetch(c, url, left)
+    })?
+    .body)
+}
+
+use agentmochi_core::sprites::{self, Pack, Problem};
+
+fn sprite_with<T>(
+    pack: Pack,
+    cancel: &AtomicBool,
+    send: impl FnMut(&Url, Duration) -> Result<Reply<T>>,
+) -> sprites::Result<T> {
+    let url = format!("{ASSETS}/{}/{}", sprites::REVISION, pack.filename());
+    let reply =
+        request(&url, pack.info().bytes, 120, cancel, send).map_err(|issue| match issue {
+            Issue::Cancelled => Problem::Cancelled,
+            Issue::NotFound => Problem::NotFound,
+            Issue::Location => Problem::Location,
+            Issue::Package => Problem::Invalid,
+            _ => Problem::Network,
+        })?;
+    if reply.size.is_some_and(|n| n != pack.info().bytes) {
+        return Err(Problem::Invalid);
+    }
+    Ok(reply.body)
+}
+
+// The blocking update client cannot interrupt a stalled read. Drive the same
+// HTTPS/redirect policy on the settings worker, with cancellation while
+// awaiting headers or a chunk. No network worker survives the response.
+fn interruptible<T>(
+    rt: &tokio::runtime::Runtime,
+    cancel: &AtomicBool,
+    op: impl std::future::Future<Output = std::result::Result<T, reqwest::Error>>,
+) -> Result<T> {
+    rt.block_on(async {
+        let mut op = std::pin::pin!(op);
+        loop {
+            cancelled(cancel)?;
+            if let Ok(out) = tokio::time::timeout(Duration::from_millis(80), &mut op).await {
+                cancelled(cancel)?;
+                return out.map_err(|_| Issue::Network);
+            }
+        }
+    })
+}
+
+struct SpriteBody<'a> {
+    chunk: bytes::Bytes,
+    response: reqwest::Response,
+    runtime: tokio::runtime::Runtime,
+    cancel: &'a AtomicBool,
+}
+impl Read for SpriteBody<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        while self.chunk.is_empty() {
+            let next = interruptible(&self.runtime, self.cancel, self.response.chunk())
+                .map_err(std::io::Error::other)?;
+            let Some(chunk) = next else {
+                return Ok(0);
+            };
+            self.chunk = chunk;
+        }
+        let n = out.len().min(self.chunk.len());
+        out[..n].copy_from_slice(&self.chunk.split_to(n));
+        Ok(n)
+    }
+}
+
+/// Called only by a settings installation job. A separate, unauthenticated
+/// client never receives a service credential, account, or arbitrary URL.
+pub fn sprite(pack: Pack, cancel: &AtomicBool) -> sprites::Result<impl Read + '_> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Problem::Network)?;
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(20))
+        .user_agent("AgentMochi-Update")
+        .build()
+        .map_err(|_| Problem::Network)?;
+    let response = sprite_with(pack, cancel, |url, left| {
+        let body = interruptible(
+            &runtime,
+            cancel,
+            client.get(url.clone()).timeout(left).send(),
+        )?;
+        Ok(Reply {
+            status: body.status().as_u16(),
+            size: body.content_length(),
+            target: body
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|h| h.to_str().ok())
+                .map(String::from),
+            body,
+        })
+    })?;
+    Ok(SpriteBody {
+        runtime,
+        response,
+        chunk: bytes::Bytes::new(),
+        cancel,
+    })
+}
+
 fn small(c: &Client, url: &str, max: u64, cancel: &AtomicBool) -> Result<Vec<u8>> {
     let mut r = get(c, url, max, 15, cancel)?.take(max + 1);
     let mut data = Vec::new();
@@ -151,6 +295,115 @@ pub fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn empty(status: u16, target: Option<&str>, size: Option<u64>) -> Result<Reply<()>> {
+        Ok(Reply {
+            status,
+            target: target.map(String::from),
+            size,
+            body: (),
+        })
+    }
+    #[test]
+    fn sprite_uses_exact_pinned_asset_no_login_or_user_data() {
+        let cancel = AtomicBool::new(false);
+        for p in Pack::ALL {
+            let mut count = 0;
+            sprite_with(p, &cancel, |url, duration| {
+                assert!(duration <= Duration::from_secs(120));
+                count += 1;
+                if count == 1 {
+                    assert_eq!(url.as_str(), format!("{ASSETS}/v0.0.21/{}", p.filename()));
+                    assert!(url.query().is_none() && url.username().is_empty());
+                    empty(
+                        302,
+                        Some("https://release-assets.githubusercontent.com/asset?ticket=example"),
+                        None,
+                    )
+                } else {
+                    empty(200, None, Some(p.info().bytes))
+                }
+            })
+            .unwrap();
+            assert_eq!(count, 2);
+        }
+    }
+
+    #[test]
+    fn cancellation_interrupts_pending_headers_or_chunks_without_network() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(8)).await;
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let result = interruptible::<()>(&runtime, &cancel, async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok(())
+        });
+        assert_eq!(result, Err(Issue::Cancelled));
+    }
+    #[test]
+    fn sprite_rejects_bad_redirects_status_size_timeout_and_cancel() {
+        let p = Pack::Grok;
+        let cancel = AtomicBool::new(false);
+        for target in [
+            "http://github.com/asset",
+            "https://other.example/file",
+            "https://user@objects.githubusercontent.com/a",
+            "https://github.com/chukui2005/AgentMochi/releases/download/v1.0.0/other",
+            "//objects.githubusercontent.com:8443/file",
+            "file:///C:/image",
+        ] {
+            let mut hits = 0;
+            assert_eq!(
+                sprite_with(p, &cancel, |_, _| {
+                    hits += 1;
+                    empty(302, Some(target), None)
+                }),
+                Err(Problem::Location)
+            );
+            assert_eq!(hits, 1);
+        }
+        let mut hits = 0;
+        assert_eq!(
+            sprite_with(p, &cancel, |_, _| {
+                hits += 1;
+                empty(
+                    307,
+                    Some("https://objects.githubusercontent.com/loop"),
+                    None,
+                )
+            }),
+            Err(Problem::Location)
+        );
+        assert_eq!(hits, 4);
+        for n in [p.info().bytes - 1, p.info().bytes + 1] {
+            assert_eq!(
+                sprite_with(p, &cancel, |_, _| empty(200, None, Some(n))),
+                Err(Problem::Invalid)
+            );
+        }
+        assert_eq!(
+            sprite_with(p, &cancel, |_, _| empty(404, None, None)),
+            Err(Problem::NotFound)
+        );
+        assert_eq!(
+            sprite_with(p, &cancel, |_, _| empty(503, None, None)),
+            Err(Problem::Network)
+        );
+        assert!(matches!(
+            request::<()>(FEED, 10, 0, &cancel, |_, _| panic!()),
+            Err(Issue::Network)
+        ));
+        assert_eq!(
+            sprite_with::<()>(p, &AtomicBool::new(true), |_, _| panic!()),
+            Err(Problem::Cancelled)
+        );
+    }
     #[test]
     fn only_github_release_locations_and_tls_are_accepted() {
         for url in [

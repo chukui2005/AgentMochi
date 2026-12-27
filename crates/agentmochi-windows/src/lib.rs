@@ -8,6 +8,8 @@ mod autostart;
 #[cfg(windows)]
 mod character;
 #[cfg(windows)]
+pub use character::has_custom_sprite;
+#[cfg(windows)]
 mod character_window;
 pub mod connections;
 #[cfg(windows)]
@@ -102,6 +104,7 @@ pub enum RingStyle {
 /// An immutable local snapshot shared by hit testing, hover and details.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Panel {
+    pub sprite_links: agentmochi_core::sprites::Links,
     pub summary: Summary,
     pub ring_style: RingStyle,
     pub ball_account: Option<u64>,

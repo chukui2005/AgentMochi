@@ -171,9 +171,17 @@ fn build_panel_internal(
             crate::activity::update_activity(root, config, &locals, &preferences, now_unix)
         })
         .unwrap_or_default();
-    if let Some(cfg) = &config {
-        crate::summary::apply_session(root, &mut locals, now_unix, cfg.refresh_seconds);
-    }
+    let sprite_links = if let Some(cfg) = &config {
+        let expiry =
+            crate::summary::apply_session(root, &mut locals, now_unix, cfg.refresh_seconds);
+        if settings.privacy {
+            Default::default()
+        } else {
+            crate::sprites::links::collect(root, &locals, now_unix, cfg.refresh_seconds, expiry)
+        }
+    } else {
+        Default::default()
+    };
     let risks = config
         .as_ref()
         .map(|config| risk::assess_locals(root, config, &locals, settings, now_unix))
@@ -276,6 +284,7 @@ fn build_panel_internal(
         .collect();
     (
         Panel {
+            sprite_links,
             ring_style: locals
                 .iter()
                 .find(|l| Some(l.account.id) == ball_account)

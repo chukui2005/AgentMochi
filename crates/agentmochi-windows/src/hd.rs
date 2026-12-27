@@ -168,6 +168,25 @@ impl Reader {
     }
 }
 
+/// Install-time validation reads all records, one at a time. The normal player
+/// keeps the existing seekable reader and its short prefetch queue.
+pub fn verify_download(
+    file: File,
+    progress: &agentmochi_core::sprites::Transfer,
+) -> agentmochi_core::sprites::Result<()> {
+    use agentmochi_core::sprites::Problem;
+    progress.check()?;
+    let mut reader = Reader::open(file).map_err(|_| Problem::Invalid)?;
+    if reader.version() != 3 {
+        return Err(Problem::Invalid);
+    }
+    for i in 0..TOTAL {
+        progress.check()?;
+        reader.frame(i).map_err(|_| Problem::Invalid)?;
+    }
+    progress.check()
+}
+
 pub struct Writer<W> {
     out: W,
     index: [u8; INDEX],
@@ -260,6 +279,11 @@ mod tests {
         let wrong = !crc32fast::hash(&sample(1));
         corrupt.write_all(&wrong.to_le_bytes()).unwrap();
         assert!(reader.frame(1).is_err());
+        let transfer = agentmochi_core::sprites::Transfer::default();
+        assert_eq!(
+            verify_download(file.try_clone().unwrap(), &transfer),
+            Err(agentmochi_core::sprites::Problem::Invalid)
+        );
         assert_eq!(reader.frame(2).unwrap(), sample(2));
         corrupt.set_len(len + 1).unwrap();
         assert!(open().is_err());
@@ -278,6 +302,10 @@ mod tests {
         corrupt.rewind().unwrap();
         corrupt.write_all(&index).unwrap();
         assert!(open().is_err());
+        assert_eq!(
+            verify_download(file.try_clone().unwrap(), &transfer),
+            Err(agentmochi_core::sprites::Problem::Invalid)
+        );
         // Invalid lengths must be rejected even with a matching index CRC.
         for bad in [0, 4, u32::MAX] {
             index[pos..pos + 4].copy_from_slice(&bad.to_le_bytes());

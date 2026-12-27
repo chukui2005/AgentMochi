@@ -13,6 +13,7 @@ text-marks = []
 [dependencies]
 zeroize = "1"
 crc32fast = "1"
+png = "0.18"
 flate2 = "1"
 agentmochi-ui = { path = "../agentmochi-ui" }
 agentmochi-core = { path = "../agentmochi-core" }
@@ -35,5 +36,4 @@ windows = { version = "0.62.2", features = [
 ] }
 windows-numerics = '0.3.1'
 [dev-dependencies]
-png = "0.18"
 tempfile = "3"

@@ -215,16 +215,43 @@ fn installed(path: &std::path::Path, state: CharacterState) -> Option<FrameSet> 
     (set.width == 240 && set.height == 240 && set.frames.len() == 30).then_some(set)
 }
 
-fn default_art(provider: Provider) -> Option<&'static str> {
-    match provider {
-        Provider::ClaudeCode | Provider::Codex | Provider::Deepseek | Provider::Kimi => {
-            Some(agentmochi_core::accounts::provider_key(provider))
-        }
-        Provider::Cursor => Some("grok"),
-        Provider::GithubCopilot | Provider::Siliconflow | Provider::Glm | Provider::Openrouter => {
-            None
-        }
+fn custom_path(root: &std::path::Path, provider: Provider) -> std::path::PathBuf {
+    root.join("skins").join(format!(
+        "{}.pack",
+        agentmochi_core::accounts::provider_key(provider)
+    ))
+}
+
+/// Metadata only when opening settings. A catalog visit checks the imported
+/// clips without starting a playback thread or touching the source images.
+pub fn has_custom_sprite(root: &std::path::Path, provider: Provider, verify: bool) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    let path = custom_path(root, provider);
+    let Ok(meta) = path.symlink_metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+        return false;
     }
+    if !verify {
+        return true;
+    }
+    if let Ok(mut reader) = std::fs::File::open(&path).and_then(crate::hd::Reader::open) {
+        return (0..3).all(|i| reader.frame(i * crate::hd::COUNT).is_ok());
+    }
+    [
+        CharacterState::Sleepy,
+        CharacterState::Wilted,
+        CharacterState::Panic,
+    ]
+    .into_iter()
+    .all(|state| installed(&path, state).is_some())
+}
+
+use agentmochi_core::sprites::{Pack, store};
+
+fn default_art(provider: Provider) -> Option<Pack> {
+    Pack::for_provider(provider)
 }
 
 /// Keep just one current frame plus a two-frame channel. Dropping the receiver
@@ -236,19 +263,23 @@ pub(crate) struct HdStream {
 }
 impl HdStream {
     fn from_file(path: &std::path::Path, state: CharacterState) -> Option<(Self, FrameSet)> {
+        use std::os::windows::fs::MetadataExt;
+        let meta = path.symlink_metadata().ok()?;
+        if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+        Self::from_handle(std::fs::File::open(path).ok()?, state)
+    }
+    fn from_handle(file: std::fs::File, state: CharacterState) -> Option<(Self, FrameSet)> {
         use crate::hd::*;
-        use std::{os::windows::fs::MetadataExt, sync::atomic::Ordering};
+        use std::sync::atomic::Ordering;
         let clip = match state {
             CharacterState::Sleepy => 0,
             CharacterState::Wilted => 1,
             CharacterState::Panic => 2,
             _ => return None,
         };
-        let meta = path.symlink_metadata().ok()?;
-        if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
-            return None;
-        }
-        let mut reader = Reader::open(std::fs::File::open(path).ok()?).ok()?;
+        let mut reader = Reader::open(file).ok()?;
         let start = clip * COUNT;
         let first = reader.frame(start).ok()?;
         let (tx, rx) = std::sync::mpsc::sync_channel(2);
@@ -315,34 +346,49 @@ fn load_pack(path: &std::path::Path, state: CharacterState) -> Option<Animation>
         .or_else(|| installed(path, state).map(|set| (None, set)))
 }
 
+fn resolve<T>(
+    source: crate::interact::SpriteSource,
+    custom: impl FnOnce(Provider) -> Option<T>,
+    downloaded: impl FnOnce(Pack) -> Option<T>,
+    legacy: impl FnOnce(Pack) -> Option<T>,
+) -> Option<T> {
+    use crate::interact::SpriteSource::*;
+    let pack = match source {
+        Downloaded(p) => return downloaded(p),
+        Service(provider) => {
+            if let Some(item) = custom(provider) {
+                return Some(item);
+            }
+            default_art(provider)?
+        }
+        Gemini => Pack::Gemini,
+        Doubao => Pack::Doubao,
+        Qwen => Pack::Qwen,
+    };
+    downloaded(pack).or_else(|| legacy(pack))
+}
+
 pub(crate) fn animation(
     source: crate::interact::SpriteSource,
     state: CharacterState,
 ) -> Option<Animation> {
-    use crate::interact::SpriteSource::*;
-    let name = match source {
-        Service(provider) => {
-            if let Some(root) = std::env::var_os("APPDATA")
-                .map(std::path::PathBuf::from)
-                .filter(|p| p.is_absolute())
-            {
-                let key = agentmochi_core::accounts::provider_key(provider);
-                if let Some(custom) = load_pack(
-                    &root.join("AgentMochi/skins").join(format!("{key}.pack")),
-                    state,
-                ) {
-                    return Some(custom);
-                }
-            }
-            default_art(provider)?
-        }
-        Gemini => "gemini",
-        Doubao => "doubao",
-        Qwen => "qwen",
-    };
-    let dir = std::env::current_exe().ok()?.parent()?.join("alert-art");
-    load_pack(&dir.join(format!("{name}.pack")), state)
-        .or_else(|| preview(name, state).map(|set| (None, set)))
+    let root = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join("AgentMochi"));
+    resolve(
+        source,
+        |provider| load_pack(&custom_path(root.as_ref()?, provider), state),
+        |p| {
+            HdStream::from_handle(store::playback(root.as_ref()?, p)?, state)
+                .map(|(stream, set)| (Some(stream), set))
+        },
+        |p| {
+            let dir = std::env::current_exe().ok()?.parent()?.join("alert-art");
+            load_pack(&dir.join(p.filename()), state)
+                .or_else(|| preview(p.info().id, state).map(|set| (None, set)))
+        },
+    )
 }
 fn preview(name: &str, state: CharacterState) -> Option<FrameSet> {
     std::env::current_exe().ok().and_then(|exe| {
@@ -472,9 +518,35 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn downloaded_preview_is_exact_and_real_alerts_preserve_custom_priority() {
+        use crate::interact::SpriteSource::*;
+        for p in Pack::ALL {
+            let preview = Downloaded(p);
+            assert_eq!(resolve(preview, |_| panic!(), Some, |_| panic!()), Some(p));
+            assert_eq!(
+                resolve::<Pack>(preview, |_| panic!(), |_| None, |_| panic!()),
+                None
+            );
+            if let Some(provider) = p.info().provider {
+                let src = Service(provider);
+                assert_eq!(
+                    resolve(src, |_| Some(1), |_| panic!(), |_| panic!()),
+                    Some(1)
+                );
+                assert_eq!(resolve(src, |_| None, Some, |_| panic!()), Some(p));
+                assert_eq!(resolve(src, |_| None, |_| None, Some), Some(p));
+            }
+        }
+        assert_eq!(
+            resolve::<Pack>(Service(Provider::Glm), |_| None, |_| panic!(), |_| panic!()),
+            None
+        );
+    }
+
+    #[test]
     fn default_art_never_selects_unapproved_studies() {
-        assert_eq!(default_art(Provider::Codex), Some("codex"));
-        assert_eq!(default_art(Provider::Cursor), Some("grok"));
+        assert_eq!(default_art(Provider::Codex), Some(Pack::ChatGpt));
+        assert_eq!(default_art(Provider::Cursor), Some(Pack::Grok));
         for provider in [
             Provider::GithubCopilot,
             Provider::Glm,

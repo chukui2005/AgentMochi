@@ -88,7 +88,7 @@ pub fn version(text: &str) -> Result<[u32; 3]> {
     }
     Ok(value)
 }
-fn decode(text: &str) -> Result<[u8; 32]> {
+pub(crate) fn decode(text: &str) -> Result<[u8; 32]> {
     if text.len() != 64
         || !text
             .bytes()

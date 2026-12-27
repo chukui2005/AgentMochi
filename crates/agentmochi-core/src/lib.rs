@@ -12,6 +12,7 @@ pub mod relay;
 pub mod risk;
 pub mod scheduler;
 pub mod settings;
+pub mod sprites;
 pub mod subscriptions;
 pub mod summary;
 pub mod transfer;

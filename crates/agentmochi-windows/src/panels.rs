@@ -20,6 +20,9 @@ pub use theme::*;
 
 pub trait Content: Sized + 'static {
     type Action;
+    fn allow_close(&mut self) -> bool {
+        true
+    }
     fn closing(&mut self) {}
     const CLASS: &'static str;
     fn title(&self) -> String;
@@ -322,6 +325,10 @@ unsafe extern "system" fn proc<T: Content>(
                             .as_ref()
                             .is_some_and(Surface::dismiss_popup))
                 {
+                    InvalidateRect(hwnd, null(), 0);
+                    return 0;
+                }
+                if !win.state.borrow_mut().allow_close() {
                     InvalidateRect(hwnd, null(), 0);
                     return 0;
                 }

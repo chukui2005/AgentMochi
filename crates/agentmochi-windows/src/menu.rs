@@ -344,6 +344,7 @@ mod tests {
 
     fn panel(pins: Vec<Provider>, slots: u8, visible: bool) -> Panel {
         Panel {
+            sprite_links: Default::default(),
             ball_account: None,
             ring_style: Default::default(),
             summary: Summary::default(),

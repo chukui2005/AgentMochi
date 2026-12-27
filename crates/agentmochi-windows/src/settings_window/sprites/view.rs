@@ -1,0 +1,590 @@
+use super::*;
+use agentmochi_core::alerts::EventKind;
+use agentmochi_ui::egui::{self, Color32, FontId, Pos2, Rect, StrokeKind, UiBuilder, pos2};
+
+const PREVIEWS: [(EventKind, &str, &str); 3] = [
+    (EventKind::Sleepy, "打哈欠", "Yawn"),
+    (EventKind::Wilted, "失力", "Slump"),
+    (EventKind::Panic, "惊讶", "Startle"),
+];
+
+fn note(ui: &mut Ui, s: impl Into<String>) {
+    ui.add(Label::new(RichText::new(s.into()).size(13.).color(SUB)).wrap());
+}
+fn button(ui: &mut Ui, enabled: bool, label: &str) -> egui::Response {
+    let r = ui.add_enabled(
+        enabled,
+        Button::new(label)
+            .min_size(vec2(62., 28.))
+            .corner_radius(CONTROL_RADIUS),
+    );
+    if r.has_focus() {
+        ui.painter().rect_stroke(
+            r.rect.expand(1.),
+            CONTROL_RADIUS,
+            (1., FOCUS),
+            StrokeKind::Outside,
+        );
+    }
+    r
+}
+
+#[cfg(test)]
+#[test]
+fn action_button_supports_tab_and_enter_at_stable_size() {
+    use agentmochi_ui::{
+        egui::{Event, Key, Modifiers},
+        surface::Surface,
+    };
+    let mut surface = Surface::default();
+    let mut draw = |key: Option<Key>| {
+        if let Some(key) = key {
+            surface.input.events.push(Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        let mut state = None;
+        surface.frame(200, 100, 1., |u| {
+            let r = button(u, true, "Install");
+            state = Some((r.rect, r.has_focus(), r.clicked()));
+        });
+        state.unwrap()
+    };
+    let initial = draw(None);
+    draw(Some(Key::Tab));
+    let focused = draw(None);
+    assert!(focused.1);
+    assert_eq!(initial.0, focused.0);
+    assert!(draw(Some(Key::Enter)).2);
+}
+
+impl Form {
+    fn summary(&self, en: bool) -> String {
+        let (mut count, mut size) = (0, 0);
+        for local in &self.jobs.local {
+            if local.state == State::Installed {
+                count += 1;
+            }
+            size += local.bytes;
+        }
+        if !self.jobs.ready || self.jobs.local.iter().any(|l| l.state == State::Unchecked) {
+            return if en {
+                "Checking local packs…"
+            } else {
+                "正在检查本地皮肤…"
+            }
+            .into();
+        }
+        if en {
+            format!("{count} / 8 installed  ·  {}", mib(size))
+        } else {
+            format!("已安装 {count} / 8 套  ·  {}", mib(size))
+        }
+    }
+
+    fn toolbar(&mut self, u: &mut Ui, en: bool) {
+        let t = |zh, eng| if en { eng } else { zh };
+        let free = !self.jobs.busy();
+        u.horizontal(|u| {
+            u.set_height(34.);
+            if self.selecting {
+                if !self.private
+                    && self.count() > 0
+                    && button(u, free, t("选中推荐", "Recommended")).clicked()
+                {
+                    self.pick(true);
+                }
+                if button(u, free, t("全选可安装", "Select all available")).clicked() {
+                    self.pick(false);
+                }
+                if button(u, free && !self.chosen.is_empty(), t("清空", "Clear")).clicked() {
+                    self.chosen.clear();
+                }
+            } else {
+                u.label(RichText::new(self.summary(en)).size(14.).color(INK));
+                u.with_layout(Layout::right_to_left(Align::Center), |u| {
+                    if button(
+                        u,
+                        free && self.available().next().is_some(),
+                        t("自选安装", "Select packs"),
+                    )
+                    .clicked()
+                    {
+                        self.chosen.clear();
+                        self.selecting = true;
+                        self.confirm = None;
+                    }
+                    let failed = self.jobs.failed();
+                    if !failed.is_empty()
+                        && button(u, free, t("重试失败项", "Retry failed")).clicked()
+                    {
+                        self.jobs.submit(Job::Install, failed);
+                    }
+                });
+            }
+        });
+    }
+
+    pub fn draw(
+        &mut self,
+        ui: &mut Ui,
+        en: bool,
+        enabled: &mut bool,
+        notice: &str,
+    ) -> Option<Command> {
+        let t = |zh, eng| if en { eng } else { zh };
+        let labels = labels(if en { Language::EnUs } else { Language::ZhCn });
+        let mut action = None;
+        // Keep the import menu separate from the download buttons.
+        let rect = Rect::from_min_max(
+            pos2(SIDE + 290., 12.),
+            pos2(ui.max_rect().right() - 24., 48.),
+        );
+        area(ui, "local-skins", rect, |u| {
+            u.with_layout(Layout::right_to_left(Align::Center), |u| {
+                let r = button(u, true, labels.skin_note);
+                if r.clicked() {
+                    action = Some(Command::Skin(r.rect.left_bottom()));
+                }
+            });
+        });
+        body(ui, "sprite-catalog", |u| {
+            group(u, |u| {
+                toggle(u, labels.character, enabled);
+                if !*enabled {
+                    note(
+                        u,
+                        t(
+                            "预警动画已关闭，已安装的皮肤仍可预览。",
+                            "Alert animations are off. Installed packs can still be previewed.",
+                        ),
+                    );
+                }
+            });
+            self.toolbar(u, en);
+            group(u, |u| {
+                for (index, p) in Pack::ALL.into_iter().enumerate() {
+                    if index > 0 {
+                        u.painter().hline(
+                            u.available_rect_before_wrap().x_range(),
+                            u.next_widget_position().y - 2.,
+                            (1., LINE),
+                        );
+                    }
+                    u.push_id(p.info().id, |u| {
+                        if let Some(cmd) = self.row(u, p, en) {
+                            action = Some(cmd);
+                        }
+                    });
+                }
+            });
+            note(
+                u,
+                t(
+                    "仅在安装时从 GitHub 下载所选皮肤。移除下载包会保留本地导入的皮肤。",
+                    "Only selected packs are fetched from GitHub. Removing one keeps your imported skins.",
+                ),
+            );
+        });
+        if self.jobs.busy() {
+            ui.ctx().request_repaint_after(Duration::from_millis(90));
+        }
+        if let Some(cmd) = self.bottom(ui, en, notice) {
+            action = Some(cmd);
+        }
+        action
+    }
+
+    fn row(&mut self, u: &mut Ui, p: Pack, en: bool) -> Option<Command> {
+        let t = |zh, eng| if en { eng } else { zh };
+        let info = p.info();
+        let name = p.name(en);
+        let i = p as usize;
+        let local = self.jobs.local[i];
+        let recommended = self.recommended(p);
+        let busy = self.jobs.busy();
+        let error = self.jobs.errors[i];
+        let mut action = None;
+        let selecting = self.selecting;
+        let (_, row) = u.allocate_space(vec2(u.available_width(), 44.));
+        let mut x = row.left();
+        if selecting {
+            let mut selected = self.chosen.contains(&p) && self.jobs.installable(p);
+            let r = Rect::from_center_size(row.left_center() + vec2(10., 0.), vec2(20., 24.));
+            u.scope_builder(
+                UiBuilder::new()
+                    .max_rect(r)
+                    .layout(Layout::left_to_right(Align::Center)),
+                |u| {
+                    let res = u.add_enabled(
+                        !busy && self.jobs.installable(p),
+                        egui::Checkbox::without_text(&mut selected),
+                    );
+                    res.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::Checkbox,
+                            res.enabled(),
+                            selected,
+                            name,
+                        )
+                    });
+                    if res.changed() {
+                        if selected {
+                            self.chosen.insert(p);
+                        } else {
+                            self.chosen.remove(&p);
+                        }
+                    }
+                },
+            );
+            x += 30.;
+        }
+        let image = Rect::from_center_size(pos2(x + 18., row.center().y), vec2(36., 36.));
+        if u.is_rect_visible(row)
+            && let Some(texture) = portraits::get(u.ctx(), p)
+        {
+            u.painter().image(
+                texture.id(),
+                image,
+                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                Color32::WHITE,
+            );
+        }
+        x += 48.;
+        let mut right = row.right();
+        if !selecting {
+            let rect = Rect::from_min_max(pos2(row.right() - 230., row.top()), row.max);
+            u.scope_builder(
+                UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(Layout::right_to_left(Align::Center)),
+                |u| {
+                    u.spacing_mut().item_spacing.x = 8.;
+                    action = self.row_actions(u, p, en);
+                    right = u.cursor().right() - 4.;
+                },
+            );
+        }
+        let status = match local.state {
+            State::Installed => t("已安装", "Installed"),
+            State::Damaged => t("已损坏", "Damaged"),
+            State::Unchecked => t("检查中", "Checking"),
+            State::Missing if recommended => t("推荐", "Recommended"),
+            _ => "",
+        };
+        let bounds = Rect::from_min_max(pos2(x, row.top()), pos2(right.max(x), row.bottom()));
+        let painter = u.painter().with_clip_rect(bounds.intersect(u.clip_rect()));
+        let y = row.center().y;
+        let label = painter.text(
+            pos2(x, y - 9.),
+            egui::Align2::LEFT_CENTER,
+            name,
+            FontId::proportional(15.),
+            INK,
+        );
+        let mut sub = mib(info.bytes);
+        if !status.is_empty() {
+            sub.push_str("   ·   ");
+            sub.push_str(status);
+        }
+        painter.text(
+            pos2(label.right() + 10., y - 9.),
+            egui::Align2::LEFT_CENTER,
+            sub,
+            FontId::proportional(12.),
+            SUB,
+        );
+        let detail = self.description(p, en);
+        let text = painter.text(
+            pos2(x, y + 10.),
+            egui::Align2::LEFT_CENTER,
+            &detail,
+            FontId::proportional(12.5),
+            SUB,
+        );
+        if text.right() > right {
+            u.interact(bounds, u.id().with("details"), egui::Sense::hover())
+                .on_hover_text(detail);
+        }
+        if let Some(active) = self.jobs.progress()
+            && active.pack == p
+        {
+            let progress = active.bytes as f32 / info.bytes as f32;
+            let bar =
+                Rect::from_min_size(pos2(x, row.bottom() - 2.), vec2((right - x).max(0.), 2.));
+            u.painter().rect_filled(bar, 1., LINE);
+            u.painter().rect_filled(
+                Rect::from_min_size(bar.min, vec2(bar.width() * progress.min(1.), 2.)),
+                1.,
+                INK,
+            );
+        }
+        if local.custom {
+            note(
+                u,
+                t(
+                    "正在使用自定义皮肤。这里的预览只播放下载包。",
+                    "Custom skin takes priority. Preview here plays the download.",
+                ),
+            );
+        }
+        if let Some((_, issue)) = error
+            && !self.jobs.queued(p)
+        {
+            note(u, problem(issue, en));
+        }
+        if self.confirm == Some(p) {
+            let size = mib(local.bytes);
+            u.horizontal(|u| {
+                u.label(if en {
+                    format!("Remove {name} and free {size}?")
+                } else {
+                    format!("移除 {name}，释放 {size}？")
+                });
+                u.with_layout(Layout::right_to_left(Align::Center), |u| {
+                    if button(u, !busy, t("确认移除", "Remove")).clicked() {
+                        self.jobs.submit(Job::Remove, [p]);
+                        self.confirm = None;
+                    }
+                    if button(u, true, t("取消", "Cancel")).clicked() {
+                        self.confirm = None;
+                    }
+                });
+            });
+        }
+        action
+    }
+
+    fn row_actions(&mut self, u: &mut Ui, p: Pack, en: bool) -> Option<Command> {
+        let t = |zh, eng| if en { eng } else { zh };
+        let free = !self.jobs.busy();
+        let local = self.jobs.local[p as usize];
+        let error = self.jobs.errors[p as usize];
+        let mut action = None;
+        if self.jobs.queued(p) {
+            if self
+                .jobs
+                .progress()
+                .is_some_and(|a| a.pack == p && !a.stopping)
+                && button(u, true, t("取消", "Cancel")).clicked()
+            {
+                self.jobs.cancel();
+            }
+        } else if let Some((job, _)) = error
+            && job != Job::Install
+        {
+            if button(u, free, t("重试", "Retry")).clicked() {
+                match job {
+                    Job::Inspect { .. } => self.refresh(),
+                    Job::Remove => self.confirm = Some(p),
+                    _ => {
+                        self.jobs.submit(job, [p]);
+                    }
+                }
+            }
+        } else if local.state == State::Installed {
+            picker(("manage", p.info().id), 82., 110.)
+                .selected_text(t("管理", "Manage"))
+                .show_ui(u, |u| {
+                    if self.can_connect(p)
+                        && let Some(provider) = p.info().provider
+                        && u.button(t("去连接", "Connect")).clicked()
+                    {
+                        action = Some(if self.links.0[p as usize].configured {
+                            Command::ConnectService(provider)
+                        } else {
+                            Command::Add(provider)
+                        });
+                        u.close();
+                    }
+                    if u.add_enabled(free, Button::new(t("移除下载包…", "Remove pack…")))
+                        .clicked()
+                    {
+                        self.confirm = Some(p);
+                        u.close();
+                    }
+                });
+            picker(("preview", p.info().id), 86., 150.)
+                .selected_text(t("预览", "Preview"))
+                .show_ui(u, |u| {
+                    for (kind, zh, eng) in PREVIEWS {
+                        if u.button(t(zh, eng)).clicked() {
+                            action = Some(Command::Preview(p, kind));
+                            u.close();
+                        }
+                    }
+                });
+        } else {
+            let text = if error.is_some() {
+                t("重试", "Retry")
+            } else if local.state == State::Damaged {
+                t("修复", "Repair")
+            } else {
+                t("安装", "Install")
+            };
+            if button(u, free && self.jobs.installable(p), text).clicked() {
+                self.jobs.submit(Job::Install, [p]);
+            }
+            if self.recommended(p) && button(u, free, t("暂不", "Dismiss")).clicked() {
+                self.jobs.submit(Job::Dismiss, [p]);
+            }
+            if local.state == State::Damaged && button(u, free, t("移除", "Remove")).clicked() {
+                self.confirm = Some(p);
+            }
+        }
+        action
+    }
+
+    pub fn inline_row(&mut self, u: &mut Ui, provider: Provider, en: bool) {
+        let Some(p) = self.inline.filter(|p| {
+            !self.private && p.info().provider == Some(provider) && self.links.active(*p, self.now)
+        }) else {
+            return;
+        };
+        let t = |zh, eng| if en { eng } else { zh };
+        let name = p.name(en);
+        let size = mib(p.info().bytes);
+        let local = self.jobs.local[p as usize];
+        let error = self.jobs.errors[p as usize];
+        group(u, |u| {
+            u.horizontal(|u| {
+                u.set_height(ROW);
+                let label = if self.jobs.queued(p) {
+                    format!("{name}  ·  {}", self.description(p, en))
+                } else if local.state == State::Installed {
+                    if en {
+                        format!("{name} installed")
+                    } else {
+                        format!("{name} 精灵已安装")
+                    }
+                } else if en {
+                    format!("Get the {name} sprite  ·  {size}")
+                } else {
+                    format!("可安装 {name} 精灵  ·  {size}")
+                };
+                u.label(label);
+                u.with_layout(Layout::right_to_left(Align::Center), |u| {
+                    if self.jobs.queued(p) {
+                        if button(u, true, t("取消", "Cancel")).clicked() {
+                            self.cancel();
+                        }
+                    } else if local.state == State::Installed {
+                        if button(u, true, t("完成", "Done")).clicked() {
+                            self.hide_offer();
+                        }
+                    } else {
+                        let free = !self.jobs.busy();
+                        if button(u, free, t("暂不", "Dismiss")).clicked() {
+                            self.jobs.submit(Job::Dismiss, [p]);
+                        }
+                        if button(
+                            u,
+                            free,
+                            if error.is_some() {
+                                t("重试", "Retry")
+                            } else {
+                                t("安装", "Install")
+                            },
+                        )
+                        .clicked()
+                        {
+                            self.jobs.submit(Job::Install, [p]);
+                        }
+                    }
+                });
+            });
+            if let Some((_, e)) = error
+                && !self.jobs.queued(p)
+            {
+                note(u, problem(e, en));
+            }
+        });
+        if self.jobs.busy() {
+            u.ctx().request_repaint_after(Duration::from_millis(90));
+        }
+    }
+
+    fn bottom(&mut self, ui: &mut Ui, en: bool, notice: &str) -> Option<Command> {
+        let t = |zh, eng| if en { eng } else { zh };
+        let mut action = None;
+        footer(ui, |u| {
+            if self.confirm_close {
+                if primary(u, t("继续下载", "Keep downloading")).clicked() {
+                    action = self.close_choice(false);
+                }
+                if button(u, true, t("取消下载并关闭", "Cancel and close")).clicked() {
+                    action = self.close_choice(true);
+                }
+                note(u, t("下载尚未结束", "Download in progress"));
+            } else if let Some(progress) = self.jobs.progress() {
+                if button(u, !progress.stopping, t("取消下载", "Cancel download")).clicked() {
+                    self.cancel();
+                }
+                let label = if progress.stopping {
+                    t("取消中…", "Stopping…").into()
+                } else {
+                    format!(
+                        "{}/{}   {}   {} / {}",
+                        progress.current,
+                        progress.total,
+                        progress.pack.name(en),
+                        mib(progress.bytes),
+                        mib(progress.pack.info().bytes)
+                    )
+                };
+                note(u, label);
+            } else if self.selecting {
+                let chosen = self.selected();
+                let size = mib(chosen.iter().map(|p| p.info().bytes).sum());
+                u.add_enabled_ui(!self.jobs.busy() && !chosen.is_empty(), |u| {
+                    if primary(u, t("安装所选", "Install selected")).clicked() {
+                        self.install_selected();
+                    }
+                });
+                if button(u, true, t("取消", "Cancel")).clicked() {
+                    self.end_selection();
+                }
+                let n = chosen.len();
+                note(
+                    u,
+                    if en {
+                        format!("{n} selected  ·  {size}")
+                    } else {
+                        format!("已选 {n} 套  ·  {size}")
+                    },
+                );
+            } else {
+                if primary(u, t("保存提醒设置", "Save alert settings")).clicked() {
+                    action = Some(Command::Save);
+                }
+                if button(u, true, t("关闭", "Close")).clicked() {
+                    action = Some(Command::Close);
+                }
+                if self.jobs.cancelled {
+                    note(
+                        u,
+                        t(
+                            "已取消，已装好的皮肤已保留。",
+                            "Cancelled. Installed packs kept.",
+                        ),
+                    );
+                } else if !notice.is_empty() {
+                    note(u, notice);
+                } else {
+                    note(
+                        u,
+                        t(
+                            "安装后即可预览，无需保存。",
+                            "Preview right after installation.",
+                        ),
+                    );
+                }
+            }
+        });
+        action
+    }
+}

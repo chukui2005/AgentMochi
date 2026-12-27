@@ -50,6 +50,7 @@ pub enum RefreshPlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SpriteSource {
     Service(Provider),
+    Downloaded(agentmochi_core::sprites::Pack),
     Gemini,
     Doubao,
     Qwen,
@@ -491,6 +492,7 @@ mod tests {
             detail(4, Provider::Openrouter, "备用", false, true),
         ];
         Panel {
+            sprite_links: Default::default(),
             ball_account: None,
             ring_style: Default::default(),
             summary: Summary::default(),

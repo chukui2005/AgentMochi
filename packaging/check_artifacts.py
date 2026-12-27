@@ -9,7 +9,7 @@ import tempfile
 import zipfile
 
 import yaml
-from build_release import NAME, REPO, TAG, VERSION, checksum, run
+from build_release import NAME, REPO, TAG, VERSION, checksum, run, sprite_files
 import sign_release
 
 
@@ -33,6 +33,10 @@ def check(folder, trusted, previous):
         meta, sig = 'update.json', 'update.sig'
         winget = f'AgentMochi-{TAG}-winget.zip'
         files = [portable, installer, meta, sig, winget]
+        if TAG == 'v0.0.21' or any(folder.glob('*.pack')):
+            packs = sprite_files(folder)
+            require(set(folder.glob('*.pack')) == set(packs), 'unexpected sprite pack')
+            files.extend(p.name for p in packs)
         require((folder / 'SHA256SUMS').read_text('ascii') == ''.join(
             f'{checksum(folder / name)}  {name}\n' for name in files), 'checksum list')
         sign_release.verify(folder, VERSION)

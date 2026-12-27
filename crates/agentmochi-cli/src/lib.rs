@@ -21,6 +21,7 @@ pub mod relays;
 pub mod report;
 pub mod risk;
 pub mod settings;
+pub mod sprites;
 pub mod statistics;
 pub mod status;
 pub mod summary;

@@ -402,6 +402,10 @@ struct Presentation {
     alert: Option<UiEvent>,
 }
 
+fn may_preview(event: Option<&Presentation>) -> bool {
+    event.is_none_or(|e| e.alert.is_none())
+}
+
 struct CharState {
     playback: Option<Playback>,
     event: Option<Presentation>,
@@ -512,14 +516,7 @@ impl CharacterWindow {
         kind: agentmochi_core::alerts::EventKind,
         title: String,
     ) -> bool {
-        if self
-            .shared
-            .state
-            .borrow()
-            .event
-            .as_ref()
-            .is_some_and(|e| e.alert.is_some())
-        {
+        if !may_preview(self.shared.state.borrow().event.as_ref()) {
             return false;
         }
         self.present(
@@ -1012,6 +1009,26 @@ mod tests {
         assert_eq!(px, [129, 132, 142, 244]);
         blend_label(&mut px, 255);
         assert_eq!(px, [238, 242, 255, 255]);
+    }
+    #[test]
+    fn real_alert_has_priority_over_every_preview_source() {
+        use agentmochi_core::{alerts::EventKind, model::Provider, settings::Language};
+        let mut showing = Presentation {
+            kind: EventKind::Wilted,
+            title: String::new(),
+            alert: None,
+        };
+        assert!(may_preview(None));
+        assert!(may_preview(Some(&showing)));
+        showing.alert = Some(UiEvent {
+            account_id: 1,
+            provider: Provider::Kimi,
+            kind: EventKind::Wilted,
+            title: String::new(),
+            body: String::new(),
+            language: Language::ZhCn,
+        });
+        assert!(!may_preview(Some(&showing)));
     }
     #[test]
     fn sixty_source_frames_follow_elapsed_time() {
