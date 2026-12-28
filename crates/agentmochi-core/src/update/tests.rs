@@ -6,7 +6,7 @@ use ring::{
 fn signed() -> (Signed, Vec<u8>, Vec<u8>) {
     signed_for("0.0.25", "development")
 }
-fn signed_for(release: &str, channel: &str) -> (Signed, Vec<u8>, Vec<u8>) {
+pub(super) fn signed_for(release: &str, channel: &str) -> (Signed, Vec<u8>, Vec<u8>) {
     let body = vec![42u8; 123456];
     let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
     let pair = Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap();
