@@ -57,6 +57,8 @@ use windows_sys::Win32::{
     },
 };
 
+pub(crate) mod alerts;
+
 const CLASS_NAME: &str = "AgentMochiTrayWindow";
 const WINDOW_TITLE: &str = "AgentMochi Tray";
 /// `Local\` 命名空间按登录会话隔离。
@@ -222,6 +224,7 @@ pub fn run(
         details: RefCell::new(None),
         settings_window: RefCell::new(None),
         character: RefCell::new(None),
+        notices: RefCell::default(),
         private: Cell::new(false),
         requests,
         background: RefCell::new(background),
@@ -390,6 +393,7 @@ struct TrayRuntime {
     details: RefCell<Option<Rc<details::Details>>>,
     settings_window: RefCell<Option<settings_host::Client>>,
     character: RefCell<Option<Rc<character_window::CharacterWindow>>>,
+    notices: RefCell<alerts::Notices>,
     private: Cell<bool>,
     requests: Rc<RefCell<Vec<Request>>>,
     background: RefCell<Option<Box<dyn TrayBackground>>>,
@@ -689,8 +693,11 @@ fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
     {
         window.hide();
     }
-    if !quiet && !ui_events.is_empty() {
-        handle_ui_events(runtime, &settings, ui_events);
+    if quiet || !settings.alerts.toast_enabled {
+        runtime.notices.take();
+    }
+    if !quiet && (!ui_events.is_empty() || !runtime.notices.borrow().is_empty()) {
+        handle_ui_events(runtime, &settings, &panel, ui_events);
     }
 }
 
@@ -707,76 +714,49 @@ fn ensure_character(runtime: &TrayRuntime) -> Option<Rc<character_window::Charac
 fn handle_ui_events(
     runtime: &TrayRuntime,
     settings: &agentmochi_core::settings::Settings,
+    panel: &Panel,
     events: Vec<UiEvent>,
 ) {
-    if !settings.alerts.toast_enabled && !settings.alerts.character_enabled {
+    // Keep the RefCell free while creating a window or calling the Shell.
+    let mut notices = runtime.notices.take();
+    if (!settings.alerts.toast_enabled && !settings.alerts.character_enabled)
+        || crate::desktop_fullscreen()
+        || crate::desktop_dnd()
+    {
         return;
     }
-    // 事件在后台生成时已按抑制条件过滤；展示前再核对一次全屏/勿扰，丢弃但不补发。
-    if crate::desktop_fullscreen() || crate::desktop_dnd() {
-        return;
-    }
-    let chosen = route_alerts(
+    notices.retain_enabled(panel);
+    notices.route(
         settings,
         events,
-        |event| {
-            let hicon = runtime.icon.get();
-            if !hicon.is_null() {
-                show_toast(runtime.hwnd, hicon, event);
-            }
-        },
+        std::time::Instant::now(),
         |event| {
             let window = runtime.character.borrow().clone();
             if let Some(window) = window {
                 window.dismiss_account(event.provider, event.account_id);
             }
         },
+        |event| ensure_character(runtime).is_some_and(|w| w.play(event)),
     );
-    if let Some(event) = chosen
-        && let Some(window) = ensure_character(runtime)
+    if notices.is_empty() || runtime.destroyed.get() {
+        return;
+    }
+    if runtime
+        .character
+        .borrow()
+        .as_ref()
+        .is_some_and(|w| w.playing())
     {
-        window.play(event);
+        runtime.notices.replace(notices);
+        return;
     }
-}
-
-fn route_alerts(
-    settings: &agentmochi_core::settings::Settings,
-    events: Vec<UiEvent>,
-    mut toast: impl FnMut(&UiEvent),
-    mut dismiss: impl FnMut(&UiEvent),
-) -> Option<UiEvent> {
-    let mut chosen = None;
-    let mut events = events.into_iter();
-    while let Some(mut event) = events.next() {
-        if events
-            .as_slice()
-            .iter()
-            .any(|next| next.provider == event.provider && next.account_id == event.account_id)
-        {
-            continue;
-        }
-        // Privacy can change after the worker prepares the alert.
-        if settings.privacy {
-            event.redact(
-                crate::settings_window::service_name(event.provider),
-                settings.language,
-            );
-        }
-        if settings.alerts.toast_enabled {
-            toast(&event);
-        }
-        if !crate::event_shows_character(event.kind) {
-            dismiss(&event);
-        } else if settings.alerts.character_enabled
-            && chosen.as_ref().is_none_or(|old: &UiEvent| {
-                character_window::alert_priority(event.kind)
-                    > character_window::alert_priority(old.kind)
-            })
-        {
-            chosen = Some(event);
+    // Pack loading and first-frame drawing can straddle a change in DND.
+    let icon = runtime.icon.get();
+    if !icon.is_null() && !crate::desktop_fullscreen() && !crate::desktop_dnd() {
+        for event in notices.into_events() {
+            show_toast(runtime.hwnd, icon, &event);
         }
     }
-    chosen
 }
 
 fn show_toast(hwnd: HWND, hicon: HICON, event: &UiEvent) {
@@ -838,6 +818,7 @@ fn apply_request(runtime: &TrayRuntime, request: Request) {
                 Err(_) => false,
             };
             if accepted && let Some((provider, id)) = muted {
+                runtime.notices.borrow_mut().dismiss(provider, id);
                 let window = runtime.character.borrow().clone();
                 if let Some(window) = window {
                     window.dismiss_account(provider, id);
@@ -1584,84 +1565,6 @@ mod desktop_notify;
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
-
-    #[test]
-    fn alert_routes_are_independent_and_never_play_recovery_or_error() {
-        use agentmochi_core::{alerts::EventKind::*, model::Provider, settings::Settings};
-        let mut settings = Settings::default();
-        let item = |account_id, kind| UiEvent {
-            provider: Provider::Deepseek,
-            account_id,
-            kind,
-            title: "private alias".into(),
-            body: "private amount".into(),
-            language: Language::ZhCn,
-        };
-        let mut dismissed = Vec::new();
-        let mut shown = Vec::new();
-        settings.privacy = true;
-        let chosen = route_alerts(
-            &settings,
-            vec![
-                item(1, Sleepy),
-                item(2, Wilted),
-                item(3, Panic),
-                item(4, Error),
-                item(5, Recovered),
-            ],
-            |e| shown.push(e.clone()),
-            |e| dismissed.push(e.account_id),
-        )
-        .unwrap();
-        assert_eq!((chosen.account_id, chosen.kind), (2, Wilted));
-        assert_eq!(shown.len(), 5);
-        assert_eq!(dismissed, vec![4, 5]);
-        assert!(
-            shown
-                .iter()
-                .chain([&chosen])
-                .all(|e| !e.title.contains("private") && !e.body.contains("private"))
-        );
-        settings.alerts.toast_enabled = false;
-        let selected = route_alerts(
-            &settings,
-            vec![item(1, Panic)],
-            |_| panic!("muted toast"),
-            |_| panic!(),
-        )
-        .unwrap();
-        assert_eq!(selected.kind, Panic);
-        let remaining = route_alerts(
-            &settings,
-            vec![item(1, Wilted), item(2, Sleepy), item(1, Recovered)],
-            |_| panic!("muted toast"),
-            |e| assert_eq!(e.account_id, 1),
-        )
-        .unwrap();
-        assert_eq!(remaining.account_id, 2);
-        assert!(
-            route_alerts(
-                &settings,
-                vec![item(1, Recovered)],
-                |_| panic!(),
-                |e| assert_eq!(e.account_id, 1)
-            )
-            .is_none()
-        );
-        settings.alerts.character_enabled = false;
-        settings.alerts.toast_enabled = true;
-        let mut count = 0;
-        assert!(
-            route_alerts(
-                &settings,
-                vec![item(2, Wilted)],
-                |_| count += 1,
-                |_| panic!()
-            )
-            .is_none()
-        );
-        assert_eq!(count, 1);
-    }
 
     #[test]
     fn mutex_name_is_session_local() {
