@@ -102,7 +102,11 @@ fn slot(bar: Rect, dpi: u32, widths: Widths, tray: Rect, parts: &[(String, Rect)
             continue;
         }
         match k.as_str() {
-            "Windows.UI.Input.InputSite.WindowClass"
+            // The compatibility tree can expose the notification tooltip as
+            // a Window covering the input site, not as a UIA ToolTip. Native
+            // siblings are checked separately, without relying on their class.
+            "Xaml_WindowedPopupClass"
+            | "Windows.UI.Input.InputSite.WindowClass"
             | "Taskbar.TaskbarFrameAutomationPeer"
             | "Windows.UI.Composition.DesktopWindowContentBridge" => continue,
             _ => {}
@@ -365,15 +369,22 @@ fn measure(ui: &IUIAutomation, target: Target) -> Scan {
             }
         }
     }
-    let source = if hidden {
-        xaml_bridge(shell, bar).ok_or(ScanError::Incomplete)?
-    } else {
-        shell
+    // Keep measuring the Windows 11 taskbar row after it slides into view.
+    // Walking the entire shell also visits notification-area popup hosts and
+    // their descendants. Their UIA rectangles can span real task buttons.
+    // A full-width bridge is accepted only when owned by this Explorer.
+    let bridge = xaml_bridge(shell, bar);
+    let source = match bridge {
+        Some(row) => row,
+        None if hidden => return Err(ScanError::Incomplete),
+        None => shell,
     };
     let mut parts = scan(ui, source as isize, exclude).map_err(|_| ScanError::Automation)?;
-    if hidden && (!parked_layout(bar, &parts) || xaml_bridge(shell, bar) != Some(source)) {
+    if xaml_bridge(shell, bar) != bridge || (hidden && !parked_layout(bar, &parts)) {
         return Err(ScanError::Incomplete);
     }
+    // External strips such as BatteryHub are siblings of the row. Measure
+    // their actual HWNDs on both paths, including when a popup is visible.
     visit_native(shell, shell_pid, exclude, |rect| {
         parts.push((String::new(), rect));
         true
@@ -911,6 +922,61 @@ mod tests {
         assert!(transient_peer(false, Some(UIA_ToolTipControlTypeId)));
         assert!(!transient_peer(false, None));
         assert!(!transient_peer(false, Some(UIA_ButtonControlTypeId)));
+    }
+
+    #[test]
+    fn chevron_tooltip_never_evicts_the_strip_before_or_after_opening_overflow() {
+        // Real Win11 / 150% desktop. The tooltip was above the bar, but its
+        // UIA window host repeated the input site's bounds across the row.
+        let bar = Rect::new(0, 1368, 2560, 1440);
+        let tray = Rect::new(2128, 1368, 2560, 1440);
+        let phantom = Rect::new(0, 1368, 1706, 1416);
+        let parts = [
+            (
+                "Taskbar.TaskListButtonAutomationPeer".into(),
+                Rect::new(1347, 1368, 1413, 1440),
+            ),
+            ("Windows.UI.Input.InputSite.WindowClass".into(), phantom),
+            (
+                "SystemTray.NormalButton".into(),
+                Rect::new(2127, 1368, 2175, 1440),
+            ),
+            (
+                "BatteryHub.Taskbar.Strip".into(),
+                Rect::new(2080, 1368, 2125, 1440),
+            ),
+        ];
+        for preferred in [24, 88, 176] {
+            let expected = Rect::new(2071 - scale(preferred, 144), 1386, 2071, 1422);
+            for (tooltip, overflow) in [
+                (false, false),
+                (true, false),
+                (false, true),
+                (true, true),
+                (false, false),
+            ] {
+                let mut peers = parts.to_vec();
+                if tooltip {
+                    peers.push(("Xaml_WindowedPopupClass".into(), phantom));
+                }
+                if overflow {
+                    peers.push((
+                        "TopLevelWindowForOverflowXamlIsland".into(),
+                        Rect::new(1976, 1137, 2327, 1368),
+                    ));
+                }
+                assert_eq!(slot(bar, 144, preferred, tray, &peers), Ok(expected));
+            }
+        }
+        // A real, even very wide, unknown control or native sibling still counts.
+        for class in ["OtherControl", ""] {
+            let mut occupied = parts.to_vec();
+            occupied.push((class.into(), phantom));
+            assert_eq!(
+                slot(bar, 144, 24, tray, &occupied),
+                Err(ScanError::Occupied)
+            );
+        }
     }
 
     #[test]
