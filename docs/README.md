@@ -1,8 +1,8 @@
 # AgentMochi 文档 · Documentation
 
-[中文首页](../README.zh-CN.md) · [English home](../README.md) · [Quick start in English](getting-started.md) · [Windows x64 downloads](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.23)
+[中文首页](../README.zh-CN.md) · [English home](../README.md) · [Quick start in English](getting-started.md) · [Windows x64 downloads](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.24)
 
-**v0.0.23 Beta**
+**v0.0.24 Beta**
 
 第一次使用请看[图文上手指南](getting-started.zh-CN.md)。这里把当前操作说明、提供商核验、版本记录和早期设计分开，便于按问题查找。
 
@@ -29,6 +29,7 @@
 
 | 版本 | 变化 | 验收范围 |
 | --- | --- | --- |
+| [v0.0.24 Beta](releases/v0.0.24.md) | Codex 与 DeepSeek 快速接入 · Easier setup | [接入与余额检查](reviews/v0.0.24.md) |
 | [v0.0.23 Beta](releases/v0.0.23.md) | Codex 与 GitHub Copilot 自动监控 · Automatic monitoring | [授权、预警与打包检查](reviews/v0.0.23.md) |
 | [v0.0.22](releases/v0.0.22.md) | 任务栏厂商图标 · Provider icons | [九个图标、Codex 手动查询及包校验](reviews/v0.0.22.md) |
 | [v0.0.21](releases/v0.0.21.md) | 精灵皮肤中心 · Optional sprite packs | [八套动画、自动化验收与发布清单](reviews/v0.0.21.md) |

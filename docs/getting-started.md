@@ -1,15 +1,15 @@
 # AgentMochi for Windows
 
-[Home](../README.md) · [简体中文](getting-started.zh-CN.md) · [All documentation](README.md) · [Download v0.0.23](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.23)
+[Home](../README.md) · [简体中文](getting-started.zh-CN.md) · [All documentation](README.md) · [Download v0.0.24](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.24)
 
-AgentMochi runs on Windows 10 and 11 x64. The current version is **v0.0.23 Beta**. Use the provider's own account page to confirm a reading before making a purchase or planning a large job.
+AgentMochi runs on Windows 10 and 11 x64. The current version is **v0.0.24 Beta**. Use the provider's own account page to confirm a reading before making a purchase or planning a large job.
 
 ## Install and open
 
 | Choose | Start here | Keep in mind |
 | --- | --- | --- |
-| [Setup](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.23/AgentMochi-v0.0.23-windows-x64-setup.exe) | Install for your Windows user and open **AgentMochi** from Start | Includes an uninstaller |
-| [Portable ZIP](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.23/AgentMochi-v0.0.23-windows-x64.zip) | Extract to its own folder and double-click `agentmochi.exe` | Keep this folder in place if you enable sign-in startup |
+| [Setup](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.24/AgentMochi-v0.0.24-windows-x64-setup.exe) | Install for your Windows user and open **AgentMochi** from Start | Includes an uninstaller |
+| [Portable ZIP](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.24/AgentMochi-v0.0.24-windows-x64.zip) | Extract to its own folder and double-click `agentmochi.exe` | Keep this folder in place if you enable sign-in startup |
 
 Both editions read the same Windows user profile. Quit an older copy from its right-click menu before switching. Reopening the program brings the dashboard forward. Closing the dashboard leaves the tray app running.
 
@@ -31,17 +31,18 @@ Suggestions use valid local readings and disappear in privacy mode. Only an inst
 
 ## Connect a service
 
-Start with **Add account**. Choose the service, give the account a local name and save it. This records which account you want to see. Continue in **Settings → Connections** and select that account.
+In **Add account**, choose a service, give the account a name and save. Codex and DeepSeek open the new account in **Connections**. For other services, select the account in **Settings → Connections**. Saving an account does not start a query.
 
 <p align="center">
-  <img src="assets/readme/connections-en.webp" width="720" alt="Connections for a sample DeepSeek account. Authorize test and Allow monitoring are separate controls." />
+  <img src="assets/readme/deepseek-en.png" width="720" alt="A sample DeepSeek account with separate controls for a one-time check and ongoing monitoring." />
 </p>
 
 | Service | First reading |
 | --- | --- |
-| **DeepSeek, Kimi, GLM, OpenRouter** | Supply the API key when adding the account. Verify the URL in Connections, then select **Authorize test**. Kimi reads Moonshot API balances. GLM reads the China personal Coding Plan. OpenRouter defaults to the key limit. A [separate CLI request](balance.md) can read account credits if permitted. |
+| **DeepSeek** | Enter your API key when adding the account. Verify `https://api.deepseek.com/user/balance` and choose **Allow one check**. Select **Allow monitoring** for automatic updates. |
+| **Kimi, GLM, OpenRouter** | Supply the API key when adding the account. Verify the URL in Connections, then select **Authorize test**. Kimi reads Moonshot API balances. GLM reads the China personal Coding Plan. OpenRouter defaults to the key limit. A [separate CLI request](balance.md) can read account credits if permitted. |
 | **Claude Code** | Select **Copy bridge JSON** and merge it into Claude Code's `settings.json`. Preserve any existing `statusLine` command with a [wrapper](quota.md). The bridge is silent. After Claude Code sends a rate-limit sample, select **Authorize test** to read it. |
-| **OpenAI Codex** | Sign in to Codex with your ChatGPT account. Check the full path to `codex.exe` or select **Browse…**. Enable monitoring or choose **Check once**. One-time readings stay in memory for up to two refresh intervals or until exit. |
+| **OpenAI Codex** | Sign in to Codex with ChatGPT. AgentMochi checks the desktop app, PATH and common npm locations. Review the full path to `codex.exe` or select **Browse…**. Enable monitoring or choose **Check once**. One-time readings stay in memory for up to two refresh intervals or until exit. |
 | **GitHub Copilot** | Install and sign in to a compatible `copilot-runtime.exe`. Verify the path and enable monitoring or choose **Check once**. Both save a local usage snapshot. |
 | **Cursor, SiliconFlow China** | You can organize accounts locally. These entries currently have no live quota source. |
 
@@ -88,10 +89,10 @@ Windows DPAPI protects stored service and relay keys for the current user. Setti
 
 ## Verify a download
 
-Windows may show an unknown publisher because these files have no Authenticode certificate. Download [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.23/SHA256SUMS) alongside the file you chose. In PowerShell in that folder, run the commands below, replacing the filename for the ZIP.
+Windows may show an unknown publisher because these files have no Authenticode certificate. Download [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.24/SHA256SUMS) alongside the file you chose. In PowerShell in that folder, run the commands below, replacing the filename for the ZIP.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\AgentMochi-v0.0.23-windows-x64-setup.exe
+Get-FileHash -Algorithm SHA256 -LiteralPath .\AgentMochi-v0.0.24-windows-x64-setup.exe
 Get-Content -LiteralPath .\SHA256SUMS
 ```
 
@@ -108,6 +109,8 @@ Open **Settings → Updates → Check for updates**. Daily checks are off by def
 | The account exists but shows no reading | Check that it is enabled. Run a test in Connections and check the selected account and its source. |
 | Claude Code is waiting or stale | Wait for a fresh quota event from Claude Code. Rereading the previous sample preserves its timestamp. |
 | Monitoring paused after an update or sign-in change | Stop monitoring, verify the local file and sign-in, then enable monitoring again. |
+| Codex returns no limits | Check the program version and sign in with ChatGPT. An API key alone cannot show subscription limits. |
+| DeepSeek reports an unavailable API or an unconfirmed balance | Totals include grants and top-ups. Each currency is separate. A reported balance can remain visible if the API is unavailable. Retry later if a total is missing. |
 | Codex or Copilot is missing | Use **Browse…** to choose the correct local executable. Verify the full path and the signed-in account before confirming. |
 | Settings are obscured | Disable privacy mode under General, then save. |
 | The icon is missing | Expand the primary taskbar, check hidden icons, or reopen AgentMochi to bring up the dashboard. |

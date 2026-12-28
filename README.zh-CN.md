@@ -11,9 +11,9 @@
 <p align="center"><a href="README.md">English</a> | 简体中文</p>
 
 <p align="center">
-  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.23/AgentMochi-v0.0.23-windows-x64-setup.exe"><strong>Windows x64 安装版</strong></a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.23/AgentMochi-v0.0.23-windows-x64.zip">便携 ZIP</a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.23">v0.0.23 Beta</a>
+  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.24/AgentMochi-v0.0.24-windows-x64-setup.exe"><strong>Windows x64 安装版</strong></a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.24/AgentMochi-v0.0.24-windows-x64.zip">便携 ZIP</a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.24">v0.0.24 Beta</a>
   · <a href="docs/getting-started.zh-CN.md">使用指南</a>
 </p>
 
@@ -38,20 +38,21 @@
 
 ## 下载与安装
 
-支持 Windows 10 和 11 的 x64 版本。下载[安装版](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.23/AgentMochi-v0.0.23-windows-x64-setup.exe)，安装后从开始菜单打开。也可以下载[便携版](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.23/AgentMochi-v0.0.23-windows-x64.zip)，解压后双击 `agentmochi.exe`。升级前先退出旧版托盘程序。
+支持 Windows 10 和 11 的 x64 版本。下载[安装版](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.24/AgentMochi-v0.0.24-windows-x64-setup.exe)，安装后从开始菜单打开。也可以下载[便携版](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.24/AgentMochi-v0.0.24-windows-x64.zip)，解压后双击 `agentmochi.exe`。升级前先退出旧版托盘程序。
 
 程序尚未签名，Windows 可能提示「未知发布者」，可按[校验步骤](docs/getting-started.zh-CN.md#校验下载文件)核对下载文件。
 
 ## 连接账号
 
-打开「设置 → 添加账号」，选择服务，给账号起个容易辨认的名字。保存后，在「连接与授权」中选择这个账号。
+在「设置 → 添加账号」选择服务，给账号起个名字。保存 Codex 或 DeepSeek 后会自动选中新账号。核对来源后，可以只查一次，也可以开启后台监控。
 
 | 服务 | 能看到什么 | 如何连接 |
 | --- | --- | --- |
 | Claude Code | 5 小时和 7 天额度、重置时间 | 配置 `statusLine` 桥接，读取 Claude Code 提供的额度 |
-| OpenAI Codex | 各周期剩余额度、可用积分 | 登录本机 Codex，选择 `codex.exe` |
+| OpenAI Codex | 各周期剩余额度、可用积分 | 在 Codex 里用 ChatGPT 登录，核对检测到的 `codex.exe` 路径 |
 | GitHub Copilot | 套餐剩余量、重置日期 | 选择已登录且兼容的 `copilot-runtime.exe` |
-| DeepSeek、Kimi（月之暗面） | API 余额 | 添加账号时填写 API Key |
+| DeepSeek | 各币种余额、API 可用状态 | 填写 API Key，选择「授权查询一次」或「授权并开启」 |
+| Kimi（月之暗面） | API 余额 | 添加账号时填写 API Key |
 | 智谱 GLM | 中国站个人版 Coding Plan 用量 | 添加账号时填写 API Key |
 | OpenRouter | 单个密钥的限额 | 添加账号时填写 API Key |
 

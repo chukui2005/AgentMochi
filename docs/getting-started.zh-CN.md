@@ -1,15 +1,15 @@
 # AgentMochi 使用指南
 
-[项目首页](../README.zh-CN.md) · [English](getting-started.md) · [文档目录](README.md) · [下载 v0.0.23](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.23)
+[项目首页](../README.zh-CN.md) · [English](getting-started.md) · [文档目录](README.md) · [下载 v0.0.24](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.24)
 
-适用于 Windows 10 和 11 x64。当前版本为 **v0.0.23 Beta**。计划购买、充值或执行大任务前，请以服务商账号页的实际读数为准。
+适用于 Windows 10 和 11 x64。当前版本为 **v0.0.24 Beta**。计划购买、充值或执行大任务前，请以服务商账号页的实际读数为准。
 
 ## 安装与启动
 
 | 选择 | 怎么打开 | 注意事项 |
 | --- | --- | --- |
-| [安装版](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.23/AgentMochi-v0.0.23-windows-x64-setup.exe) | 为当前 Windows 用户安装，从开始菜单打开 AgentMochi | 提供卸载入口 |
-| [便携版 ZIP](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.23/AgentMochi-v0.0.23-windows-x64.zip) | 解压到独立目录，双击 `agentmochi.exe` | 如果设置了登录自启，请保持目录位置不变 |
+| [安装版](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.24/AgentMochi-v0.0.24-windows-x64-setup.exe) | 为当前 Windows 用户安装，从开始菜单打开 AgentMochi | 提供卸载入口 |
+| [便携版 ZIP](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.24/AgentMochi-v0.0.24-windows-x64.zip) | 解压到独立目录，双击 `agentmochi.exe` | 如果设置了登录自启，请保持目录位置不变 |
 
 两种版本共用当前 Windows 用户的本机数据。切换版本前，右键旧版图标并选择「退出」。再次双击程序会唤回面板，关闭面板后托盘仍在运行。
 
@@ -31,17 +31,18 @@
 
 ## 连接服务
 
-点击「添加账号」，选择服务，填写本地名称并保存。此时只建立了本地记录。接下来打开**设置 → 连接与授权**，选中刚添加的账号。
+在「添加账号」中选择服务、填写本地名称并保存。Codex 和 DeepSeek 会自动打开对应账号的「连接与授权」。其他服务可从「设置 → 连接与授权」选择账号。保存账号不会自动查询用量。
 
 <p align="center">
-  <img src="releases/connections.png" width="720" alt="虚构的 DeepSeek 账号连接页。授权测试和授权开启后台监控分别操作。" />
+  <img src="assets/readme/deepseek-zh.png" width="720" alt="DeepSeek 示例，单次查询和后台监控分别授权。" />
 </p>
 
 | 服务 | 第一次查询 |
 | --- | --- |
-| **DeepSeek、Kimi、智谱 GLM、OpenRouter** | 添加账号时填写 API Key。在连接页核对请求地址，再点击「授权并测试」。Kimi 查询月之暗面 API 余额，GLM 查询中国站个人版 Coding Plan 用量。OpenRouter 默认查询单个 Key 的限额，有权限时可[单独查询账号点数](balance.md)。 |
+| **DeepSeek** | 添加账号时填写 API Key，核对 `https://api.deepseek.com/user/balance`，点「授权查询一次」。需要自动刷新时点「授权并开启」。 |
+| **Kimi、智谱 GLM、OpenRouter** | 添加账号时填写 API Key。在连接页核对请求地址，再点击「授权并测试」。Kimi 查询月之暗面 API 余额，GLM 查询中国站个人版 Coding Plan 用量。OpenRouter 默认查询单个 Key 的限额，有权限时可[单独查询账号点数](balance.md)。 |
 | **Claude Code** | 点击「复制桥接配置」，合并到 Claude Code 的 `settings.json`。已有 `statusLine` 时，请用[包装脚本](quota.md)保留原状态栏。桥接本身没有文字输出。等 Claude Code 传入额度样本后，点击「授权并测试」读取。 |
-| **OpenAI Codex** | 在 Codex 登录 ChatGPT 账号。核对本机 `codex.exe` 的完整路径，必要时点「浏览…」。可开启监控，或选择「手动查询」只查一次。手动读数临时保存在内存中，最多保留两个刷新周期，退出后清除。 |
+| **OpenAI Codex** | 在 Codex 中用 ChatGPT 登录。AgentMochi 会查找桌面版、PATH 和常见 npm 安装位置。核对 `codex.exe` 的完整路径，必要时点「浏览…」。可开启监控，或选择「手动查询」只查一次。手动读数临时保存在内存中，最多保留两个刷新周期，退出后清除。 |
 | **GitHub Copilot** | 安装并登录兼容的 `copilot-runtime.exe`，核对路径后开启监控，或选择「手动查询」。两种方式都会在本机保存用量快照。 |
 | **Cursor、硅基流动中国站** | 可在本机整理账号，暂时没有可用的实时额度来源。 |
 
@@ -88,10 +89,10 @@ Codex 和 Copilot 各可绑定一个登录账号。程序变更或检测到登�
 
 ## 校验下载文件
 
-安装器和主程序暂未使用 Windows Authenticode 证书，系统可能提示未知发布者。将 [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.23/SHA256SUMS) 和下载的包放在同一目录。需要手动核对时，在该目录打开 PowerShell 执行以下命令。便携版请替换第一行中的文件名。
+安装器和主程序暂未使用 Windows Authenticode 证书，系统可能提示未知发布者。将 [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.24/SHA256SUMS) 和下载的包放在同一目录。需要手动核对时，在该目录打开 PowerShell 执行以下命令。便携版请替换第一行中的文件名。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\AgentMochi-v0.0.23-windows-x64-setup.exe
+Get-FileHash -Algorithm SHA256 -LiteralPath .\AgentMochi-v0.0.24-windows-x64-setup.exe
 Get-Content -LiteralPath .\SHA256SUMS
 ```
 
@@ -108,6 +109,8 @@ Get-Content -LiteralPath .\SHA256SUMS
 | 添加成功但没有读数 | 确认账号已启用，到「连接与授权」检查对应账号及数据来源，授权测试一次。 |
 | Claude Code 一直等待或显示过期 | 等 Claude Code 传入新的额度事件。重复读取旧样本会保留原时间。 |
 | 监控已暂停，或刚更新过程序 | 先关闭监控，检查本机程序路径和当前登录，再开启监控。 |
+| Codex 提示缺少额度 | 确认用 ChatGPT 登录，并核对所选程序的版本。只配置 API Key 无法查看订阅额度。 |
+| DeepSeek 显示 API 不可用或余额待确认 | 总额已含赠金和充值金，各币种分开计算。服务不可用时仍可看到已报告的金额，缺少有效总额时请稍后再查。 |
 | 没有检测到 Codex 或 Copilot | 点「浏览…」选择本机程序，确认完整路径和登录归属。 |
 | 账号管理页被遮挡 | 在「通用」关闭隐私模式并保存。 |
 | 找不到入口 | 展开主任务栏并检查隐藏图标，也可以再次双击 AgentMochi 唤回面板。 |

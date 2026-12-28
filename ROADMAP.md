@@ -1,6 +1,6 @@
 # AgentMochi 版本路线图
 
-[当前公开版本 v0.0.21](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.21) 属于 Windows x64 开发预发布。使用方法见[上手指南](docs/getting-started.zh-CN.md)。用量环以服务缩写显示。八套高清精灵可在「设置 → 精灵」按需安装。
+[当前公开版本 v0.0.24 Beta](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.24) 支持 Windows x64。用量环默认显示服务图标。八套高清精灵可按需安装。使用方法见[上手指南](docs/getting-started.zh-CN.md)。
 
 下表按交付顺序列出各版本。完成状态见 [OpenSpec 任务表](openspec/changes/add-agentmochi-windows-mvp/tasks.md)、[服务核验表](docs/providers.md)和[联合验收记录](docs/acceptance.md)。任务编号按功能分组。早期设计保留在[产品评审稿](docs/product-review.md)。
 
@@ -27,11 +27,14 @@
 | [v0.0.19](docs/releases/v0.0.19.md) | Token 统计、服务状态、界面与性能优化 | 10.4 |
 | [v0.0.20](docs/releases/v0.0.20.md) | 安装包、更新、回滚与分发候选 | 7.1–7.3、10.5 |
 | [v0.0.21](docs/releases/v0.0.21.md) | [精灵皮肤中心](docs/skins.md)，八套按需安装、组合下载、本地推荐、预览和移除 | [OpenSpec 任务](openspec/changes/install-sprite-packs/tasks.md) · [验收记录](docs/reviews/v0.0.21.md) |
+| [v0.0.22](docs/releases/v0.0.22.md) | 任务栏用量环内置厂商图标 | [验收记录](docs/reviews/v0.0.22.md) |
+| [v0.0.23](docs/releases/v0.0.23.md) | Codex 和 GitHub Copilot 后台监控 | [授权与刷新](docs/reviews/v0.0.23.md) |
+| [v0.0.24](docs/releases/v0.0.24.md) | Codex 和 DeepSeek 首次接入、连接提示、多币种余额和提醒 | [OpenSpec 任务](openspec/changes/improve-codex-deepseek-onboarding/tasks.md) · [验收记录](docs/reviews/v0.0.24.md) |
 | v0.1.0 | 联合验收、兼容性与契约冻结 | 8.1–8.3 |
 
 ## 验收边界
 
-v0.0.16–21 为 [Windows x64 开发预发布](https://github.com/chukui2005/AgentMochi/releases)。[分发验证](docs/releases/distribution.md)中，隔离升级与回退记录来自 v0.0.20。v0.0.21 仅执行自动化测试和公开附件元数据核对。干净系统验收还未完成。WinGet 清单只做本地验证。
+v0.0.16–24 为 [Windows x64 开发预发布](https://github.com/chukui2005/AgentMochi/releases)。[分发验证](docs/releases/distribution.md)中，隔离升级与回退记录来自 v0.0.20。v0.0.21 仅执行自动化测试和公开附件元数据核对。干净系统验收还未完成。WinGet 清单只做本地验证。
 
 v0.0.6 从通知区域进入，右键提供本地操作和退出。首次启动不联网，自启需主动开启。重复启动和 Explorer 恢复后均只应有一个入口。托盘和任务栏额度摘要分别验收。
 

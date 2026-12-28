@@ -11,9 +11,9 @@
 <p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.23/AgentMochi-v0.0.23-windows-x64-setup.exe"><strong>Windows x64 installer</strong></a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.23/AgentMochi-v0.0.23-windows-x64.zip">Portable ZIP</a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.23">v0.0.23 Beta</a>
+  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.24/AgentMochi-v0.0.24-windows-x64-setup.exe"><strong>Windows x64 installer</strong></a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.24/AgentMochi-v0.0.24-windows-x64.zip">Portable ZIP</a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.24">v0.0.24 Beta</a>
   · <a href="docs/getting-started.md">User guide</a>
 </p>
 
@@ -38,7 +38,7 @@
 
 ## Download and install
 
-For Windows 10 or 11 on x64, run the [installer](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.23/AgentMochi-v0.0.23-windows-x64-setup.exe) and open AgentMochi from Start. For the [portable version](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.23/AgentMochi-v0.0.23-windows-x64.zip), extract the ZIP and double-click `agentmochi.exe`. Quit the old tray app before upgrading.
+For Windows 10 or 11 on x64, run the [installer](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.24/AgentMochi-v0.0.24-windows-x64-setup.exe) and open AgentMochi from Start. For the [portable version](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.24/AgentMochi-v0.0.24-windows-x64.zip), extract the ZIP and double-click `agentmochi.exe`. Quit the old tray app before upgrading.
 
 The app is unsigned, so Windows may show an “Unknown publisher” warning. [Verify your download](docs/getting-started.md#verify-a-download).
 
@@ -46,14 +46,15 @@ If the app opens in Chinese, go to **设置 → 通用**, choose **English** and
 
 ## Connect an account
 
-Open **Settings → Add account**, choose a service and give the account a name. Save it, then select it in **Connections**.
+Choose a service and name it in **Settings → Add account**. Saving a Codex or DeepSeek account opens its **Connections** page. Verify the source and choose a one-time check or automatic monitoring.
 
 | Service | What you can check | How to connect |
 | --- | --- | --- |
 | Claude Code | Five-hour and weekly limits, reset times | Set up the `statusLine` bridge to read quota from Claude Code |
-| OpenAI Codex | Remaining quota by window, available credits | Sign in to Codex and select `codex.exe` |
+| OpenAI Codex | Remaining quota by window, available credits | Sign in to Codex with ChatGPT and review the suggested `codex.exe` path |
 | GitHub Copilot | Plan allowances, reset date | Select a compatible, signed-in `copilot-runtime.exe` |
-| DeepSeek, Kimi (Moonshot AI) | API balances | Enter your API key when adding the account |
+| DeepSeek | Balance by currency and API availability | Enter the API key and select **Allow one check** or **Allow monitoring** |
+| Kimi (Moonshot AI) | API balance | Enter your API key when adding the account |
 | Zhipu GLM | Personal Coding Plan usage in China | Enter your API key when adding the account |
 | OpenRouter | Limit on an individual key | Enter your API key when adding the account |
 
