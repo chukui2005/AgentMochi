@@ -11,9 +11,9 @@
 <p align="center">English · <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/AgentMochi-v0.0.21-windows-x64-setup.exe"><strong>Download for Windows x64</strong></a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/AgentMochi-v0.0.21-windows-x64.zip">Portable ZIP</a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.21">v0.0.21&nbsp;pre-release</a>
+  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.22/AgentMochi-v0.0.22-windows-x64-setup.exe"><strong>Download for Windows x64</strong></a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.22/AgentMochi-v0.0.22-windows-x64.zip">Portable ZIP</a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.22">v0.0.22&nbsp;pre-release</a>
   · <a href="docs/getting-started.md">Quick start</a>
 </p>
 
@@ -22,7 +22,7 @@
     <source media="(max-width: 600px) and (prefers-reduced-motion: no-preference)" srcset="docs/assets/readme/workflow-mobile-en.webp" />
     <source media="(max-width: 600px)" srcset="docs/assets/readme/dashboard-en.webp" />
     <source media="(prefers-reduced-motion: no-preference)" srcset="docs/assets/readme/workflow-en.webp" />
-    <img src="docs/assets/readme/overview-en.webp" width="920" alt="The top half of the taskbar ring drops from 72% to 15% while the bottom stays at 49%. A Claude sprite yawns in the lower right. Clicking the ring opens a usage chart in the dashboard." />
+    <img src="docs/assets/readme/overview-en.webp" width="920" alt="The ring around the orange Claude icon shows the top arc dropping from 72% to 15% while the bottom stays at 49%. A Claude sprite yawns in the lower right. Clicking the ring opens a usage chart in the dashboard." />
   </picture>
 </p>
 
@@ -41,18 +41,18 @@ Use **Select packs** to choose several and see the total download size. With a f
 
 ## Get your first reading
 
-1. Quit any earlier tray instance. Run **Setup** (4.33 MiB) and open AgentMochi from Start, or extract the **ZIP** (5.63 MiB) and open `agentmochi.exe`.
+1. Quit any earlier tray instance. Run **Setup** (4.33 MiB) and open AgentMochi from Start, or extract the **ZIP** (5.64 MiB) and open `agentmochi.exe`.
 2. For English, open **设置 → 通用**, select **English** and save. Select **Add account**, pick a service and give it a local name, such as `Work`. Enter a key only for a key-based service.
 3. Open **Settings → Connections**. Check the destination or signed-in app, then authorize one test. Enable background monitoring separately where available.
 
-**Development pre-release.** The provider integrations have been tested with offline samples. [Live account checks](docs/providers.md) are at **0 of 9**. Windows may show an unknown publisher. Compare your download with [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/SHA256SUMS) using the [verification guide](docs/getting-started.md#verify-a-download).
+**Development pre-release.** The provider integrations have been tested with offline samples. [Live account checks](docs/providers.md) are at **0 of 9**. Windows may show an unknown publisher. Compare your download with [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.22/SHA256SUMS) using the [verification guide](docs/getting-started.md#verify-a-download).
 
 ## What you can check
 
 | Source | Reading | How it updates |
 | --- | --- | --- |
 | Claude Code | Five-hour and weekly limits, reset times | Configure the `statusLine` bridge, then read local samples |
-| OpenAI Codex | Quota windows and available credits | One-time check with your signed-in `codex.exe` |
+| OpenAI Codex | Quota windows and available credits | Manual checks with your signed-in `codex.exe`. Approve each check. No background monitoring. |
 | GitHub Copilot | Plan allowances and reset date | One-time check with a compatible `copilot-runtime.exe` |
 | DeepSeek · Kimi (Moonshot AI) | API balances by currency | Test a saved key or opt in to monitoring |
 | Zhipu GLM | Personal Coding Plan usage in China | Read the plan's reported units with a saved key |
@@ -72,7 +72,7 @@ Cursor and SiliconFlow China support local entries only. [Connection instruction
 
 **Settings → General → Start when I sign in** starts the tray app. Background queries and daily update checks each have their own permission. Windows DPAPI protects saved keys for your user account. Setup and ZIP share a local profile. Switching the displayed account leaves the provider's login and billing unchanged.
 
-Public builds show service initials on the ring. Sprite animations download on demand. AgentMochi is an independent project with no affiliation to the listed providers.
+The ring shows the current provider’s icon. All nine icons work offline. Sprite animations download on demand. AgentMochi is an independent project with no affiliation to the listed providers.
 
 ## Documentation and development
 
@@ -81,7 +81,7 @@ Public builds show service initials on the ring. Sprite animations download on d
 On Windows x64 with the Rust stable MSVC toolchain, Visual Studio C++ Build Tools and the Windows SDK, run the following from the repository root.
 
 ```powershell
-cargo build --release --workspace --locked --features agentmochi-windows/text-marks
+cargo build --release --workspace --locked
 .\target\release\agentmochi.exe --version
 ```
 

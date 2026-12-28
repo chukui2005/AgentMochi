@@ -1,8 +1,8 @@
 # AgentMochi 文档 · Documentation
 
-[中文首页](../README.zh-CN.md) · [English home](../README.md) · [Quick start in English](getting-started.md) · [Windows x64 downloads](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.21)
+[中文首页](../README.zh-CN.md) · [English home](../README.md) · [Quick start in English](getting-started.md) · [Windows x64 downloads](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.22)
 
-**v0.0.21 为开发预发布。** 第一次使用请看[图文上手指南](getting-started.zh-CN.md)。这里把当前操作说明、提供商核验、版本记录和早期设计分开，便于按问题查找。
+**v0.0.22 为开发预发布。** 第一次使用请看[图文上手指南](getting-started.zh-CN.md)。这里把当前操作说明、提供商核验、版本记录和早期设计分开，便于按问题查找。
 
 ## 使用 AgentMochi
 
@@ -27,6 +27,7 @@
 
 | 版本 | 变化 | 验收范围 |
 | --- | --- | --- |
+| [v0.0.22](releases/v0.0.22.md) | 任务栏厂商图标 · Provider icons | [九个图标、Codex 手动查询及包校验](reviews/v0.0.22.md) |
 | [v0.0.21](releases/v0.0.21.md) | 精灵皮肤中心 · Optional sprite packs | [八套动画、自动化验收与发布清单](reviews/v0.0.21.md) |
 | [v0.0.20](releases/v0.0.20.md) | 安装、更新与回退 · Setup and updates | 当前用户安装与便携包，干净系统验收待完成 |
 | [v0.0.19](releases/v0.0.19.md) | Token 统计与服务状态 · Usage reports | 本地日报、单次站点查询和状态页入口 |

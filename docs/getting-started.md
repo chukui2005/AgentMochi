@@ -1,6 +1,6 @@
 # AgentMochi for Windows
 
-[Home](../README.md) · [简体中文](getting-started.zh-CN.md) · [All documentation](README.md) · [Download v0.0.21](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.21)
+[Home](../README.md) · [简体中文](getting-started.zh-CN.md) · [All documentation](README.md) · [Download v0.0.22](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.22)
 
 AgentMochi runs on Windows 10 and 11 x64. The current build is a **development pre-release**. Use the provider's own account page to confirm a reading before making a purchase or planning a large job.
 
@@ -8,8 +8,8 @@ AgentMochi runs on Windows 10 and 11 x64. The current build is a **development p
 
 | Choose | Start here | Keep in mind |
 | --- | --- | --- |
-| [Setup](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/AgentMochi-v0.0.21-windows-x64-setup.exe) | Install for your Windows user and open **AgentMochi** from Start | Includes an uninstaller |
-| [Portable ZIP](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/AgentMochi-v0.0.21-windows-x64.zip) | Extract to its own folder and double-click `agentmochi.exe` | Keep this folder in place if you enable sign-in startup |
+| [Setup](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.22/AgentMochi-v0.0.22-windows-x64-setup.exe) | Install for your Windows user and open **AgentMochi** from Start | Includes an uninstaller |
+| [Portable ZIP](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.22/AgentMochi-v0.0.22-windows-x64.zip) | Extract to its own folder and double-click `agentmochi.exe` | Keep this folder in place if you enable sign-in startup |
 
 Both editions read the same Windows user profile. Quit an older copy from its right-click menu before switching. Reopening the program brings the dashboard forward. Closing the dashboard leaves the tray app running.
 
@@ -51,6 +51,8 @@ Start with **Add account**. Choose the service, give the account a local name an
 
 ## Read the dashboard
 
+The center icon identifies the provider. Claude Code uses the orange burst and DeepSeek uses the blue whale. The outer ring changes with the reading.
+
 - **Hover** over the ring for remaining limits or the last known balance. A stale reading may need a new sample. A missing value does not imply zero.
 - **Click** to inspect the trend. Open **24h resets** to compare upcoming reset times in your local timezone. The pace indicator compares quota used with time elapsed at the last valid sample.
 - **Right-click** for settings and exit. If Windows cannot fit the ring inside the main taskbar, check the notification area and its overflow menu.
@@ -73,10 +75,10 @@ Windows DPAPI protects stored service and relay keys for the current user. Setti
 
 ## Verify a download
 
-Windows may show an unknown publisher because these files have no Authenticode certificate. Download [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/SHA256SUMS) alongside the file you chose. In PowerShell in that folder, run the commands below, replacing the filename for the ZIP.
+Windows may show an unknown publisher because these files have no Authenticode certificate. Download [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.22/SHA256SUMS) alongside the file you chose. In PowerShell in that folder, run the commands below, replacing the filename for the ZIP.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\AgentMochi-v0.0.21-windows-x64-setup.exe
+Get-FileHash -Algorithm SHA256 -LiteralPath .\AgentMochi-v0.0.22-windows-x64-setup.exe
 Get-Content -LiteralPath .\SHA256SUMS
 ```
 
