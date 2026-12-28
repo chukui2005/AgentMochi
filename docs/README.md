@@ -44,6 +44,8 @@ v0.0.16–24 为预发布。v0.0.25–31 的改动累计进入 v0.1.0，服务�
 
 ## 开发与维护 · Development
 
+- [贡献指南](../CONTRIBUTING.md) · [PR 模板](../.github/PULL_REQUEST_TEMPLATE.md) · [主分支保护规则](https://github.com/chukui2005/AgentMochi/rules/30695112)
+
 - [当前规格](../openspec/specs/) · [历史变更和待验收项](reviews/v0.0.31-archive.md) · [Windows CI 和 Beta 交付检查](reviews/v0.0.31.md)
 
 - [Windows 构建与测试](build.md) · [打包与更新清单](../packaging/README.md) · [第三方依赖](licenses.md) · [许可证](../LICENSE)

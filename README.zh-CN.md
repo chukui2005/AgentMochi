@@ -78,4 +78,4 @@ Codex 和 DeepSeek 已用真实账号核对。表中其他服务只做过离线�
 
 用量历史保存在本机。共享屏幕前，打开「设置 → 通用 → [隐私模式](docs/getting-started.zh-CN.md#共享屏幕与本地隐私)」，可以隐藏仪表盘和新提醒中的账号名和金额。
 
-[使用指南](docs/getting-started.zh-CN.md) · [反馈问题](https://github.com/chukui2005/AgentMochi/issues) · [Apache-2.0 许可证](LICENSE) · [第三方声明](docs/licenses.md)
+[使用指南](docs/getting-started.zh-CN.md) · [反馈问题](https://github.com/chukui2005/AgentMochi/issues) · [参与贡献](CONTRIBUTING.md) · [Apache-2.0 许可证](LICENSE) · [第三方声明](docs/licenses.md)
