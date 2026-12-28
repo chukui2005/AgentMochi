@@ -31,8 +31,7 @@ impl<'a> Reading<'a> {
             None
         };
         let note = match s.reset {
-            Some(_) if expired => tr("等待新读数", "Awaiting sample").into(),
-            Some(t) => reset_in(t.saturating_sub(at).saturating_add(59) / 60, en),
+            Some(t) => reset_after(t.saturating_sub(at), en),
             None if unlimited.is_some() => String::new(),
             None if s.used.is_some() => format!(
                 "{} {} {}",
@@ -51,13 +50,20 @@ impl<'a> Reading<'a> {
             note,
         }
     }
-    fn label(&self, s: &Series) -> String {
-        match self.value {
+    // Percent is part of the number. Currency has its own column and remains
+    // visible for an unavailable balance so two wallets stay distinguishable.
+    fn parts<'s>(&self, s: &'s Series) -> (String, &'s str) {
+        let value = match self.value {
             None => self.unlimited.unwrap_or("—").into(),
             Some(v) if s.is_percentage() => format!("{v}%"),
-            Some(v) if s.unit.is_empty() => v.into(),
-            Some(v) => format!("{v} {}", s.unit),
-        }
+            Some(v) => v.into(),
+        };
+        let unit = if s.is_percentage() || s.unlimited || s.key == "private" {
+            ""
+        } else {
+            &s.unit
+        };
+        (value, unit)
     }
 }
 
@@ -98,6 +104,65 @@ fn fitted(c: &mut dyn Paint, value: &str, preferred: f32, max: f32) -> f32 {
     (preferred * max / w).clamp(12., preferred)
 }
 
+// Both windows use the same reset column, even if one title is much shorter.
+// Long captions can use the second line above the rail without moving the value,
+// progress bar or hit region. Allow extra width for high-precision readings.
+fn paired(c: &mut dyn Paint, top: f32, title: &str, s: &Series, reading: &Reading<'_>, ink: u32) {
+    let note = &reading.note;
+    let (label, unit) = reading.parts(s);
+    let right = if unit.is_empty() {
+        408.
+    } else {
+        c.text([371., top + 2., 37., 34.], unit, 14., SUB, RIGHT, true);
+        364.
+    };
+    let font = fitted(c, &label, 25., 142.);
+    let value_width = (c.width(&label, font, true).ceil() + 2.).clamp(80., 248.);
+    let value_x = right - value_width;
+    let end = value_x - 10.;
+    let note_x = 156.;
+    if note.is_empty() {
+        c.text([32., top + 1., end - 32., 34.], title, 14., INK, LEFT, true);
+    } else if c.width(title, 14., true).ceil() <= note_x - 44.
+        && c.width(note, 13., false).ceil() <= end - note_x
+    {
+        c.text(
+            [32., top + 1., note_x - 42., 34.],
+            title,
+            14.,
+            INK,
+            LEFT,
+            true,
+        );
+        c.text(
+            [note_x, top + 2., end - note_x, 34.],
+            note,
+            13.,
+            SUB,
+            LEFT,
+            false,
+        );
+    } else {
+        c.text([32., top, end - 32., 21.], title, 14., INK, LEFT, true);
+        c.text(
+            [32., top + 21., end - 32., 19.],
+            note,
+            13.,
+            SUB,
+            LEFT,
+            false,
+        );
+    }
+    c.text(
+        [value_x, top - 1., value_width, 37.],
+        &label,
+        font,
+        ink,
+        RIGHT,
+        true,
+    );
+}
+
 impl View {
     pub(super) fn readings(&mut self, c: &mut dyn Paint, e: &Entry, at: i64) {
         let tr = tr(self.en);
@@ -132,48 +197,7 @@ impl View {
             if single {
                 self.single(c, s, &reading, &title, ink);
             } else {
-                let label = reading.label(s);
-                let font = fitted(c, &label, 25., 142.);
-                let value_width = c.width(&label, font, true).ceil().clamp(80., 144.);
-                let available = 376. - value_width - 10.;
-                let name_width = if reading.note.is_empty() {
-                    available
-                } else {
-                    let room =
-                        (available - 16. - c.width(&reading.note, 13., false).ceil()).max(88.);
-                    (c.width(&title, 14., true).ceil() + 1.).clamp(88., room)
-                };
-                c.text(
-                    [32., top + 1., name_width + 2., 34.],
-                    &title,
-                    14.,
-                    INK,
-                    LEFT,
-                    true,
-                );
-                if !reading.note.is_empty() {
-                    c.text(
-                        [
-                            48. + name_width,
-                            top + 2.,
-                            available - name_width - 16.,
-                            34.,
-                        ],
-                        &reading.note,
-                        13.,
-                        SUB,
-                        LEFT,
-                        false,
-                    );
-                }
-                c.text(
-                    [408. - value_width, top - 1., value_width, 37.],
-                    &label,
-                    font,
-                    ink,
-                    RIGHT,
-                    true,
-                );
+                paired(c, top, &title, s, &reading, ink);
                 if let Some(pct) = reading.percent {
                     rail(c, pct, top + 41., if selected { ink } else { SUB });
                 } else if j == 0 {
@@ -184,7 +208,9 @@ impl View {
         c.rule(264.);
         let s = &e.series[self.metric];
         self.chart(c, e, s);
-        let mut note = if e.history_error {
+        let mut note = if s.key == "private" {
+            tr("隐私模式已开启", "Privacy mode is on").into()
+        } else if e.history_error {
             tr("暂时无法读取本地记录", "Local history unavailable").into()
         } else if self.en {
             format!(
@@ -215,50 +241,47 @@ impl View {
         }
         c.text([19., 473., 255., 38.], &note, 13., INK, LEFT, false);
         let w = if self.en { 148. } else { 112. };
-        self.primary(
-            c,
-            [424. - w, 474., w, 36.],
-            if let Some(id) = s.key.strip_prefix("relay/").and_then(|s| s.parse().ok()) {
-                Action::Relay(id)
-            } else {
-                Action::Details(e.id)
-            },
-            if s.key.starts_with("relay/") {
-                tr("管理站点", "Manage site")
-            } else {
-                tr("账号详情", "Account details")
-            },
-        );
+        let (action, label) = if let Some(id) = relay_id(s) {
+            (Action::Relay(id), tr("管理站点", "Manage site"))
+        } else {
+            (Action::Details(e.id), tr("账号详情", "Account details"))
+        };
+        self.primary(c, [424. - w, 474., w, 36.], action, label);
     }
 
     fn single(&self, c: &mut dyn Paint, s: &Series, r: &Reading<'_>, title: &str, ink: u32) {
         let tr = tr(self.en);
-        let money = !s.unlimited && !s.is_percentage() && !s.unit.is_empty();
-        let limits = money && s.points.len() >= 2 && s.label == "Balance";
-        let w = if limits { 212. } else { 376. };
-        let suffix = if money && r.value.is_some() {
-            s.unit.as_str()
-        } else {
-            ""
-        };
-        let val = if money {
-            r.value.unwrap_or("—").to_owned()
-        } else {
-            r.label(s)
-        };
+        let (val, suffix) = r.parts(s);
         let suffix_w = if suffix.is_empty() {
             0.
         } else {
             c.width(suffix, 15., true).ceil() + 11.
         };
+        let limits = !suffix.is_empty()
+            && s.points.len() >= 2
+            && s.label == "Balance"
+            && c.width(&val, 15., true).ceil() + suffix_w <= 212.;
+        let w = if limits { 212. } else { 376. };
         let font = fitted(c, &val, 38., w - suffix_w);
         let val_w = (c.width(&val, font, true).ceil() + 2.).min(w - suffix_w);
-        c.text([32., 145., w, 25.], title, 14., INK, LEFT, true);
-        let y = if r.note.is_empty() && s.label != "Balance" {
-            173.
+        // Give the reset its own place in the caption. The value can span the
+        // whole row without covering the countdown at high precision.
+        let title_width = if r.percent.is_some() {
+            let note_w = (c.width(&r.note, 13., false).ceil() + 2.).min(207.);
+            c.text(
+                [408. - note_w, 145., note_w, 25.],
+                &r.note,
+                13.,
+                SUB,
+                RIGHT,
+                false,
+            );
+            w - note_w - 12.
         } else {
-            166.
+            w
         };
+        c.text([32., 145., title_width, 25.], title, 14., INK, LEFT, true);
+        let y = 170.;
         c.text([31., y, val_w, 51.], &val, font, ink, LEFT, true);
         if !suffix.is_empty() {
             c.text(
@@ -272,7 +295,6 @@ impl View {
         }
         if let Some(pct) = r.percent {
             rail(c, pct, 236., ink);
-            c.text([201., 174., 207., 36.], &r.note, 13., SUB, RIGHT, false);
         } else if !r.note.is_empty() {
             c.text([32., 222., w, 26.], &r.note, 13., SUB, LEFT, false);
         }
@@ -289,7 +311,7 @@ impl View {
                 c.text([323., y, 85., 26.], &value, size, INK, RIGHT, true);
             }
         }
-        if money && s.label == "Balance" && r.note.is_empty() {
+        if !suffix.is_empty() && s.label == "Balance" && r.note.is_empty() {
             c.text(
                 [32., 221., w, 25.],
                 tr("余额变化可能包含充值", "Changes may include top-ups"),
@@ -387,7 +409,7 @@ mod tests {
         };
         assert_eq!(Reading::new(&s, 499, false).percent, Some(0.));
         let expired = Reading::new(&s, 500, false);
-        assert_eq!(expired.label(&s), "—");
+        assert_eq!(expired.parts(&s), ("—".to_owned(), ""));
         assert_eq!(expired.percent, None);
         assert_eq!(expired.note, "等待新读数");
         s.unit = "raw %".into();
@@ -396,6 +418,6 @@ mod tests {
         s.value = Some("20.01".into());
         let r = Reading::new(&s, 400, true);
         assert_eq!(r.percent, None);
-        assert_eq!(r.label(&s), "20.01 CNY");
+        assert_eq!(r.parts(&s), ("20.01".to_owned(), "CNY"));
     }
 }

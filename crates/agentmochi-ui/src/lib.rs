@@ -192,6 +192,30 @@ impl Board {
         events
     }
 }
+/// Shared by the passive taskbar tip, dashboard and reset timeline. Do not
+/// announce zero minutes while the current window still has time left.
+pub fn reset_after(seconds: i64, en: bool) -> String {
+    match (seconds, en) {
+        (..=0, true) => return "Awaiting sample".into(),
+        (..=0, false) => return "等待新读数".into(),
+        (1..60, true) => return "Resets in <1m".into(),
+        (1..60, false) => return "不到 1 分钟后重置".into(),
+        _ => {}
+    }
+    let minutes = seconds.saturating_add(59) / 60;
+    if minutes < 1440 {
+        return reset_in(minutes, en);
+    }
+    let days = minutes / 1440;
+    let hours = minutes / 60 % 24;
+    match (en, hours) {
+        (true, 0) => format!("Resets in {days}d"),
+        (true, _) => format!("Resets in {days}d {hours}h"),
+        (false, 0) => format!("{days} 天后重置"),
+        (false, _) => format!("{days} 天 {hours} 小时后重置"),
+    }
+}
+
 pub fn reset_in(minutes: i64, en: bool) -> String {
     let h = minutes / 60;
     let m = minutes % 60;
@@ -202,6 +226,23 @@ pub fn reset_in(minutes: i64, en: bool) -> String {
         (false, 0, _) => format!("{m} 分钟后重置"),
         (false, _, 0) => format!("{h} 小时后重置"),
         (false, _, _) => format!("{h} 小时 {m} 分钟后重置"),
+    }
+}
+
+#[test]
+fn reset_countdown_boundaries() {
+    for (seconds, zh, en) in [
+        (-1, "等待新读数", "Awaiting sample"),
+        (0, "等待新读数", "Awaiting sample"),
+        (59, "不到 1 分钟后重置", "Resets in <1m"),
+        (60, "1 分钟后重置", "Resets in 1m"),
+        (61, "2 分钟后重置", "Resets in 2m"),
+        (3599, "1 小时后重置", "Resets in 1h"),
+        (86_400, "1 天后重置", "Resets in 1d"),
+        (183_600, "2 天 3 小时后重置", "Resets in 2d 3h"),
+    ] {
+        assert_eq!(reset_after(seconds, false), zh);
+        assert_eq!(reset_after(seconds, true), en);
     }
 }
 

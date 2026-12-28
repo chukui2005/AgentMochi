@@ -166,6 +166,7 @@ struct Layout {
     left: i32,
     top: i32,
     line: i32,
+    divider: i32,
     columns: [i32; 3],
 }
 
@@ -193,9 +194,21 @@ impl Layout {
             }
         }
         let width = widest.max(total_width(columns, gap)) + left * 2;
+        // Separate a single account from its readings. Merged account lists
+        // and one-line balances have no subheader.
+        let divider = if lines.first().is_some_and(|l| l.heading)
+            && lines
+                .get(1)
+                .is_some_and(|l| !l.heading && !l.value.is_empty())
+        {
+            scale(8, dpi)
+        } else {
+            0
+        };
         Self {
             width,
-            height: top * 2 + line * lines.len() as i32,
+            height: top * 2 + line * lines.len() as i32 + divider,
+            divider,
             shadow,
             gap,
             left,
@@ -203,6 +216,34 @@ impl Layout {
             line,
             columns,
         }
+    }
+    fn row_y(&self, i: i32) -> i32 {
+        self.top + self.line * i + if i > 0 { self.divider } else { 0 }
+    }
+
+    fn reading_columns(&self, w: i32) -> [(i32, i32); 3] {
+        let left = self.left;
+        let end = (w - left).max(left);
+        let [label, value, note] = self.columns;
+        // Keep numeric columns aligned even when one row has no reset time.
+        // On narrow work areas truncate the note before the current reading.
+        let label_end = (left + label).min((end - self.gap - value).max(left));
+        let value_start = if label_end > left {
+            label_end + self.gap
+        } else {
+            left
+        }
+        .min(end);
+        let value_end = if note > 0 {
+            (value_start + value).min(end)
+        } else {
+            end
+        };
+        [
+            (left, label_end),
+            (value_start, value_end),
+            ((value_end + self.gap).min(end), end),
+        ]
     }
 }
 
@@ -279,8 +320,22 @@ impl Frame {
             color(palette::SECONDARY)
         };
         unsafe { fill_solid(dc, Rect::new(0, 0, w, layout.height), color(palette::CARD)) };
+        if layout.divider > 0 && w > 2 * layout.left {
+            let y = layout.row_y(1) - layout.divider / 2;
+            unsafe {
+                fill_solid(
+                    dc,
+                    Rect::new(layout.left, y, w - layout.left, y + 1),
+                    if contrast {
+                        ink
+                    } else {
+                        color(palette::BORDER)
+                    },
+                );
+            }
+        }
         for (i, l) in self.lines.iter().enumerate() {
-            let y = layout.top + i as i32 * layout.line;
+            let y = layout.row_y(i as i32);
             let draw = |x, right, text: &str, font, fg, align| {
                 if x < right && !text.is_empty() {
                     unsafe {
@@ -297,12 +352,12 @@ impl Frame {
             };
             let left = layout.left;
             let mut end = w - left;
-            if !l.note.is_empty() {
-                let start = end - measure(dc, fonts.body, &l.note);
-                draw(start.max(left), end, &l.note, fonts.body, detail, DT_RIGHT);
-                end = start - layout.gap;
-            }
             if l.heading {
+                if !l.note.is_empty() {
+                    let start = end - measure(dc, fonts.body, &l.note);
+                    draw(start.max(left), end, &l.note, fonts.body, detail, DT_RIGHT);
+                    end = start - layout.gap;
+                }
                 if !l.value.is_empty() {
                     let start = end - measure(dc, fonts.strong, &l.value);
                     draw(start.max(left), end, &l.value, fonts.strong, ink, DT_RIGHT);
@@ -315,11 +370,10 @@ impl Frame {
                 };
                 draw(left, end, &l.label, font, ink, DT_LEFT);
             } else {
-                let [label, value, note] = layout.columns;
-                let x = left + label + layout.gap;
-                let right = if note == 0 { end } else { end.min(x + value) };
-                draw(left, left + label, &l.label, fonts.body, detail, DT_LEFT);
-                draw(x, right, &l.value, fonts.strong, ink, DT_RIGHT);
+                let [(a, b), (c, d), (e, f)] = layout.reading_columns(w);
+                draw(a, b, &l.label, fonts.body, detail, DT_LEFT);
+                draw(c, d, &l.value, fonts.strong, ink, DT_RIGHT);
+                draw(e, f, &l.note, fonts.body, detail, DT_RIGHT);
             }
         }
     }
@@ -398,7 +452,16 @@ mod tests {
                 layout.width,
                 layout.left * 2 + 24 * char_width + layout.gap * 2
             );
-            assert_eq!(layout.height, 2 * layout.top + 3 * layout.line);
+            assert_eq!(
+                layout.height,
+                2 * layout.top + 3 * layout.line + scale(8, dpi)
+            );
+            for w in [layout.width, layout.width / 2, layout.width / 3] {
+                let [(a, b), (c, d), (e, f)] = layout.reading_columns(w);
+                assert!(a <= b && b <= c && c <= d && d <= e && e <= f);
+                assert_eq!(d - c, layout.columns[1].min(w - 2 * layout.left));
+                assert_eq!(f, w - layout.left);
+            }
             let empty = Layout::new(
                 dpi,
                 &[TipLine {
@@ -409,6 +472,7 @@ mod tests {
                 |_, s| s.len() as i32 * char_width,
             );
             assert_eq!(empty.width, empty.left * 2 + 10 * char_width);
+            assert_eq!(empty.divider, 0);
             let screen = Rect::new(0, 0, 1920, 1080);
             let size = (layout.width, layout.height);
             let above = position(Rect::new(952, 1008, 988, 1080), size, screen);
@@ -528,7 +592,7 @@ mod tests {
                         let at = |x: i32, y: i32| rows[(y * w + x) as usize];
                         assert_eq!(at(0, 0), [0; 4]);
                         for n in 0..lines.len() as i32 {
-                            let y = l.top + l.line * n;
+                            let y = l.row_y(n);
                             let text = |left: i32, right: i32| {
                                 (y..y + l.line).any(|v| (left..right).any(|x| at(x, v)[2] < 160))
                             };

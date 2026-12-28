@@ -48,9 +48,24 @@ impl View {
             chevron(c, 397., 287., true, INK);
         }
         let head = [32., 270., if n > 1 { 297. } else { 376. }, 34.];
-        if s.points.len() < 2 || e.history_error {
-            c.text(head, &s.trend_title(self.en), 15., INK, LEFT, true);
-            let (title, help) = if e.history_error {
+        // The privacy placeholder is not a metric waiting for more samples.
+        let private = s.key == "private";
+        let heading = if private {
+            tr("余额趋势", "Balance trend").into()
+        } else {
+            s.trend_title(self.en)
+        };
+        c.text(head, &heading, 15., INK, LEFT, true);
+        if private || s.points.len() < 2 || e.history_error {
+            let (title, help) = if private {
+                (
+                    tr("趋势已隐藏", "Trend hidden"),
+                    tr(
+                        "在「设置」的「通用」中关闭隐私模式并保存后可查看。",
+                        "Turn off privacy mode in General and save to view it.",
+                    ),
+                )
+            } else if e.history_error {
                 (
                     tr("无法读取历史记录", "History unavailable"),
                     tr(
@@ -94,24 +109,6 @@ impl View {
             .sample
             .map(|i| i.min(last))
             .or_else(|| self.hover_sample());
-        if let Some(i) = inspect {
-            let (at, v) = s.points[i];
-            let label = if s.is_percentage() {
-                format!("{v}%")
-            } else {
-                format!("{v} {}", s.unit)
-            };
-            c.text(
-                head,
-                &format!("{}     {label}", time(at)),
-                14.,
-                INK,
-                LEFT,
-                true,
-            );
-        } else {
-            c.text(head, &s.trend_title(self.en), 15., INK, LEFT, true);
-        }
         let [x, y, w, h] = PLOT;
         let [low, mid, high] = s.ticks(lo, hi);
         let tick = |c: &mut dyn Paint, label: &str, yy| {
@@ -142,6 +139,26 @@ impl View {
             c.line([px, y - 2.], [px, y + h + 2.], 1., SUB);
             c.fill([px - 5., py - 5., 10., 10.], 5., INK);
             c.fill([px - 2.5, py - 2.5, 5., 5.], 2.5, CARD);
+            // Keep the window, currency and metric title anchored while inspecting.
+            // The time axis doubles as a readout, outside the plot's hit area.
+            let (at, v) = s.points[i];
+            let label = if s.is_percentage() {
+                format!("{v}%")
+            } else if s.unit.is_empty() {
+                v.to_string()
+            } else {
+                format!("{v} {}", s.unit)
+            };
+            c.text([x - 2., 419., 101., 24.], &time(at), 13., INK, LEFT, false);
+            c.text(
+                [x + 109., 419., w - 107., 24.],
+                &label,
+                14.,
+                INK,
+                RIGHT,
+                true,
+            );
+            return;
         }
         c.text(
             [x - 2., 419., 155., 24.],
@@ -243,7 +260,7 @@ impl View {
             c.text([149., y + 1., 150., 23.], e.provider, 14., INK, LEFT, true);
             c.text(
                 [149., y + 22., 152., 19.],
-                &format!("#{}  {}", e.id, e.alias),
+                &format!("#{}  {}", display_id(e), e.alias),
                 12.,
                 SUB,
                 LEFT,
@@ -291,10 +308,9 @@ impl View {
         }
         .unwrap_or(page * PAGE);
         let (moment, entry, series) = events[selected];
-        let minutes = moment.saturating_sub(at).saturating_add(59) / 60;
         c.text(
             [32., 95., 202., 31.],
-            &reset_in(minutes, self.en),
+            &reset_after(moment.saturating_sub(at), self.en),
             16.,
             INK,
             LEFT,

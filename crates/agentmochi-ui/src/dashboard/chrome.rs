@@ -184,12 +184,12 @@ impl View {
             }
             .to_owned();
             if duplicate {
-                name.push_str(&format!(" #{}", e.id))
+                name.push_str(&format!(" #{}", display_id(e)))
             }
             let offset = if e.mark.is_empty() { 0. } else { 23. };
             let max = width - offset - 8.;
             if duplicate && c.width(&name, 13., selected) > max {
-                name = format!("#{}", e.id);
+                name = format!("#{}", display_id(e));
             }
             let w = c.width(&name, 13., selected).min(max);
             let left = x + (width - w - offset) * 0.5;
@@ -227,7 +227,7 @@ impl View {
             };
             c.text([x, 55., 355., 40.], e.provider, 17., INK, LEFT, true)
         }
-        let id = format!("#{}", e.id);
+        let id = format!("#{}", display_id(e));
         let width = c.width(&id, 13., false).ceil();
         let available = if e.updated.is_none() && e.series.is_empty() {
             376.

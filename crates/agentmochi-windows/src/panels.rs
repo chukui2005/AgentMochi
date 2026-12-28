@@ -20,6 +20,9 @@ pub use theme::*;
 
 pub trait Content: Sized + 'static {
     type Action;
+    fn dismiss_filter(&mut self) -> bool {
+        false
+    }
     fn allow_close(&mut self) -> bool {
         true
     }
@@ -276,6 +279,7 @@ fn key(w: usize) -> Option<Key> {
         46 => Key::Delete,
         65 => Key::A,
         67 => Key::C,
+        70 => Key::F,
         86 => Key::V,
         88 => Key::X,
         89 => Key::Y,
@@ -323,7 +327,8 @@ unsafe extern "system" fn proc<T: Content>(
                             .surface
                             .borrow()
                             .as_ref()
-                            .is_some_and(Surface::dismiss_popup))
+                            .is_some_and(Surface::dismiss_popup)
+                        || win.state.borrow_mut().dismiss_filter())
                 {
                     InvalidateRect(hwnd, null(), 0);
                     return 0;

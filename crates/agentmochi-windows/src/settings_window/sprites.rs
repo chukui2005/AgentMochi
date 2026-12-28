@@ -46,6 +46,9 @@ impl Form {
         self.jobs.scan(false);
     }
     pub fn refresh(&mut self) {
+        if self.jobs.progress().is_none() {
+            self.jobs.last_install = None;
+        }
         self.jobs.scan(true);
     }
     pub fn update_links(&mut self, mut links: Links) {
@@ -204,6 +207,15 @@ impl Form {
         self.selecting = false;
         self.chosen.clear();
     }
+    fn begin_selection(&mut self, matches_only: bool) {
+        self.confirm = None;
+        self.selecting = true;
+        self.chosen.clear();
+        if matches_only {
+            // Explicitly selecting recommendations never initiates a transfer.
+            self.pick(true);
+        }
+    }
     fn available(&self) -> impl Iterator<Item = Pack> + '_ {
         Pack::ALL.into_iter().filter(|&p| self.jobs.installable(p))
     }
@@ -240,12 +252,9 @@ impl Form {
         let link = self.links.0[p as usize];
         match p {
             Pack::Gemini | Pack::Doubao | Pack::Qwen => t("仅供预览", "Preview only"),
-            Pack::Grok => t(
-                "Cursor · 暂无自动采集",
-                "Cursor · Preview only, no collection",
-            ),
+            Pack::Grok => t("Cursor · 暂无自动采集", "Cursor · Preview only"),
             _ if self.private => t("可用于预警与预览", "Alerts and preview"),
-            _ if !link.configured => t("未连接，可预览", "Not connected · Preview available"),
+            _ if !link.configured => t("未连接，可预览", "Not connected"),
             _ if !self.links.active(p, self.now) => t("等待读数", "Waiting for readings"),
             _ if link.monitored_until <= self.now => t("未开启监控", "Monitoring off"),
             _ => t("已开启监控", "Monitoring on"),

@@ -33,7 +33,18 @@
 | [v0.0.25](docs/releases/v0.0.25.md) | 预警和精灵联动 | [OpenSpec 任务](openspec/changes/harden-alert-delivery/tasks.md) · [验收记录](docs/reviews/v0.0.25.md) |
 | [v0.0.26](docs/releases/v0.0.26.md) | 后台监控与启动性能 | [OpenSpec 任务](openspec/changes/optimize-resident-monitor/tasks.md) · [验收记录](docs/reviews/v0.0.26.md) |
 | [v0.0.27](docs/releases/v0.0.27.md) | Windows 11 x64 运行库、安装、跨版升级与回退 | [OpenSpec 任务](openspec/changes/verify-windows-distribution/tasks.md) · [本机验收与范围](docs/reviews/v0.0.27.md) |
-| v0.1.0 | 联合验收、兼容性与契约冻结 | 8.1–8.3 |
+| [v0.0.28](docs/releases/v0.0.28.md) | 任务栏、仪表盘、设置与精灵中心的 UI/UX 复审 | [专项任务](openspec/changes/refine-windows-surfaces/tasks.md) · [验收记录](docs/reviews/v0.0.28.md) · 11.1 |
+| v0.0.29 | 服务商接入能力、授权引导、异常提示与支持范围复审 | 11.2 |
+| v0.0.30 | 长时间运行、内存、隐私、安全和兼容性复审 | 11.3 |
+| v0.0.31 | CI/CD 与发布自动化、OpenSpec 归档和文档整理 | 11.4 |
+| v0.1.0 Beta | 联合验收，冻结配置与 CLI JSON 契约，验证旧版迁移 | 8.1–8.3 |
+| v0.1.0 稳定版 | 真实服务覆盖和核心验收全部通过后单独评审 | [发布判断](docs/acceptance.md) |
+
+## 近期安排
+
+v0.0.25–v0.0.28 已生成本地构建，尚未公开。v0.0.27 已完成 Windows 11 本机隔离验证，独立干净系统验收待补。v0.0.28 起按 [MVP 第 11 组](openspec/changes/add-agentmochi-windows-mvp/tasks.md)推进，跨屏 DPI 暂缓，系统实测限 Windows 11。
+
+本轮真实账号仅核对 Codex 和 DeepSeek。v0.0.29 将评估其余服务的接入条件和现有发布门槛，保留实测记录与未验证标记。v0.1.0 Beta 用于开发验证，覆盖预览与稳定版仍需分别满足下列要求。
 
 ## 验收边界
 
