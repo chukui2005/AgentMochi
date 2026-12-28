@@ -1,15 +1,15 @@
 # AgentMochi 使用指南
 
-[项目首页](../README.zh-CN.md) · [English](getting-started.md) · [文档目录](README.md) · [下载 v0.0.22](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.22)
+[项目首页](../README.zh-CN.md) · [English](getting-started.md) · [文档目录](README.md) · [下载 v0.0.23](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.23)
 
-适用于 Windows 10 和 11 x64。当前是**开发预发布**。计划购买、充值或执行大任务前，请以服务商账号页的实际读数为准。
+适用于 Windows 10 和 11 x64。当前版本为 **v0.0.23 Beta**。计划购买、充值或执行大任务前，请以服务商账号页的实际读数为准。
 
 ## 安装与启动
 
 | 选择 | 怎么打开 | 注意事项 |
 | --- | --- | --- |
-| [安装版](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.22/AgentMochi-v0.0.22-windows-x64-setup.exe) | 为当前 Windows 用户安装，从开始菜单打开 AgentMochi | 提供卸载入口 |
-| [便携版 ZIP](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.22/AgentMochi-v0.0.22-windows-x64.zip) | 解压到独立目录，双击 `agentmochi.exe` | 如果设置了登录自启，请保持目录位置不变 |
+| [安装版](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.23/AgentMochi-v0.0.23-windows-x64-setup.exe) | 为当前 Windows 用户安装，从开始菜单打开 AgentMochi | 提供卸载入口 |
+| [便携版 ZIP](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.23/AgentMochi-v0.0.23-windows-x64.zip) | 解压到独立目录，双击 `agentmochi.exe` | 如果设置了登录自启，请保持目录位置不变 |
 
 两种版本共用当前 Windows 用户的本机数据。切换版本前，右键旧版图标并选择「退出」。再次双击程序会唤回面板，关闭面板后托盘仍在运行。
 
@@ -25,9 +25,9 @@
   <img src="releases/sprites-zh.png" width="720" alt="精灵设置示例，展示推荐、安装和单套预览入口，使用模拟数据。" />
 </p>
 
-**为什么预览能播放，却没自动提醒？** 已启用监控的 Claude Code、DeepSeek 和 Kimi 可在额度进入预警或风险升级时触发。请确认「预警时显示精灵」已打开并保存。首次采样只建立基线。静音、全屏和勿扰会抑制预警。Codex 可反复手动查询，ChatGPT 精灵可以预览，暂不支持自动预警。Grok、Gemini、豆包和千问目前可以手动预览。
+**为什么预览能播放，却没自动提醒？** 已启用监控的 Claude Code、Codex、DeepSeek 和 Kimi 可在额度进入预警或风险升级时触发。请确认「预警时显示精灵」已打开并保存。首次采样只建立基线。静音、全屏和勿扰会抑制预警。Codex 的用量预警对应 ChatGPT 精灵。Grok、Gemini、豆包和千问目前可以手动预览。
 
-推荐只使用已有的有效读数。在隐私模式下会隐藏推荐。只有点击安装、修复或重试，才会从 GitHub 下载所选包。详见[精灵皮肤指南](skins.md)和[精灵包验证范围](reviews/v0.0.21.md)。
+推荐只使用已有的有效读数。在隐私模式下会隐藏推荐。只有点击安装、修复或重试，才会从 GitHub 下载所选包。详见[精灵皮肤指南](skins.md)。
 
 ## 连接服务
 
@@ -41,13 +41,26 @@
 | --- | --- |
 | **DeepSeek、Kimi、智谱 GLM、OpenRouter** | 添加账号时填写 API Key。在连接页核对请求地址，再点击「授权并测试」。Kimi 查询月之暗面 API 余额，GLM 查询中国站个人版 Coding Plan 用量。OpenRouter 默认查询单个 Key 的限额，有权限时可[单独查询账号点数](balance.md)。 |
 | **Claude Code** | 点击「复制桥接配置」，合并到 Claude Code 的 `settings.json`。已有 `statusLine` 时，请用[包装脚本](quota.md)保留原状态栏。桥接本身没有文字输出。等 Claude Code 传入额度样本后，点击「授权并测试」读取。 |
-| **OpenAI Codex** | 先在 Codex 登录。核对 `codex.exe` 完整路径，也可以点「浏览…」选择。点击「授权并测试」，确认当前登录与本地账号对应，再点「确认并查询一次」。可随时再次手动查询，每次都需要确认。读数仅保存在内存中，有效期为查询时刷新间隔的两倍（默认 6 分钟），退出后清除。刷新仪表盘不会自动查询 Codex。 |
-| **GitHub Copilot** | 需要另行安装并登录兼容的 `copilot-runtime.exe`。核对程序路径和登录身份后，确认单次查询。SDK 查询成功后会保存本地用量快照。 |
+| **OpenAI Codex** | 在 Codex 登录 ChatGPT 账号。核对本机 `codex.exe` 的完整路径，必要时点「浏览…」。可开启监控，或选择「手动查询」只查一次。手动读数临时保存在内存中，最多保留两个刷新周期，退出后清除。 |
+| **GitHub Copilot** | 安装并登录兼容的 `copilot-runtime.exe`，核对路径后开启监控，或选择「手动查询」。两种方式都会在本机保存用量快照。 |
 | **Cursor、硅基流动中国站** | 可在本机整理账号，暂时没有可用的实时额度来源。 |
 
 **使用中转站**时，打开「设置 → 中转站 → 添加站点」，填写 HTTPS 地址和该站专用密钥。核对目标并预览单位，再保存。支持 New API、One API、Sub2API 和[自定义 JSON 映射](releases/v0.0.17.md)。再次查询可从「管理站点」手动刷新。请勿把密钥放进网址。
 
-**需要定时更新**时，在连接页为四家密钥服务或 Claude Code 的账号点击「授权并开启」，停止时点击「撤销授权」。单次测试不会开启后台监控。「设置 → 通用 → 登录 Windows 时启动」只控制托盘自启。
+### 自动刷新
+
+<p align="center">
+  <img src="releases/runtime-zh.png" width="720" alt="已授权的 Codex 示例，每 180 秒刷新一次，可立即刷新、关闭监控或查看详情。" />
+</p>
+
+- **Codex 和 GitHub Copilot**。在「连接与授权」选中账号，确认程序来源可信、当前登录与账号相符。点击「开启后台监控 → 确认并开启监控」。第一次读数成功后，托盘运行期间默认每 3 分钟查询一次。随时可以「立即刷新」或「关闭监控」。
+- **密钥服务和 Claude Code**。在同一页点「授权并开启」。停止时点「撤销授权」。Claude Code 需要状态栏持续传入新样本。
+
+「手动查询」和「授权并测试」不会自动开启监控。「设置 → 通用 → 登录 Windows 时启动」只控制托盘自启。关闭托盘后暂停查询，下次启动时继续。
+
+Codex 和 Copilot 各可绑定一个登录账号。程序变更或检测到登录变化时，监控暂停。切换账号或工作区前请关闭监控，切换后再为对应账号授权。旧版 Codex 可能不提供工作区名称，同邮箱的同名工作区也可能无法区分。建议为不同账号各建一条本地记录，以便分开保存历史。
+
+本机用 Windows DPAPI 保护程序路径和登录指纹。监控仅保存处理后的用量和历史。关闭监控会移除绑定，历史按原保留期清理。
 
 ## 看懂用量面板
 
@@ -75,10 +88,10 @@
 
 ## 校验下载文件
 
-安装器和主程序暂未使用 Windows Authenticode 证书，系统可能提示未知发布者。将 [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.22/SHA256SUMS) 和下载的包放在同一目录。需要手动核对时，在该目录打开 PowerShell 执行以下命令。便携版请替换第一行中的文件名。
+安装器和主程序暂未使用 Windows Authenticode 证书，系统可能提示未知发布者。将 [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.23/SHA256SUMS) 和下载的包放在同一目录。需要手动核对时，在该目录打开 PowerShell 执行以下命令。便携版请替换第一行中的文件名。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\AgentMochi-v0.0.22-windows-x64-setup.exe
+Get-FileHash -Algorithm SHA256 -LiteralPath .\AgentMochi-v0.0.23-windows-x64-setup.exe
 Get-Content -LiteralPath .\SHA256SUMS
 ```
 
@@ -94,6 +107,7 @@ Get-Content -LiteralPath .\SHA256SUMS
 | --- | --- |
 | 添加成功但没有读数 | 确认账号已启用，到「连接与授权」检查对应账号及数据来源，授权测试一次。 |
 | Claude Code 一直等待或显示过期 | 等 Claude Code 传入新的额度事件。重复读取旧样本会保留原时间。 |
+| 监控已暂停，或刚更新过程序 | 先关闭监控，检查本机程序路径和当前登录，再开启监控。 |
 | 没有检测到 Codex 或 Copilot | 点「浏览…」选择本机程序，确认完整路径和登录归属。 |
 | 账号管理页被遮挡 | 在「通用」关闭隐私模式并保存。 |
 | 找不到入口 | 展开主任务栏并检查隐藏图标，也可以再次双击 AgentMochi 唤回面板。 |

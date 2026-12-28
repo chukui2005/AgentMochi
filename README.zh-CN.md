@@ -4,17 +4,17 @@
 
 <h1 align="center">AgentMochi</h1>
 
-<p align="center">
-  <strong>还剩多少 AI 额度，什么时候重置？在 Windows 任务栏看一眼就知道。</strong>
-</p>
+<p align="center"><strong>Windows 任务栏里的 AI 用量球</strong></p>
 
-<p align="center"><a href="README.md">English</a> · 简体中文</p>
+<p align="center">还剩多少额度，什么时候重置？把鼠标放到用量球上就能看到。额度快用完时，精灵会在桌面一角提醒你。</p>
+
+<p align="center"><a href="README.md">English</a> | 简体中文</p>
 
 <p align="center">
-  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.22/AgentMochi-v0.0.22-windows-x64-setup.exe"><strong>下载 Windows x64 安装版</strong></a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.22/AgentMochi-v0.0.22-windows-x64.zip">便携版 ZIP</a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.22">v0.0.22&nbsp;开发预发布</a>
-  · <a href="docs/getting-started.zh-CN.md">快速上手</a>
+  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.23/AgentMochi-v0.0.23-windows-x64-setup.exe"><strong>Windows x64 安装版</strong></a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.23/AgentMochi-v0.0.23-windows-x64.zip">便携 ZIP</a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.23">v0.0.23 Beta</a>
+  · <a href="docs/getting-started.zh-CN.md">使用指南</a>
 </p>
 
 <p align="center">
@@ -27,62 +27,50 @@
 </p>
 
 <p align="center">
-  <sub>Claude Code 用量球的上半环显示 5 小时剩余额度，下半环显示 7 天剩余额度。触发预警时，精灵出现 5 秒。</sub><br />
-  <sub>模拟数据 · <a href="docs/assets/readme/workflow-zh.webp">查看任务栏演示</a> · <a href="docs/assets/readme/overview-zh.webp">查看静态图</a> · <a href="docs/getting-started.zh-CN.md#试用精灵">安装精灵</a></sub>
+  <sub>演示使用模拟数据。Claude Code 的 5 小时额度从 72% 降到 15%，7 天额度还剩 49%。 <a href="docs/assets/readme/overview-zh.webp">查看静态图</a></sub>
 </p>
 
-准备让编程助手跑一个长任务？把鼠标移到任务栏用量球上，先看还剩多少、何时重置。单击打开仪表盘，切换查看 **Claude Code、OpenAI Codex、GitHub Copilot** 的额度，或核对 **DeepSeek API** 余额。AgentMochi 使用 Rust 与 egui 开发。
+## 用量球怎么看？
 
-## 先试试精灵
+- **任务栏**　中心图标代表当前服务，外环越短，剩余额度越少。以 Claude Code 为例，上半环看 5 小时额度，下半环看 7 天额度。
+- **精灵提醒**　额度不足时，精灵在屏幕右下角打个哈欠，5 秒后自动消失。平时不占桌面。
+- **仪表盘**　单击用量球，切换查看不同账号。打开「重置时间线」，就能按本地时间看到未来 24 小时内哪个账号先恢复额度。
 
-打开**设置 → 精灵**，找到喜欢的角色，点**安装**。无需账号就能从**预览**中选择打哈欠、失力或惊讶。每段 5 秒，播放后精灵就会消失。
+## 下载与安装
 
-**自选安装**可以一次勾选多套，下载前会显示总大小。有了有效的用量读数，应用还会推荐对应的精灵。安装皮肤不会开启后台监控。[查看八套精灵和预警支持范围](docs/skins.md) · [查看设置截图](docs/releases/sprites-zh.png)
+支持 Windows 10 和 11 的 x64 版本。下载[安装版](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.23/AgentMochi-v0.0.23-windows-x64-setup.exe)，安装后从开始菜单打开。也可以下载[便携版](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.23/AgentMochi-v0.0.23-windows-x64.zip)，解压后双击 `agentmochi.exe`。升级前先退出旧版托盘程序。
 
-## 第一次查看额度
+程序尚未签名，Windows 可能提示「未知发布者」，可按[校验步骤](docs/getting-started.zh-CN.md#校验下载文件)核对下载文件。
 
-1. 先从托盘退出旧版。运行**安装版**（4.33 MiB）后从开始菜单打开，或解压**便携版**（5.64 MiB）并双击 `agentmochi.exe`。
-2. 点击**添加账号**，选择服务，取个容易辨认的名字，例如「工作」。使用密钥的服务还需填写 API Key。
-3. 打开**设置 → 连接与授权**，核对目标地址或本机登录账号，授权测试一次。需要自动采集时，再单独开启该账号的后台监控。
+## 连接账号
 
-**当前为开发预发布。** 接入逻辑已用离线样本测试，[真实账号对账](docs/providers.md)进度为 **0/9**。Windows 可能提示未知发布者，请按[校验步骤](docs/getting-started.zh-CN.md#校验下载文件)核对 [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.22/SHA256SUMS)。
+打开「设置 → 添加账号」，选择服务，给账号起个容易辨认的名字。保存后，在「连接与授权」中选择这个账号。
 
-## 哪些数据能查
-
-| 服务 | 可查看的内容 | 数据从哪里来 |
+| 服务 | 能看到什么 | 如何连接 |
 | --- | --- | --- |
-| Claude Code | 5 小时、7 天额度和重置时间 | 配置 `statusLine` 桥接后，读取本机样本 |
-| OpenAI Codex | 各时间窗口的剩余额度、积分 | 可反复手动查询，每次确认已登录的 `codex.exe`，暂无自动监控 |
-| GitHub Copilot | 套餐剩余量、重置日期 | 用兼容的 `copilot-runtime.exe` 单次查询 |
-| DeepSeek、Kimi（月之暗面） | 各币种的 API 余额 | 使用已保存的密钥测试，可另行开启监控 |
-| 智谱 GLM | 中国站个人版 Coding Plan 用量 | 通过密钥查询，保留套餐原始单位 |
-| OpenRouter | 单个 Key 的限额、账号点数 | 默认查询 Key，账号点数可用命令行单独查询 |
-| New API、One API、Sub2API、自定义 HTTPS | 中转站余额或额度，按站点单位显示 | 每次核对目标后手动刷新 |
+| Claude Code | 5 小时和 7 天额度、重置时间 | 配置 `statusLine` 桥接，读取 Claude Code 提供的额度 |
+| OpenAI Codex | 各周期剩余额度、可用积分 | 登录本机 Codex，选择 `codex.exe` |
+| GitHub Copilot | 套餐剩余量、重置日期 | 选择已登录且兼容的 `copilot-runtime.exe` |
+| DeepSeek、Kimi（月之暗面） | API 余额 | 添加账号时填写 API Key |
+| 智谱 GLM | 中国站个人版 Coding Plan 用量 | 添加账号时填写 API Key |
+| OpenRouter | 单个密钥的限额 | 添加账号时填写 API Key |
 
-Cursor 和硅基流动中国站目前仅支持本地账号记录。详见[逐项接入说明](docs/getting-started.zh-CN.md#连接服务)。
+### 让 Codex 或 Copilot 自动刷新
 
-## 安排下一次任务
+核对程序路径和当前登录账号，点击「开启后台监控」并确认。首次查询成功后，默认每 3 分钟刷新一次。已开启的账号可以点「立即刷新」。只想试一下时，选择「手动查询」即可。
 
-- **等哪一个账号重置？** 时间线按本地时间排列未来 24 小时的重置点。用量节奏会对比已用额度和已过时间。
-- **最近用了多少 Token？** 导入 `ccusage` 每日 JSON 报告，查看 7 天和 30 天汇总。[日报](docs/releases/statistics.png)中，缺报与实际用量为零分开标记。
-- **下次什么时候续费？** 记录月付或年付订阅，按币种查看月均开销，提前收到续费提醒。
-- **马上要共享屏幕？** 开启隐私模式，在任务栏、面板和新提醒中隐藏账号名称与金额。
+每个服务可监控一个登录账号。切换账号或工作区前，请先关闭监控。切换后或程序更新后，重新确认即可。
 
-## 自启与数据
+[查看各服务的连接步骤和中转站设置](docs/getting-started.zh-CN.md#连接服务)
 
-**设置 → 通用 → 登录 Windows 时启动**控制托盘自启。后台监控和每日更新检查各自开启。密钥由当前 Windows 用户的 DPAPI 保护，安装版与便携版共用本机数据。切换查看账号只影响面板显示，服务商的登录和扣费账号保持原样。
+## 让精灵提醒你
 
-用量球中心显示当前服务的图标。九个图标随程序安装，无需联网加载。精灵动画由你按需下载。AgentMochi 是独立项目，与所列服务商无官方关联。
+在「设置 → 精灵」里从八套皮肤中挑一套，安装后点「预览」。无需添加账号就能看打哈欠、失力和惊讶三个动作。
 
-## 文档与开发
+想收到自动提醒，请开启对应账号的后台监控，打开「预警时显示精灵」并保存。**Claude Code、Codex、DeepSeek 和 Kimi** 支持精灵预警，其中 Codex 对应 ChatGPT 精灵。其余四套皮肤可手动预览。
 
-[使用指南](docs/getting-started.zh-CN.md) · [安装、更新与回退](docs/releases/distribution.md) · [文档目录](docs/README.md) · [路线图](ROADMAP.md) · [版本记录](CHANGELOG.md)
+## 共享屏幕
 
-在 Windows x64 上准备 Rust stable MSVC 工具链、Visual Studio C++ 生成工具和 Windows SDK，然后从仓库根目录运行以下命令。
+用量历史保存在本机。共享屏幕前，打开「设置 → 通用 → [隐私模式](docs/getting-started.zh-CN.md#共享屏幕与本地隐私)」，可以隐藏仪表盘和新提醒中的账号名和金额。
 
-```powershell
-cargo build --release --workspace --locked
-.\target\release\agentmochi.exe --version
-```
-
-[构建与测试](docs/build.md) · [反馈问题](https://github.com/chukui2005/AgentMochi/issues) · [Apache-2.0 许可证](LICENSE) · [第三方声明](docs/licenses.md)
+[使用指南](docs/getting-started.zh-CN.md) · [反馈问题](https://github.com/chukui2005/AgentMochi/issues) · [Apache-2.0 许可证](LICENSE) · [第三方声明](docs/licenses.md)

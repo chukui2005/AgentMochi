@@ -70,9 +70,9 @@ $mochi = ".\target\release\agentmochi.exe"
 ```text
 AgentMochi 支持范围（九家，与本地配置无关）
 claude_code     Claude Code           refresh：只重读本地样本；status：实时重读；add-key：不支持
-codex           Codex                 refresh：需 --codex-exe 且交互确认，不落盘；status：不缓存，显示 waiting；add-key：不支持
+codex           Codex                 自动监控：设置 → 连接与授权（codex.exe）；未绑定时 refresh：--codex-exe，确认后只查本次，不保存额度；status：读取监控快照，无快照时显示 waiting；add-key：不支持
 cursor          Cursor                暂不支持个人剩余：官方仅提供团队 Admin API（团队用量/支出），不作为个人配额；无官方公开个人来源
-github_copilot  GitHub Copilot        refresh：需 --copilot-runtime <绝对 copilot-runtime.exe 路径> 且交互确认，官方 SDK account.getQuota；status：读取最新快照；add-key：不支持（使用本机 Copilot 登录）
+github_copilot  GitHub Copilot        自动监控：设置 → 连接与授权（copilot-runtime.exe）；未绑定时 refresh：--copilot-runtime，确认后通过官方 SDK account.getQuota 查询；status：读取最新快照；add-key：不支持（使用本机 Copilot 登录）
 deepseek        DeepSeek              refresh：账户余额；status：读取最新快照；add-key：支持
 kimi            Kimi 开放平台          refresh：账户余额；status：读取最新快照；add-key：支持
 glm             智谱 GLM Coding Plan   refresh：Coding Plan 额度（Authorization 原始 Key）；status：读取最新快照；add-key：支持
@@ -90,7 +90,7 @@ openrouter      OpenRouter            refresh：默认 Key 限额；status：读
 - 只保存当前 Windows 用户的 DPAPI 密文，不保存明文；解密失败时提示在当前账号下重新输入，不退回明文。
 - 不联网。
 
-## 5. `refresh [<账号 ID>] [--codex-exe <绝对路径>]`
+## 5. `refresh [<账号 ID>] [--codex-exe <绝对路径> | --copilot-runtime <绝对路径>]`
 
 默认刷新全部**启用**账号；给出 `<账号 ID>` 时只刷新该账号。禁用账号在默认模式被跳过；显式指定禁用账号返回 `disabled` 状态并计入失败。未知账号、非法参数、非 Codex 账号携带 `--codex-exe` 等直接报参数错误（退出码 1，不输出 JSON）。
 
@@ -102,8 +102,8 @@ openrouter      OpenRouter            refresh：默认 Key 限额；status：读
 | OpenRouter | 同上，默认只查 Key 限额（固定 `/api/v1/key`），不查账户额度；成功后写快照 |
 | 智谱 GLM | 同上，向唯一固定地址 `https://open.bigmodel.cn/api/monitor/usage/quota/limit` 发起一次请求；该地址使用原始 Key 作为 `Authorization`（不加 `Bearer `），其余地址保持 `Bearer`；成功后写快照 |
 | Claude Code | 只重读本地 statusLine 样本（`quota\claude\<ID>.json`），不联网、不读凭据、不写快照 |
-| GitHub Copilot | 必须显式提供 `--copilot-runtime <绝对 copilot-runtime.exe 路径>`；交互确认别名、当前 GitHub Copilot 登录归属与路径后，经官方 SDK `account.getQuota` 单次查询并保存安全快照；不保存路径或凭据，不启用后台常驻监控，详见[说明](copilot.md) |
-| Codex | 必须显式提供 `--codex-exe <绝对 codex.exe 路径>`；沿用原确认提示核对别名与路径后单次启动 app-server，不落盘、不缓存 |
+| GitHub Copilot | 未绑定监控时提供 `--copilot-runtime <绝对 copilot-runtime.exe 路径>`，确认后通过官方 SDK `account.getQuota` 单次查询并保存快照。已绑定账号请在「连接与授权」中立即刷新，详见[说明](copilot.md)。 |
+| Codex | 未绑定监控时提供 `--codex-exe <绝对 codex.exe 路径>` 并确认。单次启动 app-server，不保存路径与读数。已绑定账号在「连接与授权」中立即刷新。 |
 | Cursor、SiliconFlow | 暂不支持，输出 `unsupported` 状态并在 `reason` 字段写明原因（Cursor 无官方个人剩余 API；SiliconFlow 中国站旧接口已停服），计入失败且不发起请求 |
 
 ### 5.2 授权与串行化
@@ -157,14 +157,15 @@ Claude Code 的刷新只重读状态栏样本。读取操作成功仍可能返�
 
 ## 6. `status --json`
 
-绝对只读：不联网、不读取凭据、不启动进程、不写配置/样本/快照、不获取写锁；只读配置文件、Claude 样本与余额/GLM 快照。只接受 `--json` 参数，读取成功退出码为 `0`。
+绝对只读：不联网、不读取凭据、不启动进程、不写配置/样本/快照、不获取写锁；只读配置、授权状态、Claude 样本和已有用量快照。只接受 `--json` 参数，读取成功退出码为 `0`。
 
 | 服务 | `status --json` 数据来源 |
 |---|---|
 | Claude Code | 实时重读本地 statusLine 样本；状态为 `ok`、`expired`（超过两个刷新周期或窗口重置点已过）或 `waiting`（无样本） |
-| Codex | 不缓存，固定显示 `waiting`、`last_success_unix: null`、空指标 |
+| Codex | 已授权时读取自动监控快照。未授权或无快照时显示 `waiting`。手动读数不进入该快照。 |
 | DeepSeek、Kimi、OpenRouter、智谱 GLM | 读取 `refresh` 写入的按账号与服务隔离的最新快照 |
-| Cursor、GitHub Copilot、SiliconFlow | `unsupported` |
+| GitHub Copilot | 读取已确认的单次查询或自动监控快照 |
+| Cursor、SiliconFlow | `unsupported` |
 | 禁用账号 | `disabled`，不读取样本或快照 |
 
 - 快照状态为 `ok` 且 `now > last_success_unix + 2 * refresh_seconds` 时，`stale` 为 `true`。
@@ -253,9 +254,9 @@ Claude Code 的刷新只重读状态栏样本。读取操作成功仍可能返�
 - 任务 2.6 与 2.11 的授权真实账号对账尚未完成，本文与测试全部使用虚构数据，不计入实测覆盖；请在[核验表](providers.md)补充证据与限制。
 - 智谱 GLM 的 `percentage` 方向（已用还是剩余）尚未实测，只显示原始值，不推算剩余、现金或金额；`unit`、`number` 保持原始值，不换算为分钟或次数。
 - `refresh` 对 OpenRouter 只查默认 Key 限额，不查询账户额度；需要账户额度时仍使用 `balance <ID> --account`。
-- Codex 不缓存，`status --json` 固定显示 `waiting`；Codex 刷新需要显式绝对路径并在交互终端确认，不保存路径。
+- Codex 和 GitHub Copilot 的持续授权通过[连接与授权](monitor.md#codex-与-github-copilot)设置。可用 `monitor list` 查看，用 `monitor disable <id>` 撤销。
 - Claude Code 依赖用户手动配置 statusLine 桥接，工具不修改第三方配置；无新事件时显示 `waiting` 或 `expired`。
-- Cursor 无官方公开个人剩余来源，SiliconFlow 中国站旧接口停服且暂无替代；GitHub Copilot 仅支持显式 `--copilot-runtime` 的单次刷新与快照读取，不持久化路径、不启用后台常驻监控；详见[核验表](providers.md)。
+- Cursor 和 SiliconFlow 中国站没有已接入的个人余量查询来源，详见[核验表](providers.md)。
 - 不读取、不写回、不代刷新任何第三方登录状态；密钥只以当前 Windows 用户 DPAPI 密文保存。
 
 ## 10. 离线验证
@@ -270,7 +271,7 @@ cargo test --workspace --locked --offline
 
 - `crates/agentmochi-adapters/tests/glm.rs` 与 `src/glm.rs`：GLM 固定地址、原始 Key 头、业务失败、白名单字段、多周期独立、无有效用量拒绝与脱敏。
 - `crates/agentmochi-adapters/src/transport.rs`：仅 GLM 原始授权、其他地址 Bearer、敏感头与注入拒绝。
-- `crates/agentmochi-cli/tests/refresh_status.rs`：刷新成功→失败→`status`→恢复、401 `needs_auth`、取消不写、配置变动不误发、锁串行化、缓存严格校验、Codex 不缓存、Claude 实时重读、只读 `status`。
+- `crates/agentmochi-cli/tests/refresh_status.rs`：刷新成功→失败→`status`→恢复、401 `needs_auth`、取消不写、配置变动不误发、锁串行化、缓存严格校验、Codex 单次读数不缓存、Claude 实时重读、只读 `status`。
 - `crates/agentmochi-cli/tests/cli_commands.rs`：`providers` 九家、`add-key` 拒绝规则、空/损坏配置、退出码 0/1/2、标准输出单一 JSON 与诊断仅写标准错误。
 
 ## 11. 任务栏模式与活跃检测（v0.0.13）

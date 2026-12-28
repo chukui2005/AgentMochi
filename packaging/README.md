@@ -17,8 +17,8 @@ $icon = Get-ChildItem 'target/release/build/agentmochi-cli-*/out/mochi.ico' |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
 $nsis = (Get-Command makensis.exe).Source
 $binary = 'target/release/agentmochi.exe'
-$previous = 'target/releases/v0.0.21/agentmochi.exe'
-$folder = 'target/releases/v0.0.22'
+$previous = 'target/releases/v0.0.22/agentmochi.exe'
+$folder = 'target/releases/v0.0.23'
 python -B packaging/build_release.py --folder $folder --binary $binary --makensis $nsis --icon $icon --qa --baseline $previous
 ```
 
@@ -28,7 +28,7 @@ python -B packaging/build_release.py --folder $folder --binary $binary --makensi
 
 v0.0.21 的发布者在打包命令中增加 `--sign --sprite-packs <已批准成品目录>`。使用可信的源码和空的输出目录。该目录应含 `claude_code.pack`、`codex.pack`、`deepseek.pack`、`kimi.pack`、`grok.pack`、`gemini.pack`、`doubao.pack`、`qwen.pack`。每套独立上传。完整成品不写入应用包、更新清单或 Git。
 
-`cargo run --offline --locked -p agentmochi-cli --example sprite-catalog -- <成品目录>` 在临时目录按客户端下发流程逐套核验。首次离线使用前先准备好依赖。附加第二个输出目录参数可重建 72 × 72 像素的小头像。打包与 `check_artifacts.py` 复用该程序检查八个动画包的固定长度、SHA-256、解码和帧数。只在发布动画包时需要完整的八套成品。v0.0.22 沿用 v0.0.21 的固定动画目录，只发布六项客户端附件。仅从源码编译或运行工作区测试无需下载它们。
+`cargo run --offline --locked -p agentmochi-cli --example sprite-catalog -- <成品目录>` 在临时目录按客户端下发流程逐套核验。首次离线使用前先准备好依赖。附加第二个输出目录参数可重建 72 × 72 像素的小头像。打包与 `check_artifacts.py` 复用该程序检查八个动画包的固定长度、SHA-256、解码和帧数。只在发布动画包时需要完整的八套成品。v0.0.22 和 v0.0.23 沿用 v0.0.21 的固定动画目录，只发布六项客户端附件。仅从源码编译或运行工作区测试无需下载它们。
 
 ## 身份与校验
 

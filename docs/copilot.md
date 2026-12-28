@@ -1,4 +1,4 @@
-# GitHub Copilot 额度读取（0.0.11）
+# GitHub Copilot 额度读取
 
 [图形界面接入指南](getting-started.zh-CN.md#连接服务) · [连接与授权](settings.md) · [服务核验表](providers.md)
 
@@ -14,7 +14,7 @@ Task 2.10 接入官方 GitHub Copilot SDK 的 `account.getQuota`。离线测试�
 
 SDK 使用当前本机 GitHub Copilot CLI/Runtime 已登录的账号（或用户在 SDK 外部配置的环境变量/OAuth/BYOK），AgentMochi 不读取、不保存 GitHub 凭据、OAuth 令牌、会话正文或 Runtime 日志，也不保存 `copilot-runtime.exe` 路径。
 
-## 命令
+## 未绑定自动监控时的单次查询
 
 ```powershell
 $mochi = ".\target\release\agentmochi.exe"
@@ -47,6 +47,6 @@ $runtime = "C:\Tools\copilot\prebuilds\win32-x64\copilot-runtime.exe"
 ## 限制与未覆盖
 
 - 未用真实 Copilot 账号、真实 `copilot-runtime.exe` 或 IDE/账户页对账；`account.getQuota` 与 `resetDate` 在官方 SDK 中仍标注为实验性线协议，官方 issue 记录过 `resetDate` 返回请求时间戳的问题。实测时需记录 Copilot 套餐、Runtime 版本、SDK 版本、时区、used/entitlement、remainingPercentage 与重置时间。
-- 不启用后台常驻监控：为避免保存本地 Runtime 路径，Copilot 仅通过终端显式路径单次刷新；`status`、摘要与明细只读最近一次成功快照。
+- v0.0.23 起可在[设置中开启自动监控](monitor.md#codex-与-github-copilot)。已绑定账号请在「连接与授权」点「立即刷新」。程序与登录指纹不进入快照或历史。
 - SDK 未公开可靠的 HTTP 429 `Retry-After` 时，限流记录为通用等待，不能读取上游正文或头。
 - 不调用未公开用户接口、不抓取浏览器会话、不修改 Copilot CLI 配置。

@@ -1,8 +1,10 @@
 # AgentMochi 文档 · Documentation
 
-[中文首页](../README.zh-CN.md) · [English home](../README.md) · [Quick start in English](getting-started.md) · [Windows x64 downloads](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.22)
+[中文首页](../README.zh-CN.md) · [English home](../README.md) · [Quick start in English](getting-started.md) · [Windows x64 downloads](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.23)
 
-**v0.0.22 为开发预发布。** 第一次使用请看[图文上手指南](getting-started.zh-CN.md)。这里把当前操作说明、提供商核验、版本记录和早期设计分开，便于按问题查找。
+**v0.0.23 Beta**
+
+第一次使用请看[图文上手指南](getting-started.zh-CN.md)。这里把当前操作说明、提供商核验、版本记录和早期设计分开，便于按问题查找。
 
 ## 使用 AgentMochi
 
@@ -27,6 +29,7 @@
 
 | 版本 | 变化 | 验收范围 |
 | --- | --- | --- |
+| [v0.0.23 Beta](releases/v0.0.23.md) | Codex 与 GitHub Copilot 自动监控 · Automatic monitoring | [授权、预警与打包检查](reviews/v0.0.23.md) |
 | [v0.0.22](releases/v0.0.22.md) | 任务栏厂商图标 · Provider icons | [九个图标、Codex 手动查询及包校验](reviews/v0.0.22.md) |
 | [v0.0.21](releases/v0.0.21.md) | 精灵皮肤中心 · Optional sprite packs | [八套动画、自动化验收与发布清单](reviews/v0.0.21.md) |
 | [v0.0.20](releases/v0.0.20.md) | 安装、更新与回退 · Setup and updates | 当前用户安装与便携包，干净系统验收待完成 |
@@ -35,7 +38,7 @@
 | [v0.0.17](releases/v0.0.17.md) | 中转站与自定义查询 · Relays | 对指定站点手动发起只读查询 |
 | [v0.0.16](releases/v0.0.16.md) | 连接与授权 · Connections | 本机识别、单次测试、独立后台授权 |
 
-这五版均为开发预发布。覆盖预览版需要至少 7 家真实账号通过，稳定版要求 9 家全部通过，并完成联合验收与契约冻结。已发布版本、下一步计划和测试证据分别见[版本记录](../CHANGELOG.md)、[路线图](../ROADMAP.md)和[发布验收表](acceptance.md)。
+上述版本均为预发布。覆盖预览版需要至少 7 家真实账号通过，稳定版要求 9 家全部通过，并完成联合验收与契约冻结。已发布版本、下一步计划和测试证据分别见[版本记录](../CHANGELOG.md)、[路线图](../ROADMAP.md)和[发布验收表](acceptance.md)。
 
 ## 开发与维护 · Development
 

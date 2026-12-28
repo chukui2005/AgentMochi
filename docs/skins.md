@@ -18,7 +18,7 @@
 | 精灵 | 对应服务 | 当前用途 | 下载大小 |
 | --- | --- | --- | ---: |
 | Claude | Claude Code | 预警与预览，依赖状态栏额度样本 | 19.98 MiB |
-| ChatGPT | OpenAI Codex | 可预览，可重复手动查询，暂无自动预警 | 22.28 MiB |
+| ChatGPT | OpenAI Codex | 可预览，监控 Codex 后支持额度预警 | 22.28 MiB |
 | DeepSeek | DeepSeek API | 余额预警与预览 | 21.23 MiB |
 | Kimi | 月之暗面 API | 余额预警与预览 | 21.15 MiB |
 | Grok | Cursor | 可预览，当前只有本地账号记录 | 21.07 MiB |
