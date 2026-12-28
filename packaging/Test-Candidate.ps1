@@ -10,9 +10,8 @@ $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 if (!$TargetDir) { $TargetDir = Join-Path $root 'target' }
 $release = Join-Path $TargetDir 'x86_64-pc-windows-msvc\release'
 $binary = (Resolve-Path -LiteralPath (Join-Path $release 'agentmochi.exe')).Path
-$icon = Get-ChildItem -Path "$release\build\agentmochi-cli-*\out\mochi.ico" -File |
-    Sort-Object LastWriteTime -Descending | Select-Object -First 1
-if (!$icon) { throw 'Missing application icon' }
+$icon = Get-Item -LiteralPath (Join-Path $release 'mochi.ico') -ErrorAction Stop
+if (!$icon.Length) { throw 'Missing application icon' }
 $compiler = (Resolve-Path -LiteralPath $MakeNsis).Path
 $folder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
 Push-Location -LiteralPath $root

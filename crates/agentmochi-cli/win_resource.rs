@@ -94,13 +94,18 @@ pub fn embed() {
     let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let v = env!("CARGO_PKG_VERSION");
     let numbers = v.replace('.', ",");
+    let flags = if v.starts_with("0.0.") {
+        "0x2L"
+    } else {
+        "0x0L"
+    };
     let resource = format!(
         r#"1 ICON "mochi.ico"
 1 VERSIONINFO
  FILEVERSION {numbers},0
  PRODUCTVERSION {numbers},0
  FILEFLAGSMASK 0x3fL
- FILEFLAGS 0x2L
+ FILEFLAGS {flags}
  FILEOS 0x40004L
  FILETYPE 0x1L
 BEGIN

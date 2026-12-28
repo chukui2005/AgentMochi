@@ -16,8 +16,7 @@ $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
 pwsh -NoProfile -File packaging/Build-WindowsRelease.ps1 -TargetDir $target
 if ($LASTEXITCODE) { throw 'Windows release build failed' }
 $release = Join-Path $target 'x86_64-pc-windows-msvc/release'
-$icon = Get-ChildItem "$release/build/agentmochi-cli-*/out/mochi.ico" |
-    Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
+$icon = Join-Path $release 'mochi.ico'
 $nsis = (Get-Command makensis.exe).Source
 $binary = Join-Path $release 'agentmochi.exe'
 $previous = 'target/qa/v0.0.31/agentmochi.exe'
@@ -25,7 +24,7 @@ $folder = 'target/releases/v0.1.0'
 python -B packaging/build_release.py --folder $folder --binary $binary --makensis $nsis --icon $icon --qa --baseline $previous
 ```
 
-示例中先将可信 v0.0.31 便携 ZIP 解压到 `target/qa/v0.0.31`。发行目录使用空目录。普通 `cargo build --release` 仍可用于开发。发行构建脚本对 `x86_64-pc-windows-msvc` 显式启用 `+crt-static`，构建之后与打包之前均检查架构、应用清单、直接和延迟导入。检查只针对 Rust 主程序。`check_windows_compat.py` 仅用 Python 标准库，遇到未识别的 DLL 应先核实来源。预检不能证明所有系统 API 或运行时加载均可用。
+示例中先将可信 v0.0.31 便携 ZIP 解压到 `target/qa/v0.0.31`。发行目录使用空目录。普通 `cargo build --release` 仍可用于开发。发行脚本读取 [Cargo 构建消息](https://doc.rust-lang.org/cargo/reference/external-tools.html#build-script-output)的 `out_dir`，复制本次 CLI 生成的图标到发行二进制旁，并核对 [Windows 版本资源](https://learn.microsoft.com/windows/win32/menurc/versioninfo-resource)中的预发布标记。发行构建脚本对 `x86_64-pc-windows-msvc` 显式启用 `+crt-static`，构建之后与打包之前均检查架构、应用清单、直接和延迟导入。检查只针对 Rust 主程序。`check_windows_compat.py` 仅用 Python 标准库，遇到未识别的 DLL 应先核实来源。预检不能证明所有系统 API 或运行时加载均可用。
 
 v0.0.22 起，公开包采用默认图标。打包前检查九张图标及 `--icon-license` 输出，拒绝 text-marks 纯文字版。不要把用户配置、密钥、授权记录、自定义皮肤或未核准资产放进发布目录。
 
@@ -71,7 +70,7 @@ v0.1.0 起正式版共八项。新增 `stable.json` 和 `stable.sig`，签名清
 
 ## 持续集成与正式版交付
 
-[Windows 工作流](../.github/workflows/windows.yml) 在推送、拉取请求和手动运行时做只读检查。只在主分支手动运行时保存短期候选包，保留七天。公开下载页仍指向最近一次已发布版本。远端验证需先将工作流合入默认分支，参见 [GitHub 手动运行说明](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)。
+[Windows 工作流](../.github/workflows/windows.yml) 在推送、拉取请求和手动运行时并行进行测试和独立的 Windows 打包验证，两项都需通过。只在主分支手动运行时保存短期候选包，保留七天。公开下载页仍指向最近一次已发布版本。远端验证需先将工作流合入默认分支，参见 [GitHub 手动运行说明](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)。
 
 ### 离线检查
 

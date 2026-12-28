@@ -18,15 +18,33 @@ try {
         "--remap-path-prefix=$root=/src"
         '-Ctarget-feature=+crt-static'
     ) -join [char]31
-    & cargo build --release --locked --target $triple --workspace -j $Jobs --target-dir $TargetDir
+    # Cargo owns the intermediate directory layout. Read this build's OUT_DIR,
+    # including when Cargo reports a cached build script, instead of guessing it.
+    $cli = & cargo pkgid --locked -p agentmochi-cli
+    if ($LASTEXITCODE -or !$cli) { throw 'Cannot identify the CLI package.' }
+    $buildDirs = @(
+        & cargo build --release --locked --target $triple --workspace -j $Jobs --target-dir $TargetDir --message-format=json-render-diagnostics |
+            Where-Object { $_ -match '"build-script-executed"' } |
+            ForEach-Object {
+                $event = $_ | ConvertFrom-Json
+                if ($event.reason -eq 'build-script-executed' -and $event.package_id -ceq $cli) {
+                    $event.out_dir
+                }
+            }
+    )
     if ($LASTEXITCODE) { throw 'Release build failed.' }
     $output = Join-Path $TargetDir "$triple\release"
     $binary = Join-Path $output 'agentmochi.exe'
     & python -B packaging/check_windows_compat.py $binary
     if ($LASTEXITCODE) { throw 'Windows compatibility check failed.' }
-    $icon = Get-ChildItem -Path "$output\build\agentmochi-cli-*\out\mochi.ico" -File |
-        Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if (!$icon) { throw 'Missing Windows application icon.' }
+    $version = (Get-Item -LiteralPath $binary).VersionInfo
+    if (!$version.ProductVersion -or $version.IsPreRelease -ne $version.ProductVersion.StartsWith('0.0.')) {
+        throw 'Windows version resource does not match release channel.'
+    }
+    if ($buildDirs.Count -ne 1 -or !$buildDirs[0]) { throw 'Missing or ambiguous CLI build directory.' }
+    $generated = Join-Path $buildDirs[0] 'mochi.ico'
+    $icon = Copy-Item -LiteralPath $generated -Destination (Join-Path $output 'mochi.ico') -Force -PassThru
+    if (!$icon -or !$icon.Length) { throw 'Missing Windows application icon.' }
     Write-Host "Client   $binary"
     Write-Host "Icon     $($icon.FullName)"
 } finally {
