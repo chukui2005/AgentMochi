@@ -119,6 +119,11 @@ fn reading(u: &mut Ui, line: &str) {
 }
 impl Content for Accounts {
     type Action = Command;
+    fn closing(&mut self) {
+        // Hidden details windows outlive their surfaces. Do not retain aliases,
+        // consent prompts or the full set of readings between openings.
+        *self = Self::default();
+    }
     const CLASS: &'static str = "AgentMochiDetails";
     fn title(&self) -> String {
         format!(
@@ -386,6 +391,20 @@ mod tests {
         panel
     }
     #[test]
+    fn hiding_details_discards_previous_account_and_prompt() {
+        let mut state = Accounts {
+            panel: sample(),
+            selected: Some(1),
+            notice: Some("private-fixture".into()),
+            ..Default::default()
+        };
+        assert!(state.panel.rows[0].confirmation.is_some());
+        state.closing();
+        assert!(state.panel.rows.is_empty());
+        assert!(state.selected.is_none() && state.notice.is_none());
+    }
+
+    #[test]
     fn filtered_selection_tracks_id() {
         let mut s = Accounts {
             panel: sample(),
@@ -543,7 +562,7 @@ mod tests {
             pump(h, 60);
         }
         // Change a numeric field, leave the page, receive a snapshot and return.
-        click(h, 732., 298.);
+        click(h, 732., 358.); // Refresh interval, below privacy guidance.
         unsafe {
             SendMessageW(h, WM_KEYDOWN, 35, 0);
             SendMessageW(h, WM_KEYUP, 35, 0);
@@ -563,11 +582,17 @@ mod tests {
         settings.update(&sample(), &Settings::default());
         click(h, 90., 111.);
         pump(h, 70);
-        click(h, 735., 540.);
+        click(h, 735., 550.);
         pump(h, 80);
-        assert!(
-            matches!(q.borrow().as_slice(),[Request::SaveSettings(f)] if f.summary_mode==agentmochi_core::summary::SummaryMode::Ball && f.refresh_seconds==3001 && f.autostart != Settings::default().autostart)
-        );
+        {
+            let queue = q.borrow();
+            let [Request::SaveSettings(f)] = queue.as_slice() else {
+                panic!("expected one settings save");
+            };
+            assert_eq!(f.summary_mode, agentmochi_core::summary::SummaryMode::Ball);
+            assert_eq!(f.refresh_seconds, 3001);
+            assert_ne!(f.autostart, Settings::default().autostart);
+        }
         settings.destroy();
         let details = Details::create(null_mut(), q.clone()).unwrap();
         let p = sample();

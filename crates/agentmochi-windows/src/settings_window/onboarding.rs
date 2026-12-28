@@ -293,11 +293,11 @@ impl Form {
                     )
                     .into()
                 } else if SERVICES[self.service].0.uses_api_key()
-                    && (key.is_empty() || key.chars().any(char::is_whitespace))
+                    && !agentmochi_core::accounts::valid_api_key(key.as_bytes())
                 {
                     self.message = tr(
-                        "请输入不含空格的 API Key。",
-                        "Enter an API key without spaces.",
+                        "请使用不含空格的 ASCII 密钥，最长 16 KiB。",
+                        "Use a visible ASCII key without spaces, up to 16 KiB.",
                     )
                     .into()
                 } else if let Some(create) = self.creator.clone() {

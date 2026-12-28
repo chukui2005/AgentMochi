@@ -599,12 +599,16 @@ fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
     let (panel, updates) = match runtime.background.try_borrow() {
         Ok(background) => match background.as_ref() {
             Some(service) => {
-                let panel = service.panel();
-                let hover = cause == Refresh::Relayout
-                    && panel.preferences.mode == agentmochi_core::summary::SummaryMode::Ball;
-                let updates =
-                    (!ring_only && !hover).then(|| (service.settings(), service.take_events()));
-                (panel, updates)
+                if ring_only {
+                    (service.panel(), None)
+                } else {
+                    let snapshot = service.snapshot();
+                    let hover = cause == Refresh::Relayout
+                        && snapshot.panel.preferences.mode
+                            == agentmochi_core::summary::SummaryMode::Ball;
+                    let updates = (!hover).then(|| (snapshot.settings, service.take_events()));
+                    (snapshot.panel, updates)
+                }
             }
             // 没有注入后台任务时不显示摘要，也不提示。
             None => return,
@@ -647,6 +651,14 @@ fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
     let Some((settings, ui_events)) = updates else {
         return;
     };
+    let entered_privacy = settings.privacy && !runtime.private.get();
+    if entered_privacy {
+        if let Some(window) = &window {
+            window.hide_tooltip();
+        }
+        crate::dashboard::close_unprotected(runtime.hwnd);
+    }
+    runtime.private.set(settings.privacy);
     let details = runtime.details.borrow().clone();
     if let Some(details) = details {
         details.update(&panel, &panel.summary);
@@ -654,7 +666,6 @@ fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
     if let Some(client) = runtime.settings_window.borrow_mut().as_mut() {
         client.update(&panel.notice, settings.privacy, panel.sprite_links);
     }
-    let entered_privacy = !runtime.private.replace(settings.privacy) && settings.privacy;
     let quiet = settings.alerts.quiet_hours.enabled
         && settings
             .alerts
@@ -916,13 +927,13 @@ fn open_settings(runtime: &TrayRuntime, page: settings_host::Page) {
     {
         return;
     }
-    let (panel, settings, refresh_seconds) = match runtime.background.try_borrow() {
+    let crate::TraySnapshot {
+        panel,
+        settings,
+        refresh_seconds,
+    } = match runtime.background.try_borrow() {
         Ok(background) => match background.as_ref() {
-            Some(service) => (
-                service.panel(),
-                service.settings(),
-                service.refresh_seconds(),
-            ),
+            Some(service) => service.snapshot(),
             None => return,
         },
         Err(_) => return,
@@ -1446,9 +1457,11 @@ fn show_menu(runtime: &TrayRuntime) {
     let view = autostart::view(&HkcuRun, &exe);
     // 面板只读内存；借用失败时按默认偏好显示，不阻塞菜单。
     let panel = match runtime.background.try_borrow() {
-        Ok(background) => background
-            .as_ref()
-            .map(|service| (service.panel(), service.settings().language)),
+        Ok(background) => background.as_ref().map(|service| {
+            let panel = service.panel();
+            let language = panel.language;
+            (panel, language)
+        }),
         Err(_) => None,
     }
     .unwrap_or_else(|| (Panel::default(), Language::ZhCn));

@@ -61,7 +61,7 @@ $mochi = ".\target\release\agentmochi.exe"
 & $mochi status --json
 ```
 
-既有命令保持原行为：`--version`、`--help`、`config init|check|restore|interval`、`credential set|check`、`balance`、`claude-bridge`、`quota`。
+既有命令包括 `--version`、`--help`、`config init|check|restore|interval`、`credential set|check`、`balance`、`claude-bridge` 和 `quota`。凭据命令的适用范围见第 4 节。
 
 ## 3. `providers`
 
@@ -86,7 +86,9 @@ openrouter      OpenRouter            refresh：默认 Key 限额；status：读
 
 - 仅接受 `<账号 ID>` 一个参数；多传参数直接报用法错误，错误文本不回显参数内容。
 - 密钥只在交互终端隐藏输入，禁止通过命令行参数、管道或重定向传入；非交互、管道输入或确认时回答非 `y` 都会取消，不创建 `credentials` 目录。
-- 账号不存在、未启用或不是上述四家服务时直接拒绝，不读取或保存凭据。
+- 账号不存在、未启用或不是上述四家服务时直接拒绝，不读取或保存凭据。自 v0.0.30 起，`credential set` 和 `credential check` 也执行此检查。
+- `add-key`、`credential set` 和设置页只接受 1 至 16,384 字节的可见 ASCII 密钥，不能含空格、换行或控制字符。旧密钥解密后也要通过相同校验。密文文件超过 64 KiB 时拒绝读取。
+- 监控运行时请先撤销该账号的监控授权。若监控已因密钥失效暂停，可直接更新。写入前会复查账号及授权状态，拒绝写入时保留原凭据。更新后仍需重新授权才能恢复监控。
 - 只保存当前 Windows 用户的 DPAPI 密文，不保存明文；解密失败时提示在当前账号下重新输入，不退回明文。
 - 不联网。
 

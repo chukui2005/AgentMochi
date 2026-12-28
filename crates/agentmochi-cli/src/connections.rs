@@ -65,18 +65,18 @@ fn paused(root: &Path, auth: &coordination::Authorization) -> bool {
         .is_some_and(|s| s.generation == auth.generation && s.paused_until_reauth)
 }
 
-// Key input stays inside the settings process. Do not replace a credential
-// while another process can use that change for unattended requests.
-fn save_key(
+/// Save a confirmed key in the calling process, never over IPC. The CLI
+/// and settings editor must not change the identity of an active monitor.
+pub fn save_key(
     root: &Path,
     store: &ConfigStore,
     account: &Account,
-    key: &mut String,
+    mut key: zeroize::Zeroizing<String>,
 ) -> Result<(), State> {
     if !account.provider.uses_api_key() {
         return Err(State::Unsupported);
     }
-    if key.is_empty() || key.chars().any(char::is_whitespace) {
+    if !agentmochi_core::accounts::valid_api_key(key.as_bytes()) {
         return Err(State::Auth);
     }
     let _account = crate::cache::lock_account(root, account.provider, account.id)
@@ -91,7 +91,7 @@ fn save_key(
         return Err(State::Changed);
     }
     AuthorizedCredential::request(root, account, |_| true)
-        .and_then(|cred| cred.save(|| Ok(std::mem::take(key))))
+        .and_then(|cred| cred.save(|| Ok(std::mem::take(&mut *key))))
         .map_err(|_| State::Failed)?;
     coordination::remove_marker(root, account.provider, account.id);
     Ok(())
@@ -285,8 +285,8 @@ fn run(root: &Path, job: Job) -> Result<Report, State> {
     }
     let mut session = None;
     let state = match job {
-        Job::SaveKey(ref a, mut key) => {
-            save_key(root, &store, a, &mut key)?;
+        Job::SaveKey(ref a, key) => {
+            save_key(root, &store, a, key)?;
             State::KeySaved
         }
         Job::EnableRuntime(_, interval, ref path) => {
@@ -481,6 +481,12 @@ mod tests {
         assert!(!snapshot().monitoring);
         assert!(enable().unwrap().entries[0].monitoring);
         assert_eq!(replace("active").err(), Some(State::Changed));
+        assert!(
+            AuthorizedCredential::request(root, &a, |_| true)
+                .unwrap()
+                .with_secret(|secret| secret == b"offline-a")
+                .unwrap()
+        );
 
         let now = now_unix();
         let mut s = schedule();

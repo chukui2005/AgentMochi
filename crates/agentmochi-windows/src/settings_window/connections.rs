@@ -488,13 +488,19 @@ impl Form {
                 .margin(Margin::symmetric(9, 5))
                 .show(u);
             out.state.clear_undoer();
-            let valid = !key.is_empty() && !key.chars().any(char::is_whitespace);
+            let valid = agentmochi_core::accounts::valid_api_key(key.as_bytes());
             save = u
                 .add_enabled_ui(valid, |u| primary(u, tr("保存密钥", "Save key")).clicked())
                 .inner;
             cancel =
                 u.button(tr("取消", "Cancel")).clicked() || u.input(|i| i.key_pressed(Key::Escape));
         });
+        if !key.is_empty() && !agentmochi_core::accounts::valid_api_key(key.as_bytes()) {
+            u.label(tr(
+                "请使用不含空格的 ASCII 密钥，最长 16 KiB。",
+                "Use a visible ASCII key without spaces, up to 16 KiB.",
+            ));
+        }
         if cancel {
             self.clear_key();
         } else if save {
@@ -937,6 +943,31 @@ mod tests {
                 save_settings_frame(&surface, &format!("runtime-{lang}-{stage}"), 824, 574);
             }
         }
+    }
+
+    #[test]
+    fn privacy_drops_edits_and_blocks_external_account_navigation() {
+        use crate::settings_host::Page;
+        let mut draft = Draft::new(
+            SettingsForm::from_parts(&Settings::default(), &Preferences::default(), 180),
+            "",
+        );
+        draft.connections.replacement = Some(Zeroizing::new("dummy-only".to_owned()));
+        draft.sync_privacy(true);
+        assert!(draft.connections.replacement.is_none());
+        assert!(draft.form.privacy && draft.saved_privacy);
+        draft.recall_page(Page::Connection(1));
+        assert!(!draft.connections.detecting);
+        // An unsaved opt-out must not expose an account either.
+        draft.form.privacy = false;
+        draft.recall_page(Page::Connection(2));
+        assert!(!draft.connections.detecting);
+        draft.sync_privacy(false);
+        draft.recall_page(Page::Connection(3));
+        assert!(draft.connections.detecting);
+        draft.connections.replacement = Some(Zeroizing::new("dummy-only".to_owned()));
+        draft.recall_page(Page::Add);
+        assert!(draft.connections.replacement.is_none());
     }
 
     #[test]

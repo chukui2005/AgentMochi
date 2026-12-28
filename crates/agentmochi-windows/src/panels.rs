@@ -119,6 +119,10 @@ impl<T: Content> Window<T> {
             SetForegroundWindow(self.hwnd);
         }
     }
+    pub(super) fn discard_surface(&self) {
+        // Discard the old pixels, pending popups, and egui's edit history.
+        self.surface.replace(None);
+    }
     pub fn redraw(&self) {
         let title = self.state.borrow().title();
         if *self.title.borrow() != title {
@@ -340,7 +344,7 @@ unsafe extern "system" fn proc<T: Content>(
                 win.state.borrow_mut().closing();
                 ShowWindow(hwnd, SW_HIDE);
                 KillTimer(hwnd, 1);
-                win.surface.replace(None);
+                win.discard_surface();
                 // A synchronous WM_CLOSE can be dispatched from inside GetMessage.
                 // Wake the standalone editor loop so it can exit immediately.
                 if win.tray_hwnd.is_null() {

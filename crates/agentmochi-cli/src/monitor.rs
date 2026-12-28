@@ -16,7 +16,7 @@ use agentmochi_core::{
     settings::{Settings, SettingsStore, localized},
     summary::{CarouselClock, MAX_PINS, MAX_SLOTS, MIN_SLOTS, Summary},
 };
-use agentmochi_windows::{Action, Panel, UiEvent};
+use agentmochi_windows::{Action, Panel, TraySnapshot, UiEvent};
 use std::{
     collections::HashSet,
     error::Error,
@@ -742,7 +742,7 @@ pub struct MonitorService {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     done: Option<std::sync::mpsc::Receiver<()>>,
-    panel: Arc<RwLock<Panel>>,
+    snapshot: Arc<RwLock<TraySnapshot>>,
     notice: Arc<Mutex<String>>,
     summary_stop: Arc<AtomicBool>,
     summary_wake: Option<SyncSender<()>>,
@@ -757,8 +757,6 @@ pub struct MonitorService {
     settings_done: Option<std::sync::mpsc::Receiver<()>>,
     settings_handle: Option<JoinHandle<()>>,
     refresh_pending: Arc<Mutex<HashSet<u64>>>,
-    settings: Arc<RwLock<Settings>>,
-    refresh_seconds: Arc<RwLock<u32>>,
     events: Arc<alert_queue::Pending>,
     carousel: Option<Sender<(bool, i64)>>,
 }
@@ -780,7 +778,11 @@ impl MonitorService {
             stop: Arc::new(AtomicBool::new(false)),
             handle: None,
             done: None,
-            panel: Arc::new(RwLock::new(Panel::default())),
+            snapshot: Arc::new(RwLock::new(TraySnapshot {
+                panel: Panel::default(),
+                settings: Settings::default(),
+                refresh_seconds: 180,
+            })),
             notice: Arc::new(Mutex::new(String::new())),
             summary_stop: Arc::new(AtomicBool::new(false)),
             summary_wake: None,
@@ -795,11 +797,13 @@ impl MonitorService {
             settings_done: None,
             settings_handle: None,
             refresh_pending: Arc::new(Mutex::new(HashSet::new())),
-            settings: Arc::new(RwLock::new(Settings::default())),
-            refresh_seconds: Arc::new(RwLock::new(180)),
             events: Arc::new(alert_queue::Pending::default()),
             carousel: None,
         }
+    }
+
+    fn current(&self) -> std::sync::RwLockReadGuard<'_, TraySnapshot> {
+        self.snapshot.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// 轻量摘要后台：只读本地配置、缓存快照与偏好，不联网、不读取凭据。
@@ -809,10 +813,8 @@ impl MonitorService {
         }
         let root = self.root.clone();
         let stop = Arc::clone(&self.summary_stop);
-        let panel = Arc::clone(&self.panel);
+        let snapshot = Arc::clone(&self.snapshot);
         let notice = Arc::clone(&self.notice);
-        let settings_slot = Arc::clone(&self.settings);
-        let refresh_slot = Arc::clone(&self.refresh_seconds);
         let (pause_tx, pause_rx) = std::sync::mpsc::channel();
         self.carousel = Some(pause_tx);
         // The reader always rebuilds from current state. One outstanding
@@ -835,10 +837,6 @@ impl MonitorService {
                     .load()
                     .map(|config| config.refresh_seconds)
                     .unwrap_or(180);
-                match refresh_slot.write() {
-                    Ok(mut slot) => *slot = refresh_seconds,
-                    Err(poisoned) => *poisoned.into_inner() = refresh_seconds,
-                }
                 let next = {
                     // Keep disk I/O and clock ownership off the window thread.
                     for (paused, now) in pause_rx.try_iter() {
@@ -857,15 +855,17 @@ impl MonitorService {
                         &mut forecast_cache,
                     )
                 };
-                match settings_slot.write() {
-                    Ok(mut slot) => *slot = settings,
-                    Err(poisoned) => *poisoned.into_inner() = settings,
-                }
-                match panel.write() {
-                    Ok(mut slot) => *slot = next,
-                    Err(poisoned) => *poisoned.into_inner() = next,
-                }
-                // Publish both snapshots and release their locks before waking the tray.
+                // A reader must never combine protected settings with a panel
+                // rendered under the previous policy. Drop old data outside the lock.
+                let previous = std::mem::replace(
+                    &mut *snapshot.write().unwrap_or_else(|e| e.into_inner()),
+                    TraySnapshot {
+                        panel: next,
+                        settings,
+                        refresh_seconds,
+                    },
+                );
+                drop(previous);
                 if let Some(signal) = first.take()
                     && !stop.load(Ordering::SeqCst)
                 {
@@ -1338,14 +1338,9 @@ impl agentmochi_windows::TrayBackground for MonitorService {
     fn account_creator(&self) -> Option<agentmochi_windows::AccountCreator> {
         let root = self.root.clone();
         let wake = self.summary_wake.clone();
-        Some(Arc::new(move |provider, alias, mut key| {
-            let account = crate::accounts::add_from_panel(
-                &root,
-                provider,
-                alias.trim(),
-                std::mem::take(&mut *key),
-            )
-            .ok()?;
+        Some(Arc::new(move |provider, alias, key| {
+            let account =
+                crate::accounts::add_from_panel(&root, provider, alias.trim(), key).ok()?;
             if let Some(tx) = &wake {
                 let _ = tx.try_send(());
             }
@@ -1354,11 +1349,12 @@ impl agentmochi_windows::TrayBackground for MonitorService {
     }
     fn dashboard_loader(&self) -> Option<agentmochi_ui::Loader> {
         let root = self.root.clone();
-        let panel = Arc::clone(&self.panel);
+        let snapshot = Arc::clone(&self.snapshot);
         Some(Box::new(move || {
-            let urgent: Vec<_> = panel
+            let urgent: Vec<_> = snapshot
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
+                .panel
                 .rows
                 .iter()
                 .filter(|row| row.urgent)
@@ -1380,32 +1376,23 @@ impl agentmochi_windows::TrayBackground for MonitorService {
 
     /// UI 只从内存取摘要，不等待文件或网络。
     fn summary(&self) -> Summary {
-        match self.panel.read() {
-            Ok(guard) => guard.summary.clone(),
-            Err(poisoned) => poisoned.into_inner().summary.clone(),
-        }
+        self.current().panel.summary.clone()
     }
 
-    /// 面板是同一批本地读取的不可变快照，只从内存复制。
+    fn snapshot(&self) -> TraySnapshot {
+        self.current().clone()
+    }
+
     fn panel(&self) -> Panel {
-        match self.panel.read() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        self.current().panel.clone()
     }
 
     fn settings(&self) -> Settings {
-        match self.settings.read() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        self.current().settings.clone()
     }
 
     fn refresh_seconds(&self) -> u32 {
-        match self.refresh_seconds.read() {
-            Ok(guard) => *guard,
-            Err(poisoned) => *poisoned.into_inner(),
-        }
+        self.current().refresh_seconds
     }
 
     /// 非阻塞入队；重复刷新与队列满时返回 false 并给出简明提示。
@@ -1558,6 +1545,50 @@ mod tests {
         let (ready, signal) = std::sync::mpsc::channel();
         service.start_with_first_panel(Box::new(move || ready.send(()).unwrap()));
         signal.recv_timeout(Duration::from_secs(5)).unwrap();
+        service.stop();
+        assert!(http.0.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn privacy_and_rows_are_published_together_on_every_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let alias = "MochiPrivateFixture";
+        crate::accounts::add(root, &ConfigStore::new(root), Provider::Kimi, alias, true).unwrap();
+        let settings = SettingsStore::new(root);
+        let http = Arc::new(LazyHttp::default());
+        let mut service = MonitorService::with_transport(root.to_owned(), http.clone());
+        let (ready, signal) = std::sync::mpsc::channel();
+        service.start_with_first_panel(Box::new(move || ready.send(()).unwrap()));
+        signal.recv_timeout(Duration::from_secs(5)).unwrap();
+        for enabled in [false, true, false, true] {
+            settings.set_privacy(enabled).unwrap();
+            service.accounts_changed();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let snap = service.snapshot();
+                let row = &snap.panel.rows[0];
+                assert_eq!(snap.settings.privacy, row.private);
+                if row.private {
+                    assert_ne!(row.public_alias(), alias);
+                    assert!(!row.lines.iter().any(|line| line.contains(alias)));
+                    assert!(
+                        !row.confirmation
+                            .as_deref()
+                            .unwrap_or_default()
+                            .contains(alias)
+                    );
+                    assert!(!format!("{:?}", row.hover).contains(alias));
+                } else {
+                    assert_eq!(row.public_alias(), alias);
+                }
+                if row.private == enabled {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "stale panel");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         service.stop();
         assert!(http.0.lock().unwrap().is_none());
     }

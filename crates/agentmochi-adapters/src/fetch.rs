@@ -14,7 +14,7 @@ pub fn fetch_balance(
     target: &BalanceTarget,
     secret: &[u8],
 ) -> Result<BalanceReport, BalanceError> {
-    if !valid_secret(secret) {
+    if !agentmochi_core::accounts::valid_api_key(secret) {
         return Err(BalanceError::InvalidSecret);
     }
     let url = endpoint(target)?;
@@ -30,18 +30,13 @@ pub fn fetch_glm_quota(
     transport: &dyn Transport,
     secret: &[u8],
 ) -> Result<GlmQuotaReport, BalanceError> {
-    if !valid_secret(secret) {
+    if !agentmochi_core::accounts::valid_api_key(secret) {
         return Err(BalanceError::InvalidSecret);
     }
     let request = TransportRequest::new(GLM_QUOTA_URL, secret)?;
     let response = transport.get(&request)?;
     check_status(response.status, response.retry_after_seconds)?;
     parse_glm(&response.body)
-}
-
-/// 凭据必须是可放入请求头的可见 ASCII 字符，避免换行或空值。
-fn valid_secret(secret: &[u8]) -> bool {
-    !secret.is_empty() && secret.iter().all(|byte| byte.is_ascii_graphic())
 }
 
 /// 只接受 200；其余状态按类别转换，不读取或转发响应正文。

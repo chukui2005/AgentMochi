@@ -378,6 +378,50 @@ pub enum Command {
     UpdateFolder,
 }
 impl Draft {
+    fn clear_secrets(&mut self) {
+        self.connections.clear_key();
+        self.account.clear_key();
+        self.relays.clear();
+    }
+
+    fn sync_privacy(&mut self, enabled: bool) {
+        self.saved_privacy = enabled;
+        // Also update the editable copy: saving an unrelated field must
+        // not undo privacy enabled from a different window.
+        self.form.privacy = enabled;
+        if enabled {
+            self.clear_secrets();
+            self.sprites.hide_offer();
+        }
+    }
+
+    fn recall_page(&mut self, page: crate::settings_host::Page) {
+        use crate::settings_host::Page;
+        self.query.clear();
+        if matches!(page, Page::General) {
+            self.connections.clear_key();
+            return;
+        }
+        self.clear_secrets();
+        let private = self.form.privacy || self.saved_privacy;
+        match page {
+            Page::General => {}
+            Page::Add => self.page = 4,
+            Page::Connection(id) => {
+                self.page = 5;
+                if !private {
+                    self.connections.inspect(Some(id));
+                }
+            }
+            Page::Relay(id) => {
+                self.page = 6;
+                if !private {
+                    self.relays.open(Some(id));
+                }
+            }
+        }
+    }
+
     fn new(f: SettingsForm, notice: &str) -> Self {
         Self {
             account: Default::default(),
@@ -549,26 +593,7 @@ impl SettingsWindow {
         self.recall(page);
     }
     pub fn recall(&self, page: crate::settings_host::Page) {
-        use crate::settings_host::Page;
-        self.state.borrow_mut().query.clear();
-        self.state.borrow_mut().connections.clear_key();
-        match page {
-            Page::Add => self.state.borrow_mut().page = 4,
-            Page::General => {}
-            Page::Connection(id) => {
-                let mut draft = self.state.borrow_mut();
-                draft.account.clear_key();
-                draft.relays.clear();
-                draft.page = 5;
-                draft.connections.inspect(Some(id));
-            }
-            Page::Relay(id) => {
-                let mut draft = self.state.borrow_mut();
-                draft.account.clear_key();
-                draft.page = 6;
-                draft.relays.open(Some(id));
-            }
-        }
+        self.state.borrow_mut().recall_page(page);
         self.open();
     }
     pub fn finish_work(&self) {
@@ -613,14 +638,10 @@ impl SettingsWindow {
         self.redraw();
     }
     pub fn update_privacy(&self, enabled: bool) {
-        let mut draft = self.state.borrow_mut();
-        draft.saved_privacy = enabled;
+        self.state.borrow_mut().sync_privacy(enabled);
         if enabled {
-            draft.connections.clear_key();
-            draft.account.clear_key();
-            draft.relays.clear();
+            self.discard_surface();
         }
-        drop(draft);
         self.redraw();
     }
     pub fn update_notice(&self, notice: &str) {
@@ -713,8 +734,7 @@ impl Content for Draft {
     fn closing(&mut self) {
         self.sprites.cancel();
         self.updates.cancel();
-        self.connections.clear_key();
-        self.account.clear_key()
+        self.clear_secrets();
     }
     const CLASS: &'static str = "AgentMochiSettings";
     fn title(&self) -> String {

@@ -16,6 +16,12 @@ pub const ACCOUNT_IDS_FILE_NAME: &str = "account_ids.json";
 pub const ACCOUNT_IDS_SCHEMA_VERSION: u32 = 1;
 pub const MAX_ACCOUNT_ID: u64 = i64::MAX as u64;
 pub const MAX_ALIAS_CHARS: usize = 64;
+/// A generous upper bound for individual API keys. Reject invalid header
+/// bytes before replacing a working credential, including through the CLI.
+pub const MAX_API_KEY_BYTES: usize = 16 * 1024;
+pub fn valid_api_key(key: &[u8]) -> bool {
+    (1..=MAX_API_KEY_BYTES).contains(&key.len()) && key.iter().all(u8::is_ascii_graphic)
+}
 pub const MAX_ACCOUNTS: usize = 128;
 const MAX_ACCOUNT_IDS_BYTES: usize = 1024;
 

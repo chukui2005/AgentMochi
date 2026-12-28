@@ -281,26 +281,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             store.restore()?;
             println!("已从备份恢复配置");
         }
-        ["credential", action @ ("set" | "check"), id] => {
-            let id = id.parse::<u64>().map_err(|_| "账号 ID 无效")?;
-            let config = store.load()?;
-            let account = config
-                .accounts
-                .iter()
-                .find(|a| a.id == id)
-                .ok_or("找不到该账号")?;
-            let write = *action == "set";
-            let cred =
-                AuthorizedCredential::request(&root, account, |a| confirm_credential(a, write))?;
-            if write {
-                cred.save(|| rpassword::prompt_password("输入 API Key（隐藏输入）："))?;
-                println!("已加密保存");
-            } else {
-                cred.with_secret(|_| ())?;
-                println!("本地解密成功，未验证远端授权");
-            }
-        }
-        ["add-key", id] => {
+        ["credential", "set" | "check", id] | ["add-key", id] => {
             let id = id.parse::<u64>().map_err(|_| "账号 ID 无效")?;
             let config = store.load()?;
             let account = config
@@ -317,10 +298,32 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 )
                 .into());
             }
-            let cred =
-                AuthorizedCredential::request(&root, account, |a| confirm_credential(a, true))?;
-            cred.save(|| rpassword::prompt_password("输入 API Key（隐藏输入）："))?;
-            println!("已加密保存");
+            if args[1] == "check" {
+                let cred = AuthorizedCredential::request(&root, account, |a| {
+                    confirm_credential(a, false)
+                })?;
+                cred.with_secret(|_| ())?;
+                println!("本地解密成功，未验证远端授权");
+            } else {
+                if !confirm_credential(account, true) {
+                    return Err("已取消，未访问凭据".into());
+                }
+                let key = zeroize::Zeroizing::new(rpassword::prompt_password(
+                    "输入 API Key（隐藏输入）：",
+                )?);
+                agentmochi_cli::connections::save_key(&root, &store, account, key).map_err(
+                    |state| match state {
+                        agentmochi_windows::connections::State::Changed => {
+                            "账号已变更或正在监控，请核对账号并先撤销活动授权"
+                        }
+                        agentmochi_windows::connections::State::Auth => {
+                            "密钥无效，请使用不含空格的可见 ASCII 字符，最长 16 KiB"
+                        }
+                        _ => "无法保存本机凭据",
+                    },
+                )?;
+                println!("已加密保存");
+            }
         }
         ["balance", rest @ ..] => {
             let (id, account_scope) = match rest {

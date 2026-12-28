@@ -46,6 +46,15 @@ def build(args):
     deps = args.deps.resolve()
     cmd = ["rustc", "--edition=2024", "-C", "opt-level=s", "-C", "lto=thin", "-C", "strip=symbols",
            "-L", f"dependency={deps}", str(HERE / "resident_probe.rs"), "-o", str(executable(args.version))]
+    if args.static_msvc:
+        # Packaging builds proc macros for the host and the client for the explicit target.
+        triple = "x86_64-pc-windows-msvc"
+        if deps.parts[-3:] != (triple, "release", "deps"):
+            raise ValueError(f"Expected --deps .../{triple}/release/deps")
+        host_deps = deps.parents[2] / "release" / "deps"
+        if not host_deps.is_dir():
+            raise FileNotFoundError(host_deps)
+        cmd += ["--target", triple, "-Ctarget-feature=+crt-static", "-L", f"dependency={host_deps}"]
     for crate in ("agentmochi_cli", "agentmochi_windows", "agentmochi_adapters"):
         matches = list(deps.glob(f"lib{crate}-*.rlib"))
         if not matches:
@@ -66,6 +75,8 @@ def main():
     b = sub.add_parser("build", help="Link a probe against existing release libraries using rustc")
     b.add_argument("version", type=name)
     b.add_argument("--deps", type=Path, default=DEFAULT_DEPS)
+    b.add_argument("--static-msvc", action="store_true",
+                   help="Link against the explicit x64 MSVC target used by Build-WindowsRelease.ps1")
     b.set_defaults(handler=build)
     r = sub.add_parser("run", help="Measure one or more probes in separate fresh profiles")
     r.add_argument("versions", type=name, nargs="+")
