@@ -9,6 +9,7 @@ use crate::{
 };
 use agentmochi_core::{
     alerts::EventKind,
+    model::Provider,
     settings::{Language, SettingsForm},
     sprites::Links,
 };
@@ -45,7 +46,8 @@ pub(crate) enum Page {
 }
 #[derive(Serialize, Deserialize)]
 enum Input {
-    Start(Box<SettingsForm>, String, Page, Box<Links>),
+    Start(Box<SettingsForm>, String, Page, Box<Links>, Vec<Provider>),
+    Providers(Vec<Provider>),
     Sprites(Box<Links>),
     Show(Page),
     Privacy(bool),
@@ -91,16 +93,29 @@ pub(crate) struct Client {
     pub replies: Receiver<Reply>,
     privacy: bool,
     links: Links,
+    providers: Vec<Provider>,
     notice: String,
 }
+
+fn enabled_providers(panel: &crate::Panel) -> Vec<Provider> {
+    Provider::ALL
+        .into_iter()
+        .filter(|p| {
+            panel
+                .rows
+                .iter()
+                .any(|row| row.account.enabled && row.account.provider == *p)
+        })
+        .collect()
+}
+
 impl Client {
     pub fn start(
         exe: &Path,
         tray: HWND,
         form: SettingsForm,
-        notice: String,
+        panel: &crate::Panel,
         accounts: Page,
-        links: Links,
     ) -> io::Result<Self> {
         let mut child = Command::new(exe)
             .arg("--settings-window")
@@ -146,12 +161,19 @@ impl Client {
                 }
             })?;
         let privacy = form.privacy;
-        let links = if privacy { Links::default() } else { links };
+        let links = if privacy {
+            Links::default()
+        } else {
+            panel.sprite_links
+        };
+        let notice = panel.notice.clone();
+        let providers = enabled_providers(panel);
         tx.try_send(Input::Start(
             Box::new(form),
             notice.clone(),
             accounts,
             Box::new(links),
+            providers.clone(),
         ))
         .map_err(|_| invalid())?;
         Ok(Self {
@@ -160,6 +182,7 @@ impl Client {
             replies,
             privacy,
             links,
+            providers,
             notice,
         })
     }
@@ -175,7 +198,18 @@ impl Client {
             Err(mpsc::TrySendError::Disconnected(_))
         )
     }
-    pub fn update(&mut self, notice: &str, privacy: bool, links: Links) {
+    pub fn update(&mut self, panel: &crate::Panel, privacy: bool) {
+        let notice = panel.notice.as_str();
+        let links = panel.sprite_links;
+        let providers = enabled_providers(panel);
+        if self.providers != providers
+            && self
+                .tx
+                .try_send(Input::Providers(providers.clone()))
+                .is_ok()
+        {
+            self.providers = providers;
+        }
         if self.privacy != privacy && self.tx.try_send(Input::Privacy(privacy)).is_ok() {
             self.privacy = privacy;
         }
@@ -201,7 +235,7 @@ fn reply(value: Reply) -> io::Result<()> {
 pub fn run(creator: AccountCreator, mut services: crate::services::Services) -> io::Result<()> {
     let connector = services.connector;
     let mut input = BufReader::new(io::stdin());
-    let Input::Start(form, notice, accounts, links) = receive(&mut input)? else {
+    let Input::Start(form, notice, accounts, links, providers) = receive(&mut input)? else {
         return Err(invalid());
     };
     unsafe {
@@ -251,6 +285,7 @@ pub fn run(creator: AccountCreator, mut services: crate::services::Services) -> 
     });
     services.connector = connect;
     window.start_form(*form, &notice, create, accounts, services);
+    window.update_providers(providers);
     window.update_links(*links);
     let mut msg = MSG::default();
     'editor: while window.visible() {
@@ -264,6 +299,7 @@ pub fn run(creator: AccountCreator, mut services: crate::services::Services) -> 
                     Input::Show(accounts) => window.recall(accounts),
                     Input::Notice(s) => window.update_notice(&s),
                     Input::Sprites(links) => window.update_links(*links),
+                    Input::Providers(providers) => window.update_providers(providers),
                     Input::Privacy(enabled) => window.update_privacy(enabled),
                     Input::Error(s) => window.set_notice(Some(s)),
                     Input::Start(..) => return Err(invalid()),

@@ -287,15 +287,24 @@ fn in_rounded_rect(
     dx * dx + dy * dy <= r * r
 }
 
-pub(crate) fn present_orb(hwnd: HWND, side: i32, pixels: &[u8]) -> bool {
-    if !(1..=512).contains(&side) || pixels.len() != 4 * (side * side) as usize {
+pub(crate) fn present_indicator(
+    hwnd: HWND,
+    origin: Option<POINT>,
+    width: i32,
+    height: i32,
+    pixels: &[u8],
+) -> bool {
+    if !(1..=crate::ring::strip::MAX_WIDTH).contains(&width)
+        || !(1..=512).contains(&height)
+        || pixels.len() != 4 * (width * height) as usize
+    {
         return false;
     }
-    let Some(mut s) = Surface::create(side, side) else {
+    let Some(mut s) = Surface::create(width, height) else {
         return false;
     };
     s.pixels_mut(pixels.len()).copy_from_slice(pixels);
-    present_surface(hwnd, &s, side, side)
+    present_surface_at(hwnd, &s, width, height, origin)
 }
 
 /// Draw into a top-down DIB and finish its premultiplied BGRA before publishing.
@@ -326,6 +335,16 @@ pub(crate) fn present_gdi(
 }
 
 fn present_surface(hwnd: HWND, s: &Surface, width: i32, height: i32) -> bool {
+    present_surface_at(hwnd, s, width, height, None)
+}
+
+fn present_surface_at(
+    hwnd: HWND,
+    s: &Surface,
+    width: i32,
+    height: i32,
+    origin: Option<POINT>,
+) -> bool {
     let size = windows_sys::Win32::Foundation::SIZE {
         cx: width,
         cy: height,
@@ -340,7 +359,7 @@ fn present_surface(hwnd: HWND, s: &Surface, width: i32, height: i32) -> bool {
         UpdateLayeredWindow(
             hwnd,
             null_mut(),
-            null(),
+            origin.as_ref().map_or(null(), std::ptr::from_ref),
             &size,
             s.hdc,
             &POINT { x: 0, y: 0 },

@@ -41,14 +41,14 @@ use windows_sys::Win32::{
         Shell::{
             NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_STATE, NIF_TIP, NIIF_ERROR, NIIF_INFO,
             NIIF_RESPECT_QUIET_TIME, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIS_HIDDEN,
-            NOTIFYICONDATAW, Shell_NotifyIconW,
+            NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW,
         },
         WindowsAndMessaging::{
             AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
             DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos,
             GetMessageW, GetWindowLongPtrW, HICON, HMENU, ICONINFO, KillTimer, MB_ICONINFORMATION,
-            MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-            MSG, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+            MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
+            PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
             SetForegroundWindow, SetTimer, SetWindowLongPtrW, TPM_LEFTALIGN, TPM_RETURNCMD,
             TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE,
             WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP,
@@ -67,7 +67,6 @@ const TIMER_ID: usize = 1;
 const RETRY_INTERVAL_MS: u32 = 500;
 const MAX_SHELL_ATTEMPTS: u32 = 20;
 pub(crate) const TOOLTIP: &str = "AgentMochi";
-const TOOLTIP_FALLBACK: &str = "AgentMochi · 任务栏摘要暂不可用";
 const SUMMARY_TIMER_ID: usize = 2;
 const SUMMARY_POLL_MS: u32 = 500;
 const ID_ABOUT: u32 = 1;
@@ -77,7 +76,6 @@ const ID_SHOW: u32 = 4;
 const ID_OVERVIEW: u32 = 5;
 const ID_REFRESH_PICK: u32 = 6;
 const ID_SETTINGS: u32 = 7;
-const ID_MODE_BASE: u32 = 200;
 /// 覆盖窗和明细窗投递请求的自定义消息。
 pub(crate) const REQUEST_MESSAGE: u32 = WM_APP + 2;
 
@@ -209,6 +207,8 @@ pub fn run(
         refreshing: Cell::new(false),
         ball_icon: Cell::new(null_mut()),
         ball_state: RefCell::new(None),
+        rotation: RefCell::default(),
+        shell_hover: Cell::new(false),
         lifecycle: Cell::new(TrayLifecycle::new(MAX_SHELL_ATTEMPTS)),
         taskbar_created_msg,
         callback_msg: CALLBACK_MESSAGE,
@@ -322,6 +322,16 @@ impl InstanceLock {
         Self::claim_slot(r"Local\AgentMochi.TaskbarSlot", title)
     }
 
+    #[cfg(all(test, target_env = "msvc"))]
+    pub(crate) fn fixture_slot(inbox: HWND) -> Self {
+        Self::acquire(&format!(
+            r"Local\AgentMochi.Test.{}.{inbox:p}",
+            std::process::id()
+        ))
+        .unwrap()
+        .unwrap()
+    }
+
     fn claim_slot(name: &str, title: &str) -> Option<Self> {
         let lock = Self::acquire(name).ok()??;
         // Older builds predate this lock. Their summary HWND stays alive
@@ -365,6 +375,8 @@ struct TrayRuntime {
     refreshing: Cell<bool>,
     ball_icon: Cell<HICON>,
     ball_state: RefCell<Option<BallState>>,
+    rotation: RefCell<crate::ring::strip::Rotation>,
+    shell_hover: Cell<bool>,
     lifecycle: Cell<TrayLifecycle>,
     taskbar_created_msg: u32,
     callback_msg: u32,
@@ -538,10 +550,6 @@ fn taskbar_lifecycle(runtime: &TrayRuntime) -> EnsureOutcome {
     outcome
 }
 
-fn tooltip(hint: bool) -> &'static str {
-    if hint { TOOLTIP_FALLBACK } else { TOOLTIP }
-}
-
 fn arm_summary_timer(runtime: &TrayRuntime) -> bool {
     if runtime.summary_timer_armed.get() {
         return true;
@@ -595,17 +603,15 @@ fn refresh_summary(runtime: &TrayRuntime, cause: Refresh) {
 fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
     // 后台任务可能正被 start/stop 借用，此时跳过本次刷新，避免借用冲突。
     // 只读一次 panel，摘要与账号读数来自同一份快照。
-    let ring_only = matches!(cause, Refresh::GeometryReady | Refresh::FirstOpen);
+    let geometry_only = matches!(cause, Refresh::GeometryReady | Refresh::FirstOpen);
     let (panel, updates) = match runtime.background.try_borrow() {
         Ok(background) => match background.as_ref() {
             Some(service) => {
-                if ring_only {
+                if geometry_only {
                     (service.panel(), None)
                 } else {
                     let snapshot = service.snapshot();
-                    let hover = cause == Refresh::Relayout
-                        && snapshot.panel.preferences.mode
-                            == agentmochi_core::summary::SummaryMode::Ball;
+                    let hover = cause == Refresh::Relayout;
                     let updates = (!hover).then(|| (snapshot.settings, service.take_events()));
                     (snapshot.panel, updates)
                 }
@@ -615,38 +621,45 @@ fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
         },
         Err(_) => return,
     };
-    // A late wake-up must not restart a disabled ring, consume alerts or
-    // send duplicate updates to the settings / details windows.
-    if ring_only && panel.preferences.mode != agentmochi_core::summary::SummaryMode::Ball {
-        return;
-    }
     if cause == Refresh::FirstPanel {
         crate::dashboard::first_preferences(
             runtime.hwnd,
-            panel.ball_account,
+            panel.account_at(0),
             panel.language.is_en(),
         );
     }
-    let face = Face::from_panel(&panel, icon::light());
     let window = runtime.overlay.borrow().clone();
-    let hint = match window.as_ref() {
-        Some(window) => window.refresh(
+    let hovering = if let Some(w) = window.as_ref().filter(|w| w.reserved()) {
+        runtime.shell_hover.set(false);
+        w.hovering()
+    } else {
+        // Shell sends moves but no leave. Only query its bounds after a move
+        // over the fallback and while there is an actual rotation to pause.
+        let inside =
+            runtime.shell_hover.get() && panel.indicators.len() > 1 && shell_hovering(runtime.hwnd);
+        runtime.shell_hover.set(inside);
+        inside
+    };
+    let page = runtime
+        .rotation
+        .borrow_mut()
+        .page(&panel, hovering, std::time::Instant::now());
+    if let Some(window) = window.as_ref() {
+        window.refresh(
             &panel,
-            &face,
+            page,
             matches!(
                 cause,
                 Refresh::Poll | Refresh::FirstPanel | Refresh::FirstOpen
             ),
             || hide_shell(runtime),
-        ),
-        None => overlay::summary_visible(&panel.summary),
-    };
+        );
+    }
     if runtime.destroyed.get() {
         return;
     }
     if !window.as_ref().is_some_and(|w| w.reserved()) {
-        let hint = hint && panel.preferences.mode != agentmochi_core::summary::SummaryMode::Ball;
-        update_ball(runtime, BallState::new(face, &panel, hint));
+        update_ball(runtime, BallState::new(&panel, page, icon::light()));
     }
     let Some((settings, ui_events)) = updates else {
         return;
@@ -661,10 +674,10 @@ fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
     runtime.private.set(settings.privacy);
     let details = runtime.details.borrow().clone();
     if let Some(details) = details {
-        details.update(&panel, &panel.summary);
+        details.update(&panel);
     }
     if let Some(client) = runtime.settings_window.borrow_mut().as_mut() {
-        client.update(&panel.notice, settings.privacy, panel.sprite_links);
+        client.update(&panel, settings.privacy);
     }
     let quiet = settings.alerts.quiet_hours.enabled
         && settings
@@ -874,11 +887,8 @@ fn apply_request(runtime: &TrayRuntime, request: Request) {
             }
         }
         Request::SaveSettings(form) => save_settings(runtime, *form),
+        Request::Dashboard(id) => open_dashboard_at(runtime, Some(id)),
         Request::Relayout => refresh_summary(runtime, Refresh::Relayout),
-        Request::Exit => {
-            runtime.exit_code.set(0);
-            request_destroy(runtime);
-        }
     }
 }
 
@@ -946,14 +956,7 @@ fn open_settings(runtime: &TrayRuntime, page: settings_host::Page) {
         &panel.preferences,
         refresh_seconds,
     );
-    match settings_host::Client::start(
-        &runtime.exe,
-        runtime.hwnd,
-        form,
-        panel.notice,
-        page,
-        panel.sprite_links,
-    ) {
+    match settings_host::Client::start(&runtime.exe, runtime.hwnd, form, &panel, page) {
         Ok(client) => {
             runtime.settings_window.replace(Some(client));
         }
@@ -1018,11 +1021,15 @@ fn open_details(runtime: &TrayRuntime, view: View, hint: Option<&str>) {
         },
         Err(_) => return,
     };
-    let summary = panel.summary.clone();
-    details.show(view, hint, &panel, &summary);
+    details.show(view, hint, &panel);
 }
 
 fn open_dashboard(runtime: &TrayRuntime) {
+    let current = runtime.ball_state.borrow().as_ref().and_then(|s| s.account);
+    open_dashboard_at(runtime, current.filter(|_| !runtime.shell_hidden.get()));
+}
+
+fn open_dashboard_at(runtime: &TrayRuntime, account: Option<u64>) {
     let overlay = runtime.overlay.borrow().clone();
     if let Some(overlay) = overlay {
         // Keyboard and second-instance activation need not move the pointer.
@@ -1033,17 +1040,25 @@ fn open_dashboard(runtime: &TrayRuntime) {
         .borrow()
         .as_ref()
         .and_then(|b| Some((b.panel(), b.dashboard_loader()?)));
-    if let Some((panel, load)) = snapshot
-        && crate::dashboard::show(
-            runtime.hwnd,
-            runtime.requests.clone(),
-            load,
-            panel.ball_account,
-            panel.language == Language::EnUs,
-            panel.rows.is_empty(),
-        )
-    {
-        return;
+    if let Some((panel, load)) = snapshot {
+        let account = account.filter(|id| {
+            panel
+                .rows
+                .iter()
+                .any(|r| r.account.enabled && r.account.id == *id)
+        });
+        if account.is_some_and(|id| crate::dashboard::switch_from_taskbar(runtime.hwnd, id))
+            || crate::dashboard::show(
+                runtime.hwnd,
+                runtime.requests.clone(),
+                load,
+                account.or_else(|| panel.account_at(0)),
+                panel.language == Language::EnUs,
+                panel.rows.is_empty(),
+            )
+        {
+            return;
+        }
     }
     open_details(runtime, View::All, None);
 }
@@ -1069,24 +1084,47 @@ fn hide_shell(runtime: &TrayRuntime) -> bool {
     true
 }
 
+fn shell_hovering(hwnd: HWND) -> bool {
+    let id = NOTIFYICONIDENTIFIER {
+        cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        ..Default::default()
+    };
+    let mut rect = Default::default();
+    let mut point = POINT::default();
+    unsafe {
+        Shell_NotifyIconGetRect(&id, &mut rect) == 0
+            && GetCursorPos(&mut point) != 0
+            && (rect.left..rect.right).contains(&point.x)
+            && (rect.top..rect.bottom).contains(&point.y)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct BallState {
     face: Face,
     tip: String,
+    account: Option<u64>,
 }
 
 impl BallState {
-    fn new(face: Face, panel: &Panel, hint: bool) -> Self {
+    fn new(panel: &Panel, page: usize, light: bool) -> Self {
+        let face = Face::at(panel, page, light);
         let tip = if face.is_provider() {
-            Self::account_tip(panel)
+            Self::account_tip(panel, page)
         } else {
-            tooltip(hint).to_owned()
+            TOOLTIP.to_owned()
         };
-        Self { face, tip }
+        Self {
+            account: panel.account_at(page).filter(|_| face.is_provider()),
+            face,
+            tip,
+        }
     }
 
-    fn account_tip(panel: &Panel) -> String {
-        crate::interact::ring_tip(panel)
+    fn account_tip(panel: &Panel, page: usize) -> String {
+        crate::interact::ring_tip_at(panel, page)
             .iter()
             .map(crate::interact::TipLine::plain)
             .collect::<Vec<_>>()
@@ -1111,6 +1149,8 @@ fn update_ball(runtime: &TrayRuntime, state: BallState) {
         runtime.shell_hidden.get(),
     );
     if flags == 0 {
+        // Account identity can change even if the tooltip and pixels did not.
+        runtime.ball_state.replace(Some(state));
         return;
     }
     // Publish icon, tip and visibility in ONE Shell update. In particular,
@@ -1364,6 +1404,10 @@ unsafe extern "system" fn wnd_proc(
                 #[cfg(test)]
                 desktop_notify::callback(wparam, lparam);
                 if (lparam as u32) & 0xffff
+                    == windows_sys::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE
+                {
+                    runtime.shell_hover.set(true);
+                } else if (lparam as u32) & 0xffff
                     == windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP
                 {
                     open_dashboard(runtime);
@@ -1476,32 +1520,6 @@ fn show_menu(runtime: &TrayRuntime) {
         append_menu(hmenu, MF_STRING, ID_REFRESH_PICK, model.refresh);
         append_menu(hmenu, MF_STRING, ID_OVERVIEW, model.overview);
         append_menu(hmenu, MF_STRING, ID_SETTINGS, model.settings);
-        let mode_menu = CreatePopupMenu();
-        if !mode_menu.is_null() {
-            for (index, mode) in agentmochi_core::summary::SummaryMode::ALL
-                .into_iter()
-                .enumerate()
-            {
-                let flags = if model.mode == mode {
-                    MF_STRING | MF_CHECKED
-                } else {
-                    MF_STRING
-                };
-                append_menu(
-                    mode_menu,
-                    flags,
-                    ID_MODE_BASE + index as u32,
-                    menu::mode_label(language, mode),
-                );
-            }
-            let title = wide(model.mode_title);
-            AppendMenuW(
-                hmenu,
-                MF_POPUP | MF_STRING,
-                mode_menu as usize,
-                title.as_ptr(),
-            );
-        }
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
         append_menu(hmenu, MF_STRING, ID_ABOUT, model.about);
         let flags = if model.autostart_checked {
@@ -1554,15 +1572,6 @@ fn show_menu(runtime: &TrayRuntime) {
         ID_EXIT => {
             runtime.exit_code.set(0);
             request_destroy(runtime);
-        }
-        command
-            if command >= ID_MODE_BASE
-                && command
-                    < ID_MODE_BASE + agentmochi_core::summary::SummaryMode::ALL.len() as u32 =>
-        {
-            let mode =
-                agentmochi_core::summary::SummaryMode::ALL[(command - ID_MODE_BASE) as usize];
-            post_request(hwnd, &runtime.requests, Request::Action(Action::Mode(mode)));
         }
         _ => {}
     }
@@ -1733,16 +1742,19 @@ mod tests {
         let mut panel = Panel::default();
         panel.preferences.mode = SummaryMode::Ball;
         panel.summary.visible = true;
-        let empty = BallState::new(Face::from_panel(&panel, true), &panel, false);
+        let empty = BallState::new(&panel, 0, true);
         assert_eq!(empty.tip, TOOLTIP);
-        panel.ball_account = Some(3);
+        panel.indicators.push(crate::Indicator {
+            account_id: 3,
+            ..Default::default()
+        });
         panel.summary.cells.push(agentmochi_core::summary::Cell {
             mark: "CL".into(),
             text: "42%".into(),
             percent: Some(42),
             tone: Tone::Green,
         });
-        let mut shown = BallState::new(Face::from_panel(&panel, true), &panel, false);
+        let mut shown = BallState::new(&panel, 0, true);
         shown.tip = "Claude 42%".into();
         assert_eq!(shown.changes(None, true), NIF_ICON | NIF_STATE | NIF_TIP);
         assert_eq!(
@@ -1751,11 +1763,11 @@ mod tests {
         );
         assert_eq!(shown.changes(Some(&shown), false), 0);
         assert_eq!(shown.changes(Some(&shown), true), NIF_STATE | NIF_TIP);
-        let mut tick = BallState::new(Face::from_panel(&panel, true), &panel, false);
+        let mut tick = BallState::new(&panel, 0, true);
         tick.tip = "Claude 42% 1 min".into();
         assert_eq!(tick.changes(Some(&shown), false), NIF_TIP);
         panel.preferences.visible = false;
-        let private = BallState::new(Face::from_panel(&panel, true), &panel, false);
+        let private = BallState::new(&panel, 0, true);
         assert_eq!(private, empty);
         assert_eq!(
             private.changes(Some(&shown), true),
@@ -1772,20 +1784,6 @@ mod tests {
         copy_wide_fixed(&mut full, TOOLTIP);
         let units: Vec<u16> = full.iter().copied().take_while(|unit| *unit != 0).collect();
         assert_eq!(String::from_utf16(&units).unwrap(), TOOLTIP);
-    }
-
-    #[test]
-    fn fallback_tooltip_fits_and_differs_from_normal_tooltip() {
-        assert_eq!(tooltip(false), "AgentMochi");
-        assert_ne!(tooltip(true), TOOLTIP);
-        assert!(tooltip(true).contains("任务栏摘要"));
-        let mut full = [0u16; 128];
-        copy_wide_fixed(&mut full, tooltip(true));
-        let units: Vec<u16> = full.iter().copied().take_while(|unit| *unit != 0).collect();
-        assert_eq!(
-            String::from_utf16(&units).unwrap(),
-            "AgentMochi · 任务栏摘要暂不可用"
-        );
     }
 
     #[test]

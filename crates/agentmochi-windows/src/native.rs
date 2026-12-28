@@ -259,7 +259,10 @@ impl Canvas {
             Ok(metrics.widthIncludingTrailingWhitespace)
         }
     }
-    pub fn mark(&self, [x, y, w, _]: Box2, mask: &[u8; 96 * 96]) -> Result<()> {
+    pub fn mark(&self, b: Box2, mask: &[u8; 96 * 96]) -> Result<()> {
+        self.colored_mark(b, mask, agentmochi_ui::palette::TEXT)
+    }
+    pub fn colored_mark(&self, [x, y, w, _]: Box2, mask: &[u8; 96 * 96], ink: u32) -> Result<()> {
         unsafe {
             let mut dpi = 0.;
             let mut dpi_y = 0.;
@@ -283,9 +286,7 @@ impl Canvas {
                             .sum::<u32>();
                     }
                     let a = sum / ((end - top) * (right - start)) as u32;
-                    let channel = |shift: u32| {
-                        ((((agentmochi_ui::palette::TEXT >> shift) & 255) * a + 127) / 255) as u8
-                    };
+                    let channel = |shift: u32| ((((ink >> shift) & 255) * a + 127) / 255) as u8;
                     pixels.push([channel(0), channel(8), channel(16), a as u8]);
                 }
             }

@@ -12,7 +12,7 @@
 | --- | --- |
 | 安装、校验下载文件、更新或回退 | [首次使用](getting-started.zh-CN.md) · [分发与校验](releases/distribution.md) |
 | 添加第一个账号、测试连接、开启后台查询 | [连接服务](getting-started.zh-CN.md#连接服务) · [设置与账号管理](settings.md) · [后台采集与历史](monitor.md) |
-| 看懂任务栏图标、开启登录自启 | [任务栏用量环和多格模式](summary.md) · [托盘、自动隐藏与自启](tray.md) |
+| 看懂任务栏图标、开启登录自启 | [任务栏样式和读数](summary.md) · [托盘、自动隐藏与自启](tray.md) |
 | 看趋势、核对账号、处理提醒 | [账号详情](panel.md) · [风险与提醒](alerts.md) · [订阅和隐私模式](releases/v0.0.18.md) |
 | 统计 Token、查看服务状态 | [导入日报](getting-started.zh-CN.md#查看每日-token-用量) · [统计口径与格式](releases/v0.0.19.md) |
 | 管理本机数据和素材 | [配置与凭据](local-data.md) · [精灵提醒](characters.md) · [精灵皮肤中心与本地导入](skins.md) |

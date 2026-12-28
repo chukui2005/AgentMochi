@@ -8,7 +8,7 @@ use agentmochi_ui::egui::{
 
 const TERMS: [&str; PAGES.len()] = [
     "界面语言 简体中文 英文 自启动 开机自启 开机启动 隐私模式 隐藏 历史记录 language english startup autostart privacy mode",
-    "用量球 用量环 告急 置顶 优先 智能 安静 固定 点阵 轮播 活跃 模式 ring ball priority urgent pinned smart quiet fixed dots carousel active mode",
+    "用量球 用量环 显示样式 单行 进度条 indicator style inline single line progress bar 任务栏 显示 隐藏 余额 周期 重置 告急 优先 ring ball taskbar show hide balance reset priority urgent 展示方式 显示厂商 自动 轮换 轮询 并排 10 秒轮换 服务商 providers auto rotate parallel side by side",
     "预警 通知 阈值 警告 紧急 冷却 免打扰 静音 notification toast threshold warning emergency critical cooldown quiet hours mute",
     "精灵皮肤 预警动画 推荐 预览 下载 安装 移除 本地皮肤 skin pack animation preview download install remove",
     "新增 新建 账户 名称 new create name",
@@ -33,16 +33,8 @@ fn matches(page: usize, query: &str) -> bool {
         for lang in [Language::ZhCn, Language::EnUs] {
             let t = labels(lang);
             let fields: [&[&str]; 4] = [
-                &[t.autostart, t.visible, t.refresh, t.retention],
-                &[
-                    t.mode,
-                    t.urgent,
-                    t.slots3,
-                    t.fixed,
-                    t.carousel_all,
-                    t.carousel_interval,
-                    t.active_window,
-                ],
+                &[t.autostart, t.refresh, t.retention],
+                &[t.visible, t.urgent],
                 &[
                     t.toast,
                     t.warning,
@@ -168,7 +160,7 @@ pub(super) fn filter(ui: &mut Ui, text: &mut String, en: bool) -> Results {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings_window::{Content, Draft, Repair, background, save_settings_frame};
+    use crate::settings_window::{Content, Draft, Repair, save_settings_frame};
     use agentmochi_core::{
         settings::{Language, Settings, SettingsForm},
         summary::Preferences,
@@ -188,8 +180,7 @@ mod tests {
         s.input.events = events;
         for _ in 0..2 {
             s.frame(824, 574, 1., |ui| {
-                background(ui);
-                assert!(draft.draw(ui).is_none());
+                assert!(draft.frame(ui).0.is_none());
             });
         }
     }
@@ -227,6 +218,100 @@ mod tests {
     }
 
     #[test]
+    fn provider_choices_follow_the_draft() {
+        use agentmochi_core::{model::Provider, summary::ProviderMode};
+        for (lang, name) in [(Language::ZhCn, "zh"), (Language::EnUs, "en")] {
+            let mut d = sample(lang);
+            d.page = 1;
+            d.providers = vec![Provider::Codex, Provider::Deepseek];
+            let mut s = Surface::default();
+            frame(&mut d, &mut s, vec![]);
+            save_settings_frame(&s, &format!("layout-{name}"), 824, 574);
+            click(&mut d, &mut s, 648., 207.);
+            assert_eq!(d.form.provider_layout.mode, ProviderMode::Rotate);
+            click(&mut d, &mut s, 600., 251.);
+            assert_eq!(d.form.provider_layout.providers, [Provider::Codex]);
+            click(&mut d, &mut s, 526., 251.);
+            assert_eq!(d.form.provider_layout.providers, [Provider::Codex]);
+            click(&mut d, &mut s, 739., 207.);
+            d.page = 0;
+            frame(&mut d, &mut s, vec![]);
+            d.page = 1;
+            frame(&mut d, &mut s, vec![]);
+            assert_eq!(
+                d.validated().unwrap().provider_layout.mode,
+                ProviderMode::Parallel
+            );
+            assert_eq!(
+                d.validated().unwrap().provider_layout.providers,
+                [Provider::Codex]
+            );
+            click(&mut d, &mut s, 354., 251.);
+            assert!(d.form.provider_layout.providers.is_empty());
+            frame(&mut d, &mut s, vec![Event::PointerGone]);
+            save_settings_frame(&s, &format!("parallel-{name}"), 824, 574);
+            d.providers = Provider::ALL.to_vec();
+            frame(&mut d, &mut s, vec![]);
+            save_settings_frame(&s, &format!("layout-all-{name}"), 824, 574);
+        }
+    }
+
+    #[test]
+    fn style_cards_have_stable_hits_and_keep_the_draft_between_pages() {
+        use agentmochi_core::summary::IndicatorStyle::{Inline, Progress, Ring};
+        for lang in [Language::ZhCn, Language::EnUs] {
+            let mut d = sample(lang);
+            d.page = 1;
+            let mut s = Surface::default();
+            frame(&mut d, &mut s, vec![]);
+            let base = s.pixels.clone();
+            save_settings_frame(&s, "no-providers", 824, 574);
+            frame(&mut d, &mut s, vec![Event::PointerMoved(pos2(500., 387.))]);
+            assert_ne!(base, s.pixels);
+            for (i, (a, b)) in base.iter().zip(&s.pixels).enumerate() {
+                if a != b {
+                    assert!((405..602).contains(&(i % 824)), "{},{}", i % 824, i / 824);
+                }
+            }
+            click(&mut d, &mut s, 403., 387.);
+            click(&mut d, &mut s, 604., 387.);
+            click(&mut d, &mut s, 708., 474.);
+            assert_eq!(d.form.indicator_style, Ring);
+            click(&mut d, &mut s, 500., 387.);
+            assert_eq!(d.validated().unwrap().indicator_style, Inline);
+            d.page = 0;
+            frame(&mut d, &mut s, vec![]);
+            d.page = 1;
+            frame(&mut d, &mut s, vec![Event::PointerGone]);
+            assert_eq!(d.form.indicator_style, Inline);
+            click(&mut d, &mut s, 711., 387.);
+            assert_eq!(d.form.indicator_style, Progress);
+            click(&mut d, &mut s, 305., 387.);
+            assert_eq!(d.form.indicator_style, Ring);
+        }
+    }
+
+    #[test]
+    fn hiding_the_ring_keeps_priority_and_disables_its_switch() {
+        let mut draft = sample(Language::ZhCn);
+        draft.page = 1;
+        let mut surface = Surface::default();
+        frame(&mut draft, &mut surface, vec![]);
+        click(&mut draft, &mut surface, 400., 119.);
+        assert!(draft.form.summary_visible);
+        click(&mut draft, &mut surface, 764., 119.);
+        assert!(!draft.form.summary_visible);
+        frame(&mut draft, &mut surface, vec![]);
+        click(&mut draft, &mut surface, 764., 163.);
+        assert!(draft.form.urgent_first);
+        click(&mut draft, &mut surface, 764., 119.);
+        frame(&mut draft, &mut surface, vec![]);
+        click(&mut draft, &mut surface, 764., 163.);
+        assert!(draft.form.summary_visible);
+        assert!(!draft.form.urgent_first);
+    }
+
+    #[test]
     fn bilingual_terms_and_empty_results_use_only_public_settings() {
         for (text, page) in [
             ("自启", 0),
@@ -238,7 +323,15 @@ mod tests {
             ("隐私", 0),
             ("刷新间隔", 0),
             ("privacy", 0),
-            ("轮播", 1),
+            ("用量环", 1),
+            ("轮换", 1),
+            ("并排", 1),
+            ("side by side", 1),
+            ("单行", 1),
+            ("进度条", 1),
+            ("indicator style", 1),
+            ("single line", 1),
+            ("progress bar", 1),
             ("critical", 2),
             ("皮肤", 3),
             ("skin", 3),
@@ -253,14 +346,23 @@ mod tests {
             assert_eq!(pages, [page], "{text}");
         }
         assert!((0..PAGES.len()).all(|i| matches(i, "  ")));
-        assert!(!(0..PAGES.len()).any(|i| matches(i, "local-private-alias")));
+        for removed in [
+            "local-private-alias",
+            "轮播",
+            "点阵",
+            "智能模式",
+            "carousel",
+            "dot matrix",
+        ] {
+            assert!(!(0..PAGES.len()).any(|i| matches(i, removed)), "{removed}");
+        }
     }
 
     #[test]
     fn shortcut_filters_without_switching_and_enter_preserves_drafts() {
         for (lang, term, name) in [
-            (Language::ZhCn, "CAROUSEL", "zh"),
-            (Language::EnUs, "轮播", "en"),
+            (Language::ZhCn, "RING", "zh"),
+            (Language::EnUs, "用量环", "en"),
         ] {
             let mut d = sample(lang);
             let mut s = Surface::default();

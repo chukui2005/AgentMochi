@@ -1,5 +1,6 @@
 """Check the v1 CLI and config contract with trusted builds, offline and in isolation."""
 import argparse
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -58,7 +59,11 @@ def exercise(current, previous, beta):
         run(previous, 'config', 'interval', '73')
         run(previous, 'account', 'add', 'deepseek', '旧账号')
         run(previous, 'account', 'add', 'codex', 'Offline Codex')
-        run(previous, 'summary', 'mode', 'smart')
+        legacy = tuple(map(int, old_version.split()[-1].split('.'))) < (0, 1, 1)
+        if legacy:
+            run(previous, 'summary', 'mode', 'smart')
+        else:
+            run(previous, 'summary', 'show')
         export = Path(tmp) / 'earlier-settings.json'
         run(previous, 'settings', 'export', export)
         original = read(previous)
@@ -69,11 +74,18 @@ def exercise(current, previous, beta):
         compatible(dict(schema_version=1, refresh_seconds=73, accounts=accounts), json.loads(saved))
         run(current, 'config', 'check')
         after = read(current)
-        compatible(original, after)
+        # v0.1.1 maps retired layouts to the ring. Keep the original snapshot
+        # for rollback and compare every other v1 key and value unchanged.
+        expected = deepcopy(original)
+        summary = expected['settings show']['summary']
+        require(summary['mode'] == ('smart' if legacy else 'ball'), 'unexpected source layout')
+        summary.update(mode='ball', indicator_style='ring',
+                       provider_layout=dict(mode='auto', providers=[]))
+        compatible(expected, after)
         compatible({'accounts': [dict(account_id=a['id'], provider=a['provider'], alias=a['alias'],
                                      status='disabled', stale=False, last_success_unix=None, metrics=[])
                                  for a in accounts]}, after['status'])
-        compatible({'summary': {'mode': 'smart'}, 'refresh_seconds': 73}, after['settings show'])
+        compatible({'summary': summary, 'refresh_seconds': 73}, after['settings show'])
         require(config.read_bytes() == saved, 'read-only upgrade changed config')
         run(current, 'config', 'interval', '90')
         run(previous, 'config', 'check')
@@ -85,7 +97,7 @@ def exercise(current, previous, beta):
         run(current, 'settings', 'import', export)
         imported = read(current)
         compatible(after['status'], imported['status'])
-        compatible({'summary': {'mode': 'smart'}, 'refresh_seconds': 73}, imported['settings show'])
+        compatible({'summary': summary, 'refresh_seconds': 73}, imported['settings show'])
         require(not (fresh / 'updates.json').exists(), 'unexpected update consent after import')
         if beta:
             run(current, 'update', 'verify', beta)

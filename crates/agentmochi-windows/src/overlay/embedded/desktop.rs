@@ -49,8 +49,8 @@ impl Fixture {
                 null(),
             );
             assert!(!inbox.is_null());
-            let overlay = Overlay::create(inbox, Default::default())
-                .expect("close AgentMochi before this test");
+            let slot = crate::tray::InstanceLock::fixture_slot(inbox);
+            let overlay = Overlay::with_slot(inbox, Default::default(), slot).unwrap();
             let dpi = GetDpiForWindow(inbox);
             let height = scale(48, dpi);
             let width = screen.width();
@@ -132,28 +132,29 @@ impl Fixture {
 
     fn refresh(&self, request: bool) -> bool {
         let mut panel = Panel::default();
-        panel.preferences.mode = SummaryMode::Ball;
         panel.summary.visible = true;
         panel.notice = "fixture notice".to_owned();
+        self.refresh_panel(&panel, request)
+    }
+
+    fn refresh_panel(&self, panel: &Panel, request: bool) -> bool {
         let host = Host {
             shell: self.bar,
             screen: self.screen,
             bar: bounds(self.bar).unwrap(),
             dpi: self.dpi,
         };
-        let face = crate::ring::Face::from_panel(&panel, true);
-        self.overlay
-            .refresh_at(host, &panel, &face, request, || true)
+        self.overlay.refresh_at(host, panel, 0, request, || true)
     }
 
-    fn receive(&self, message: u32) {
+    fn receive(&self, message: u32) -> isize {
         let start = Instant::now();
         let mut m = MSG::default();
         unsafe {
             while start.elapsed() < Duration::from_secs(3) {
                 if PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
                     if m.hwnd == self.inbox && m.message == message {
-                        return;
+                        return m.lParam;
                     }
                     DispatchMessageW(&m);
                 } else {
@@ -172,7 +173,7 @@ impl Fixture {
 }
 
 #[test]
-#[ignore = "requires Win32 UI Automation and an unused summary slot"]
+#[ignore = "requires Win32 UI Automation"]
 fn desktop_transparent_test_bar() {
     let f = Fixture::new();
     assert!(!f.refresh(true));
@@ -187,10 +188,7 @@ fn desktop_transparent_test_bar() {
     assert!(f.refresh(false));
     assert!(!discovery::active(f.inbox));
     let initial = start.elapsed();
-    assert!(f.overlay.legacy.get().is_none());
     assert!(f.overlay.shared.tooltip.get().is_none());
-    assert!(f.overlay.shared.state.borrow().layout.is_none());
-    assert!(f.overlay.shared.state.borrow().panel.notice.is_empty());
     let child = f.overlay.child.get().unwrap();
     assert_eq!(unsafe { GetAncestor(child.hwnd, GA_PARENT) }, f.bar);
     let card = bounds(child.hwnd).unwrap();
@@ -223,14 +221,28 @@ fn desktop_transparent_test_bar() {
     assert!(f.refresh(true));
     f.receive(crate::tray::GEOMETRY_READY);
     let panel = Panel::default();
-    let face = crate::ring::Face::from_panel(&panel, true);
     f.move_to(f.height / 2);
-    assert!(
-        f.overlay
-            .refresh_at(child.host, &panel, &face, false, || true)
-    );
+    assert!(f.overlay.refresh_at(child.host, &panel, 0, false, || true));
     assert_eq!(f.overlay.child.get().unwrap().hwnd, child.hwnd);
     f.move_to(0);
+    // A foreground overlay must not force a notification icon handoff.
+    // Drop the outstanding answer, keep the mount, and validate it on return.
+    assert!(f.refresh(true));
+    f.overlay.shared.state.borrow_mut().inside = true;
+    assert!(f.overlay.pause_covered(child.host));
+    assert!(!f.overlay.shared.state.borrow().inside);
+    assert_eq!(f.overlay.child.get().unwrap().hwnd, child.hwnd);
+    assert_eq!(bounds(child.hwnd), Some(card));
+    let other = Host {
+        dpi: child.host.dpi + 24,
+        ..child.host
+    };
+    assert!(!f.overlay.pause_covered(other));
+    f.receive(crate::tray::GEOMETRY_READY);
+    assert!(f.refresh(false));
+    f.receive(crate::tray::GEOMETRY_READY);
+    assert!(f.refresh(false));
+    assert_eq!(f.overlay.child.get().unwrap().hwnd, child.hwnd);
     // Same-process children are recognized by their UIA peers.
     assert!(f.refresh(true));
     unsafe {
@@ -277,61 +289,228 @@ fn desktop_transparent_test_bar() {
             0
         );
     }
+    assert!(!f.overlay.pause_covered(moved.host));
     assert!(!f.refresh(false));
     f.overlay.reset_child();
     assert!(!f.overlay.reserved());
     assert!(!discovery::active(f.inbox));
-    // Switching away during another cold discovery must disarm the hook
+    // Hiding the ring during another cold discovery must disarm the hook
     // even though there is no child to unmount.
     f.move_to(f.height - 2);
     assert!(!f.refresh(true));
     assert!(discovery::active(f.inbox));
     let mut off = Panel::default();
     off.summary.visible = false;
-    off.preferences.mode = SummaryMode::Smart;
-    assert!(!f.overlay.refresh(&off, &face, true, || panic!(
-        "hidden summary reserved the slot"
-    )));
+    f.overlay
+        .refresh(&off, 0, true, || panic!("hidden summary reserved the slot"));
     assert!(!discovery::active(f.inbox));
     assert!(!f.overlay.reserved());
-    assert!(f.overlay.legacy.get().is_none());
     assert!(f.overlay.shared.tooltip.get().is_none());
 }
 
 #[test]
-#[ignore = "requires Win32 and an unused summary slot"]
+#[ignore = "requires Win32"]
 fn desktop_auxiliary_windows_are_created_once_and_released() {
     use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
     let f = Fixture::new();
     let view = &f.overlay;
     let mut off = Panel::default();
-    let face = crate::ring::Face::from_panel(&off, true);
-    for mode in [SummaryMode::Smart, SummaryMode::Ball, SummaryMode::Carousel] {
-        off.preferences.mode = mode;
-        assert!(!view.refresh(&off, &face, true, || panic!("unexpected reservation")));
-        assert!(view.legacy.get().is_none());
-        assert!(view.shared.tooltip.get().is_none());
-    }
-    // Exercise the first-use paths without displaying any content.
-    assert!(view.legacy_for(false).is_none());
-    let legacy = view.legacy_for(true).unwrap();
+    off.summary.visible = false;
+    view.refresh(&off, 0, true, || panic!("unexpected reservation"));
     assert!(view.shared.existing_tip().is_none());
     let tip = view.shared.hover_tip().unwrap().hwnd;
-    assert_ne!(legacy, tip);
-    for mode in [SummaryMode::Ball, SummaryMode::Smart, SummaryMode::Ball] {
-        off.preferences.mode = mode;
-        assert!(!view.refresh(&off, &face, true, || panic!("unexpected reservation")));
-        assert_eq!(view.legacy_for(true), Some(legacy));
+    for _ in 0..3 {
+        view.refresh(&off, 0, true, || panic!("unexpected reservation"));
         assert_eq!(view.shared.hover_tip().unwrap().hwnd, tip);
-        for hwnd in [legacy, tip] {
-            assert_ne!(unsafe { IsWindow(hwnd) }, 0);
-            assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
-        }
+        assert_ne!(unsafe { IsWindow(tip) }, 0);
+        assert_eq!(unsafe { IsWindowVisible(tip) }, 0);
     }
     let shared = Rc::downgrade(&view.shared);
     drop(f);
     assert!(shared.upgrade().is_none());
-    for hwnd in [legacy, tip] {
-        assert_eq!(unsafe { IsWindow(hwnd) }, 0);
+    assert_eq!(unsafe { IsWindow(tip) }, 0);
+}
+
+#[test]
+#[ignore = "requires Win32 UI Automation"]
+fn desktop_parallel_taskbar_tracks_siblings_and_routes_each_hit() {
+    use agentmochi_core::summary::{Cell, IndicatorStyle, ProviderMode, Tone};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+    let f = Fixture::new();
+    f.move_to(0);
+    let mut p = Panel::default();
+    p.summary.visible = true;
+    p.preferences.provider_layout.mode = ProviderMode::Parallel;
+    for (id, mark, pct) in [(7, "CX", Some(42)), (12, "DS", None)] {
+        p.summary.cells.push(Cell {
+            mark: mark.into(),
+            percent: pct,
+            tone: Tone::Green,
+            text: String::new(),
+        });
+        p.indicators.push(crate::Indicator {
+            account_id: id,
+            amount: pct.is_none().then(|| "¥12.30".into()),
+            ..Default::default()
+        });
+    }
+    let mut hwnd = None;
+    for (style, expected) in [
+        (IndicatorStyle::Ring, 52),
+        (IndicatorStyle::Inline, 156),
+        (IndicatorStyle::Progress, 156),
+    ] {
+        p.preferences.indicator_style = style;
+        assert_eq!(f.refresh_panel(&p, true), hwnd.is_some());
+        f.receive(crate::tray::GEOMETRY_READY);
+        assert!(f.refresh_panel(&p, false));
+        let window = f.overlay.child.get().unwrap().hwnd;
+        assert_eq!(window, *hwnd.get_or_insert(window));
+        let r = bounds(window).unwrap();
+        assert_eq!(r.width(), scale(expected, f.dpi));
+        assert_eq!(bounds(f.neighbor).unwrap().left - r.right, scale(6, f.dpi));
+        for y in [f.height / 2, f.height - 2, f.height / 2, 0] {
+            f.move_to(y);
+            assert_eq!(bounds(window), Some(r.offset(0, -y)));
+            if y != 0 {
+                assert!(f.refresh_panel(&p, true));
+            }
+        }
+        let shared = &f.overlay.shared;
+        shared.requests.borrow_mut().clear();
+        for (x, id) in [(2, 7), (r.width() - 2, 12)] {
+            let pos = (((r.height() / 2) << 16) | x) as isize;
+            unsafe {
+                SendMessageW(window, WM_MOUSEMOVE, 0, pos);
+                SendMessageW(window, WM_MOUSEMOVE, 0, pos - 1);
+                SendMessageW(window, WM_LBUTTONUP, 0, pos);
+            }
+            assert_eq!(
+                *shared.requests.borrow(),
+                [Request::Relayout, Request::Dashboard(id)]
+            );
+            shared.requests.borrow_mut().clear();
+        }
+        unsafe {
+            SendMessageW(window, WM_RBUTTONUP, 0, 2);
+            SendMessageW(window, WM_MOUSELEAVE_MSG, 0, 0);
+        }
+        assert_eq!(
+            f.receive(crate::tray::CALLBACK_MESSAGE),
+            WM_RBUTTONUP as isize
+        );
+    }
+    // Available space is measured between two real native fixture siblings.
+    for (room, expected) in [(70, 52), (44, 24), (180, 156)] {
+        let left = f.screen.width() / 2 + scale(room, f.dpi);
+        unsafe {
+            assert_ne!(
+                SetWindowPos(
+                    f.neighbor,
+                    HWND_TOP,
+                    left,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOSIZE
+                ),
+                0
+            );
+        }
+        f.refresh_panel(&p, true);
+        f.receive(crate::tray::GEOMETRY_READY);
+        assert!(f.refresh_panel(&p, false));
+        let child = f.overlay.child.get().unwrap();
+        assert_eq!(child.slot.width(), scale(expected, f.dpi));
+        assert_eq!(child.slot.right, left - scale(6, f.dpi));
+        assert_eq!(p.preferences.provider_layout.mode, ProviderMode::Parallel);
+    }
+}
+
+#[test]
+#[ignore = "requires Win32 UI Automation"]
+fn desktop_wide_taskbar_resizes_the_same_child_and_routes_clicks() {
+    use agentmochi_core::summary::{Cell, IndicatorStyle, Tone};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+    let f = Fixture::new();
+    f.move_to(0);
+    let mut p = Panel::default();
+    p.summary.visible = true;
+    p.summary.cells.push(Cell {
+        mark: "CL".into(),
+        percent: Some(64),
+        tone: Tone::Green,
+        text: "64%".into(),
+    });
+    let mut hwnd = None;
+    for (style, expected) in [
+        (IndicatorStyle::Ring, 24),
+        (IndicatorStyle::Inline, 64),
+        (IndicatorStyle::Progress, 64),
+        (IndicatorStyle::Ring, 24),
+    ] {
+        p.preferences.indicator_style = style;
+        assert_eq!(f.refresh_panel(&p, true), hwnd.is_some());
+        f.receive(crate::tray::GEOMETRY_READY);
+        assert!(f.refresh_panel(&p, false));
+        let window = f.overlay.child.get().unwrap().hwnd;
+        assert_eq!(window, *hwnd.get_or_insert(window));
+        let r = bounds(window).unwrap();
+        assert_eq!(
+            (r.width(), r.height()),
+            (scale(expected, f.dpi), scale(24, f.dpi))
+        );
+        assert_eq!(bounds(f.neighbor).unwrap().left - r.right, scale(6, f.dpi));
+        for offset in [f.height / 2, f.height - 2, 0] {
+            f.move_to(offset);
+            assert_eq!(bounds(window), Some(r.offset(0, -offset)));
+            if offset != 0 {
+                assert!(f.refresh_panel(&p, true));
+            }
+        }
+        for (x, action) in [
+            (2, WM_LBUTTONUP),
+            (r.width() - 2, WM_LBUTTONUP),
+            (r.width() - 2, WM_RBUTTONUP),
+        ] {
+            let pos = (((r.height() / 2) << 16) | x) as isize;
+            unsafe {
+                SendMessageW(window, WM_MOUSEMOVE, 0, pos);
+                assert!(f.overlay.shared.state.borrow().inside);
+                SendMessageW(window, action, 0, pos);
+                SendMessageW(window, WM_MOUSELEAVE_MSG, 0, 0);
+            }
+            assert_eq!(f.receive(crate::tray::CALLBACK_MESSAGE), action as isize);
+        }
+        if style == IndicatorStyle::Progress {
+            // Reduce the measured gap to 48 DIP, then reopen it. UIA should
+            // resize the same HWND twice without disturbing the preference.
+            for (left, expected) in [
+                (f.screen.width() / 2 + scale(48, f.dpi), 24),
+                (f.screen.width() - 280, 64),
+            ] {
+                unsafe {
+                    assert_ne!(
+                        SetWindowPos(
+                            f.neighbor,
+                            HWND_TOP,
+                            left,
+                            0,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOSIZE
+                        ),
+                        0
+                    );
+                }
+                assert!(f.refresh_panel(&p, true));
+                f.receive(crate::tray::GEOMETRY_READY);
+                assert!(f.refresh_panel(&p, false));
+                let child = f.overlay.child.get().unwrap();
+                assert_eq!(child.hwnd, window);
+                assert_eq!(child.slot.width(), scale(expected, f.dpi));
+                assert_eq!(child.slot.right, left - scale(6, f.dpi));
+            }
+        }
     }
 }

@@ -14,7 +14,7 @@ use agentmochi_core::{
     model::{Account, Provider},
     scheduler::{AccountSchedule, AttemptOutcome},
     settings::{Settings, SettingsStore, localized},
-    summary::{CarouselClock, MAX_PINS, MAX_SLOTS, MIN_SLOTS, Summary},
+    summary::{MAX_PINS, Summary},
 };
 use agentmochi_windows::{Action, Panel, TraySnapshot, UiEvent};
 use std::{
@@ -25,7 +25,7 @@ use std::{
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::{RecvTimeoutError, Sender, SyncSender, TrySendError},
+        mpsc::{RecvTimeoutError, SyncSender, TrySendError},
     },
     thread::JoinHandle,
     time::Duration,
@@ -758,7 +758,6 @@ pub struct MonitorService {
     settings_handle: Option<JoinHandle<()>>,
     refresh_pending: Arc<Mutex<HashSet<u64>>>,
     events: Arc<alert_queue::Pending>,
-    carousel: Option<Sender<(bool, i64)>>,
 }
 
 /// 摘要后台只读本地文件，按固定间隔刷新，退出时由通道立即唤醒。
@@ -798,7 +797,6 @@ impl MonitorService {
             settings_handle: None,
             refresh_pending: Arc::new(Mutex::new(HashSet::new())),
             events: Arc::new(alert_queue::Pending::default()),
-            carousel: None,
         }
     }
 
@@ -815,8 +813,6 @@ impl MonitorService {
         let stop = Arc::clone(&self.summary_stop);
         let snapshot = Arc::clone(&self.snapshot);
         let notice = Arc::clone(&self.notice);
-        let (pause_tx, pause_rx) = std::sync::mpsc::channel();
-        self.carousel = Some(pause_tx);
         // The reader always rebuilds from current state. One outstanding
         // signal covers a burst of writes, including a concurrent shutdown.
         let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel(1);
@@ -824,7 +820,6 @@ impl MonitorService {
         self.summary_wake = Some(wake_tx);
         self.summary_done = Some(done_rx);
         self.summary_handle = Some(std::thread::spawn(move || {
-            let mut clock = CarouselClock::new();
             let mut forecast_cache = crate::risk::ForecastCache::default();
             let mut first = Some(ready);
             loop {
@@ -837,24 +832,13 @@ impl MonitorService {
                     .load()
                     .map(|config| config.refresh_seconds)
                     .unwrap_or(180);
-                let next = {
-                    // Keep disk I/O and clock ownership off the window thread.
-                    for (paused, now) in pause_rx.try_iter() {
-                        if paused {
-                            clock.pause();
-                        } else {
-                            clock.resume(now);
-                        }
-                    }
-                    crate::panel::build_panel_with_clock_and_cache(
-                        &root,
-                        crate::quota::now_unix(),
-                        &text,
-                        &settings,
-                        &mut clock,
-                        &mut forecast_cache,
-                    )
-                };
+                let next = crate::panel::build_panel_with_cache(
+                    &root,
+                    crate::quota::now_unix(),
+                    &text,
+                    &settings,
+                    &mut forecast_cache,
+                );
                 // A reader must never combine protected settings with a panel
                 // rendered under the previous policy. Drop old data outside the lock.
                 let previous = std::mem::replace(
@@ -1215,27 +1199,6 @@ fn apply_setting(root: &Path, action: Action) -> String {
                 format!("{segment} 未置顶")
             }
         }
-        Action::ReorderPins(order) => {
-            let unique = order.iter().enumerate().all(|(index, provider)| {
-                preferences.pins.contains(provider) && !order[..index].contains(provider)
-            });
-            if order.len() != preferences.pins.len() || !unique {
-                "置顶顺序无效，未更改".to_owned()
-            } else {
-                changed = preferences.pins != order;
-                preferences.pins = order;
-                "已调整置顶顺序".to_owned()
-            }
-        }
-        Action::Slots(slots) => {
-            if (MIN_SLOTS..=MAX_SLOTS).contains(&slots) {
-                changed = preferences.slots != slots;
-                preferences.slots = slots;
-                format!("任务栏摘要格数已设为 {slots}")
-            } else {
-                "格数只能是 2 或 3".to_owned()
-            }
-        }
         Action::Urgent(on) => {
             changed = preferences.urgent_first != on;
             preferences.urgent_first = on;
@@ -1249,15 +1212,10 @@ fn apply_setting(root: &Path, action: Action) -> String {
             changed = preferences.visible != visible;
             preferences.visible = visible;
             if visible {
-                "任务栏摘要已显示".to_owned()
+                "任务栏用量已显示".to_owned()
             } else {
-                "任务栏摘要已隐藏".to_owned()
+                "任务栏用量已隐藏".to_owned()
             }
-        }
-        Action::Mode(mode) => {
-            changed = preferences.mode != mode;
-            preferences.mode = mode;
-            format!("任务栏显示模式已切换为 {}", mode.code())
         }
         Action::SelectViewAccount(account) => {
             let store = ConfigStore::new(root);
@@ -1315,10 +1273,9 @@ fn apply_setting(root: &Path, action: Action) -> String {
             }
             return "无法写入本地提醒状态".to_owned();
         }
-        Action::CarouselPause(_) => return String::new(),
         Action::Refresh(_) => return String::new(),
     };
-    if changed && crate::summary::save_preferences(root, &preferences).is_err() {
+    if changed && crate::summary::save_selection(root, &preferences).is_err() {
         return "无法写入本地偏好".to_owned();
     }
     message
@@ -1397,19 +1354,6 @@ impl agentmochi_windows::TrayBackground for MonitorService {
 
     /// 非阻塞入队；重复刷新与队列满时返回 false 并给出简明提示。
     fn dispatch(&self, action: Action) -> bool {
-        if let Action::CarouselPause(paused) = action {
-            if !self
-                .carousel
-                .as_ref()
-                .is_some_and(|tx| tx.send((paused, crate::quota::now_unix())).is_ok())
-            {
-                return false;
-            }
-            if let Some(wake) = &self.summary_wake {
-                let _ = wake.try_send(());
-            }
-            return true;
-        }
         if let Action::Refresh(account) = &action {
             let Some(tx) = self.action_tx.as_ref() else {
                 return false;

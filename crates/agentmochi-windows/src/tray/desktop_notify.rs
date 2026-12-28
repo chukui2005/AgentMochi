@@ -71,7 +71,10 @@ impl TrayBackground for Fixture {
         p.preferences.visible = self.route != "hidden";
         p.summary.visible = p.preferences.visible;
         if self.route != "empty" {
-            p.ball_account = Some(1);
+            p.indicators.push(crate::Indicator {
+                account_id: 1,
+                ..Default::default()
+            });
             p.rows.push(crate::Detail {
                 private: false,
                 account: Account {

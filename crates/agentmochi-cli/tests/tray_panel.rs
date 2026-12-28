@@ -148,11 +148,11 @@ fn store_with(dir: &Path, accounts: Vec<Account>) -> (ConfigStore, PathBuf) {
 
 #[test]
 fn first_panel_signals_after_publish_and_respects_existing_preferences() {
-    use agentmochi_core::summary::SummaryMode::{Ball, Smart};
-    for (command, mode, visible) in [
-        (&[][..], Ball, true),
-        (&["hide"][..], Ball, false),
-        (&["mode", "smart"][..], Smart, true),
+    use agentmochi_core::summary::SummaryMode::Ball;
+    for (command, visible) in [
+        (&[][..], true),
+        (&["hide"][..], false),
+        (&["show"][..], true),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let (_, root) = store_with(tmp.path(), vec![account(1, Provider::Kimi, "本地", true)]);
@@ -166,7 +166,7 @@ fn first_panel_signals_after_publish_and_respects_existing_preferences() {
         service.start_with_first_panel(Box::new(move || tx.send(()).unwrap()));
         rx.recv_timeout(Duration::from_secs(3)).unwrap();
         let panel = service.panel();
-        assert_eq!(panel.preferences.mode, mode);
+        assert_eq!(panel.preferences.mode, Ball);
         assert_eq!(panel.preferences.visible, visible);
         assert_eq!(panel.summary.visible, visible);
         assert_eq!(
@@ -687,24 +687,15 @@ fn settings_apply_while_refresh_is_slow_and_duplicate_clicks_are_rejected() {
         Duration::from_secs(2)
     ));
 
-    // 格数与告急开关即时更新；非法格数不改动偏好。
-    assert!(TrayBackground::dispatch(&service, Action::Slots(2)));
+    // 修改告急优先不会覆盖现有置顶偏好。
     assert!(TrayBackground::dispatch(&service, Action::Urgent(false)));
     assert!(wait_for(
         || {
             let preferences = load_preferences(&root);
-            preferences.slots == 2 && !preferences.urgent_first
+            preferences.pins == [Provider::Deepseek] && !preferences.urgent_first
         },
         Duration::from_secs(2)
     ));
-    assert!(TrayBackground::dispatch(&service, Action::Slots(4)));
-    assert!(wait_for(
-        || TrayBackground::panel(&service)
-            .notice
-            .contains("格数只能是 2 或 3"),
-        Duration::from_secs(2)
-    ));
-    assert_eq!(load_preferences(&root).slots, 2);
 
     // 释放慢请求：只发生一次网络调用，刷新完成。
     gate.release();
@@ -955,4 +946,70 @@ fn refresh_does_not_bypass_persisted_rate_limit() {
     let stop_start = Instant::now();
     service.stop();
     assert!(stop_start.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn wide_balance_uses_only_the_trusted_selected_account_and_honors_privacy() {
+    use agentmochi_core::summary::IndicatorStyle;
+    let tmp = tempfile::tempdir().unwrap();
+    let now = now_unix();
+    let (_, root) = store_with(
+        tmp.path(),
+        vec![account(1, Provider::Kimi, "never-on-taskbar", true)],
+    );
+    let mut preferences = agentmochi_cli::summary::load_preferences(&root);
+    preferences.indicator_style = IndicatorStyle::Progress;
+    agentmochi_cli::summary::save_preferences(&root, &preferences).unwrap();
+    for (value, expected) in [("12.3", "¥12.30"), ("0", "¥0.00"), ("23.456", "¥23.46")] {
+        let metric = format!(r#"{{"kind":"balance","currency":"CNY","available":"{value}"}}"#);
+        write_snapshot(&root, Provider::Kimi, 1, "ok", Some(now), &metric);
+        let panel = build_panel(&root, now, "");
+        assert_eq!(panel.indicators[0].amount.as_deref(), Some(expected));
+        assert_eq!(panel.summary.cells[0].percent, None);
+        let private = agentmochi_core::settings::Settings {
+            privacy: true,
+            ..Default::default()
+        };
+        assert!(
+            agentmochi_cli::panel::build_panel_with_settings(&root, now, "", &private).indicators
+                [0]
+            .amount
+            .is_none()
+        );
+        assert!(
+            build_panel(&root, now + 86400, "").indicators[0]
+                .amount
+                .is_none()
+        );
+        write_snapshot(&root, Provider::Kimi, 1, "needs_auth", Some(now), &metric);
+        assert!(build_panel(&root, now, "").indicators[0].amount.is_none());
+    }
+}
+
+#[test]
+fn private_percentage_distinguishes_low_remaining_from_zero_and_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now = now_unix();
+    let (_, root) = store_with(
+        tmp.path(),
+        vec![account(1, Provider::ClaudeCode, "private-alias", true)],
+    );
+    let private = agentmochi_core::settings::Settings {
+        privacy: true,
+        ..Default::default()
+    };
+    for (used, label) in [("99.8", "<1%"), ("99", "1%"), ("100", "0%")] {
+        write_claude_sample(
+            &root,
+            1,
+            now,
+            &format!(
+                r#"{{"limit_id":"five_hour","duration_minutes":300,"reset_at_unix":{},"used_percent":"{used}"}}"#,
+                now + 3600,
+            ),
+        );
+        let panel = agentmochi_cli::panel::build_panel_with_settings(&root, now, "", &private);
+        assert_eq!(panel.summary.cells[0].text, label);
+        assert!(panel.indicators[0].amount.is_none());
+    }
 }

@@ -67,9 +67,11 @@ Windows DPAPI protects the approved path and login fingerprint. Usage history st
 
 ## Read the dashboard
 
-The center icon identifies the provider. Claude Code uses the orange burst and DeepSeek uses the blue whale. The outer ring changes with the reading.
+In **Settings → Taskbar**, select providers, a display mode and a style, then click **Save**. **Auto** picks one provider. **Rotate · 10 s** cycles through your selection and pauses on hover. **Side by side** shows them together. If space runs low, AgentMochi switches to a row of rings, then a single rotating ring until the full row fits again.
 
-- **Hover** over the ring for remaining limits or the last known balance. A stale reading may need a new sample. A missing value does not imply zero.
+**Usage ring** shows remaining quota around the service icon. **Single line** puts the percentage or balance beside it. **Progress bar** adds a line when the remaining percentage is known. For example, choose **Side by side** and **Single line** to see your Codex percentage and DeepSeek balance together.
+
+- **Hover** over the taskbar indicator for remaining limits or the last known balance. A stale reading may need a new sample. A missing value does not imply zero.
 - **Click** to inspect the trend. Open **24h resets** to compare upcoming reset times in your local timezone. The pace indicator compares quota used with time elapsed at the last valid sample.
 - **Right-click** for settings and exit. If Windows cannot fit the ring inside the main taskbar, check the notification area and its overflow menu.
 

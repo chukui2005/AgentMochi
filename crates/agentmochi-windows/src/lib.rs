@@ -89,7 +89,7 @@ use agentmochi_core::{
     alerts::EventKind,
     model::{Account, Provider},
     settings::{Language, Settings, SettingsForm},
-    summary::{Preferences, Summary, SummaryMode},
+    summary::{Preferences, Summary},
 };
 
 /// Additional geometry for the selected account only. Upper arc is the shorter window.
@@ -101,17 +101,31 @@ pub enum RingStyle {
     Split([(u8, agentmochi_core::summary::Tone); 2]),
 }
 
+/// Presentation metadata in the same order as Summary::cells.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Indicator {
+    pub account_id: u64,
+    pub ring_style: RingStyle,
+    /// Trusted compact balance, omitted in privacy mode.
+    pub amount: Option<String>,
+}
+
 /// An immutable local snapshot shared by hit testing, hover and details.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Panel {
     pub sprite_links: agentmochi_core::sprites::Links,
     pub summary: Summary,
-    pub ring_style: RingStyle,
-    pub ball_account: Option<u64>,
+    pub indicators: Vec<Indicator>,
     pub preferences: Preferences,
     pub rows: Vec<Detail>,
     pub notice: String,
     pub language: Language,
+}
+
+impl Panel {
+    pub fn account_at(&self, index: usize) -> Option<u64> {
+        self.indicators.get(index).map(|i| i.account_id)
+    }
 }
 
 /// Short, already localized facts for the hover card. Never slice the detail
@@ -190,13 +204,7 @@ pub fn event_shows_character(kind: EventKind) -> bool {
 pub enum Action {
     Refresh(Account),
     Pin(Provider, bool),
-    /// 拖动置顶格后保存新的置顶顺序（只含现有置顶服务）。
-    ReorderPins(Vec<Provider>),
-    Slots(u8),
     Urgent(bool),
-    Mode(SummaryMode),
-    /// 悬停轮播暂停/移开后重新计时。
-    CarouselPause(bool),
     Visible(bool),
     SelectViewAccount(Account),
     ApplySettings(Box<SettingsForm>),

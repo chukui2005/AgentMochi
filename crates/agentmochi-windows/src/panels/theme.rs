@@ -77,6 +77,15 @@ pub fn body(ui: &mut Ui, id: impl std::hash::Hash, f: impl FnOnce(&mut Ui)) {
         },
     );
 }
+pub fn row_rule(ui: &mut Ui) {
+    let y = ui.cursor().min.y - ui.spacing().item_spacing.y / 2.;
+    ui.painter().hline(
+        ui.max_rect().x_range(),
+        y,
+        (ui.ctx().pixels_per_point().recip(), LINE),
+    );
+}
+
 pub fn group(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(PAPER)
@@ -215,94 +224,6 @@ pub fn toggle(ui: &mut Ui, text: &str, value: &mut bool) {
     if res.has_focus() {
         p.rect_stroke(track.expand(3.), 13, (1_f32, FOCUS), StrokeKind::Inside);
     }
-}
-
-/// Explain the actual taskbar drawings. Cache two small, static examples only
-/// while the settings surface exists. No polling or access to user data.
-pub fn ring_legend(ui: &mut Ui, en: bool) {
-    use crate::RingStyle;
-    use agentmochi_core::summary::{Cell, Tone};
-    let tr = |zh, eng| if en { eng } else { zh };
-    ui.label(RichText::new(tr("用量环示例", "Ring examples")).color(INK));
-    ui.add_space(4.);
-    group(ui, |ui| {
-        for (mark, style, percent, service, label, example) in [
-            (
-                "CL",
-                RingStyle::Standard,
-                Some(64),
-                "Claude Code",
-                tr("单周期 · 外环表示剩余额度", "One limit · remaining quota"),
-                tr("剩余 64%", "64% left"),
-            ),
-            (
-                "CX",
-                RingStyle::Split([(75, Tone::Green), (42, Tone::Green)]),
-                None,
-                "Codex",
-                tr("双周期 · 上短下长", "Two limits · shorter period on top"),
-                tr("上环 75%   下环 42%", "Top 75%   Bottom 42%"),
-            ),
-            (
-                "DS",
-                RingStyle::Balance,
-                None,
-                "DeepSeek",
-                tr("仅余额 · 外环不表示比例", "Balance only · no percentage"),
-                tr("悬停查看金额", "Hover for balance"),
-            ),
-        ] {
-            let id = Id::new(("ring-preview", mark));
-            let cached = ui.ctx().data_mut(|d| d.get_temp::<TextureHandle>(id));
-            let texture = cached.unwrap_or_else(|| {
-                let cell = Cell {
-                    mark: mark.into(),
-                    text: String::new(),
-                    percent,
-                    tone: Tone::Green,
-                };
-                let mut bytes = crate::icon::styled(Some(&cell), 64, true, style);
-                for pixel in bytes.as_chunks_mut::<4>().0 {
-                    pixel.swap(0, 2);
-                }
-                let image = ColorImage::from_rgba_premultiplied([64, 64], &bytes);
-                let t = ui.ctx().load_texture(mark, image, TextureOptions::LINEAR);
-                ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
-                t
-            });
-            let (r, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), ROW + 4.), Sense::hover());
-            let p = ui.painter();
-            let left = r.left_center();
-            p.image(
-                texture.id(),
-                Rect::from_center_size(left + vec2(16., 0.), vec2(30., 30.)),
-                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                Color32::WHITE,
-            );
-            p.text(
-                left + vec2(46., -10.),
-                Align2::LEFT_CENTER,
-                service,
-                FontId::proportional(14.),
-                INK,
-            );
-            p.text(
-                left + vec2(46., 10.),
-                Align2::LEFT_CENTER,
-                label,
-                FontId::proportional(13.),
-                SUB,
-            );
-            p.text(
-                r.right_center(),
-                Align2::RIGHT_CENTER,
-                example,
-                FontId::proportional(14.),
-                INK,
-            );
-        }
-    });
 }
 
 pub fn account_icon(ui: &mut Ui, mark: &str) {

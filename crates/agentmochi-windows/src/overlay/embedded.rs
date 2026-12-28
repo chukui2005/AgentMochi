@@ -1,6 +1,7 @@
 //! The ring is a child of the primary taskbar. The shell owns movement and
 //! clipping. Our thread owns the child, its pixels and its message handler.
 use super::*;
+use crate::ring::strip::{MAX_WIDTH, Strip, Widths};
 use crate::taskbar::{Reading, ScanError, Target, trace};
 use std::time::Duration;
 use windows_sys::Win32::{
@@ -11,8 +12,8 @@ use windows_sys::Win32::{
             GetThreadDpiAwarenessContext, GetWindowDpiAwarenessContext,
         },
         WindowsAndMessaging::{
-            GWL_STYLE, GetClientRect, GetParent, GetWindowLongW, HWND_TOP, IsWindowVisible,
-            WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOPARENTNOTIFY,
+            GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetParent, GetWindowLongW, HWND_TOP,
+            IsWindowVisible, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOPARENTNOTIFY,
         },
     },
 };
@@ -79,9 +80,6 @@ pub(super) fn bounds(hwnd: HWND) -> Option<Rect> {
 impl Host {
     fn read() -> Option<Self> {
         let screen = primary_monitor()?.monitor;
-        if fullscreen_foreground(screen) {
-            return None;
-        }
         unsafe {
             let shell = FindWindowW(windows_sys::core::w!("Shell_TrayWnd"), null());
             if shell.is_null() || IsWindowVisible(shell) == 0 {
@@ -112,16 +110,22 @@ impl Host {
             && self.bar.right == bar.right
             && self.bar.height() == bar.height()
             && (self.bar == bar
-                || (self.bar.bottom == self.screen.bottom
+                || (self.bar.bottom >= self.screen.bottom
+                    && self.bar.top <= self.screen.bottom
                     && bar.bottom >= self.screen.bottom
                     && bar.top <= self.screen.bottom)
-                || (self.bar.top == self.screen.top
+                || (self.bar.top <= self.screen.top
+                    && self.bar.bottom >= self.screen.top
                     && bar.top <= self.screen.top
                     && bar.bottom >= self.screen.top))
     }
 
     fn client_slot(self, card: Rect) -> Option<Rect> {
-        if !self.bar.contains(card) || card.is_empty() || card.width() != card.height() {
+        if !self.bar.contains(card)
+            || card.is_empty()
+            || card.width() < card.height()
+            || card.width() > MAX_WIDTH
+        {
             return None;
         }
         let mut origin = POINT {
@@ -156,6 +160,13 @@ impl Mount {
                 GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_CHILD != 0
                     && GetParent(self.hwnd) == self.host.shell
             }
+    }
+
+    fn clear_at(self, host: Host) -> bool {
+        bounds(self.hwnd).is_some_and(|card| {
+            host.client_slot(card) == Some(self.slot)
+                && crate::taskbar::native_clear(host.shell, self.hwnd, card)
+        })
     }
 
     fn create(host: Host, slot: Rect, shared: &Rc<Shared>) -> Option<Self> {
@@ -213,13 +224,14 @@ impl Mount {
 
 impl Overlay {
     pub(super) fn cancel_discovery(&self) {
+        self.parked_scan.set(None);
         discovery::stop(self.shared.tray_hwnd);
         self.scanner.borrow_mut().cancel();
     }
 
     pub(super) fn unmount(&self) {
         self.cancel_discovery();
-        self.presented.replace(None);
+        self.shared.presented.replace(None);
         if let Some(child) = self.child.take() {
             trace("unmount", None, Duration::ZERO);
             child.destroy(&self.shared);
@@ -229,7 +241,7 @@ impl Overlay {
     pub(super) fn refresh_child(
         &self,
         panel: &Panel,
-        face: &crate::ring::Face,
+        page: usize,
         request: bool,
         reserve: impl FnOnce() -> bool,
     ) -> bool {
@@ -240,7 +252,35 @@ impl Overlay {
             }
             return false;
         };
-        self.refresh_at(host, panel, face, request, reserve)
+        // A screen-sized foreground window is not evidence that Explorer
+        // relinquished the taskbar (e.g. a shell overlay or a borderless app).
+        // Only pause when the shell itself has also gone behind that window.
+        let style = unsafe { GetWindowLongW(host.shell, GWL_EXSTYLE) } as u32;
+        if style & WS_EX_TOPMOST == 0 && fullscreen_foreground(host.screen) {
+            return self.pause_covered(host);
+        }
+        self.refresh_at(host, panel, page, request, reserve)
+    }
+
+    fn pause_covered(&self, host: Host) -> bool {
+        // An existing WS_CHILD is already behind the fullscreen window with
+        // its parent. Leave it there rather than registering a second route.
+        // A tooltip is a separate top-level window, so it must be dismissed.
+        self.cancel_discovery();
+        self.hide_tooltip();
+        self.shared.state.replace(State::default());
+        let Some(mut old) = self.child.get() else {
+            return false;
+        };
+        if !old.valid(&self.shared) || !old.host.same_track(host) {
+            return false;
+        }
+        if host.screen.contains(host.bar) && !old.clear_at(host) {
+            return false;
+        }
+        old.uncertain_since = None;
+        self.child.set(Some(old));
+        true
     }
 
     fn read_slot(
@@ -249,6 +289,7 @@ impl Overlay {
         previous: Option<Mount>,
         now: Instant,
         request: bool,
+        widths: Widths,
     ) -> Reading {
         let exposed = host.screen.contains(host.bar);
         if previous.is_none()
@@ -256,20 +297,48 @@ impl Overlay {
         {
             self.scanner.borrow_mut().cancel();
         }
-        if exposed {
+        let parked = crate::taskbar::parked(host.screen, host.bar, host.dpi);
+        if !parked {
+            self.parked_scan.set(None);
+        }
+        if exposed || parked {
             let target = Target {
                 shell: host.shell as isize,
                 screen: host.screen,
                 bar: host.bar,
                 dpi: host.dpi,
+                widths,
                 exclude: previous.map_or(0, |child| child.hwnd as isize),
             };
+            // A stable parked layout needs no polling of XAML. Only prepare a
+            // new child or a new width, and leave first-open discovery armed
+            // when the hidden tree cannot provide trustworthy bounds.
+            if parked {
+                if let Some(old) = previous {
+                    if !old.clear_at(host) {
+                        return Reading::Complete(Err(ScanError::Occupied), Duration::ZERO);
+                    }
+                    if old.slot.width() == scale(widths.preferred, host.dpi) {
+                        self.scanner.borrow_mut().cancel();
+                        return Reading::Sliding;
+                    }
+                }
+                if self.parked_scan.get() == Some(target)
+                    || crate::taskbar::xaml_bridge(host.shell, host.bar).is_none()
+                {
+                    self.scanner.borrow_mut().cancel();
+                    return Reading::Sliding;
+                }
+            }
             let reading = self.scanner.borrow_mut().poll(
                 target,
                 self.shared.tray_hwnd as isize,
                 now,
                 request,
             );
+            if parked && matches!(reading, Reading::Complete(..)) {
+                self.parked_scan.set(Some(target));
+            }
             match reading {
                 Reading::Complete(Ok(card), elapsed) => {
                     // UIA measured a snapshot. A sibling or notification area
@@ -302,7 +371,7 @@ impl Overlay {
         &self,
         host: Host,
         panel: &Panel,
-        face: &crate::ring::Face,
+        page: usize,
         request: bool,
         reserve: impl FnOnce() -> bool,
     ) -> bool {
@@ -314,20 +383,14 @@ impl Overlay {
         }
         let previous = self.child.get();
         let now = Instant::now();
-        let mut reading = self.read_slot(host, previous, now, request);
+        let strip = Strip::new(panel, page);
+        let mut reading = self.read_slot(host, previous, now, request, strip.widths);
         let elapsed = match reading {
             Reading::Complete(_, elapsed) => elapsed,
             _ => Duration::ZERO,
         };
         let mut decision = choose_slot(previous, reading, now, |old| {
-            if !old.valid(&self.shared) {
-                return false;
-            }
-            let Some(card) = bounds(old.hwnd) else {
-                return false;
-            };
-            host.client_slot(card) == Some(old.slot)
-                && crate::taskbar::native_clear(host.shell, old.hwnd, card)
+            old.valid(&self.shared) && old.clear_at(host)
         });
         // The parent may start sliding between the screen and client reads.
         // A mismatch in that case invalidates the measurement, not the mount.
@@ -388,16 +451,22 @@ impl Overlay {
         if !child.valid(&self.shared) {
             return false;
         }
-        let side = slot.width();
+        let (width, height) = (slot.width(), slot.height());
+        // A layered HWND uses its bitmap alpha for hit testing. Resizing the
+        // HWND first leaves the new text area transparent until DirectWrite
+        // finishes. Publish the new origin, dimensions and pixels together.
+        let resize =
+            previous.is_some_and(|old| (old.slot.width(), old.slot.height()) != (width, height));
         if moved
+            && !resize
             && unsafe {
                 SetWindowPos(
                     child.hwnd,
                     HWND_TOP,
                     slot.left,
                     slot.top,
-                    side,
-                    side,
+                    width,
+                    height,
                     SWP_NOACTIVATE | SWP_NOOWNERZORDER,
                 )
             } == 0
@@ -408,41 +477,41 @@ impl Overlay {
         if moved || sliding {
             self.hide_tooltip();
         }
-        let hovered = {
+        let pointer = {
             let mut state = self.shared.state.borrow_mut();
             if moved || sliding {
                 state.inside = false;
                 state.tip_dismissed = false;
-                state.hover = None;
             }
-            // Windows performs hit testing on the child. The current panel
-            // is only needed below, when a tooltip is actually visible.
-            state.shown = true;
-            state.mode = SummaryMode::Ball;
-            state.inside
+            state.inside.then_some(state.x)
         };
 
-        let frame = RingFrame {
-            face: face.clone(),
-            side,
-            hovered,
-        };
-        if self.presented.borrow().as_ref() != Some(&frame) {
-            let mut pixels = face.pixels(side as usize, hovered);
-            // Fully transparent pixels in a layered HWND pass clicks through.
-            for pixel in pixels.as_chunks_mut::<4>().0 {
-                pixel[3] = pixel[3].max(1);
-            }
-            if !crate::character_window::present_orb(child.hwnd, side, &pixels) {
+        let frame = strip.frame(
+            panel,
+            crate::icon::light(),
+            host.dpi,
+            (width, height),
+            pointer,
+        );
+        let hovered = pointer.and_then(|x| frame.hit(x));
+        if self.shared.presented.borrow().as_ref() != Some(&frame) {
+            let pixels = frame.pixels();
+            let origin = resize.then_some(POINT {
+                x: slot.left,
+                y: slot.top,
+            });
+            if !crate::character_window::present_indicator(
+                child.hwnd, origin, width, height, &pixels,
+            ) {
                 return false;
             }
-            self.presented.replace(Some(frame));
+            self.shared.presented.replace(Some(frame));
         }
         // Keep the tray icon until the first frame has actually succeeded.
         if !reserve() || !child.valid(&self.shared) {
             return false;
         }
-        if hovered {
+        if let Some(hit) = hovered {
             show_ring_tooltip(
                 &self.shared,
                 child.hwnd,
@@ -450,7 +519,10 @@ impl Overlay {
                 host.dpi,
                 host.screen,
                 host.bar,
+                hit,
             );
+        } else {
+            self.hide_tooltip();
         }
         unsafe {
             if IsWindowVisible(child.hwnd) == 0 {
@@ -682,7 +754,23 @@ mod tests {
             bar: Rect::new(0, 0, 2560, 72),
             ..bottom
         };
+        let parked_bottom = Host {
+            bar: bottom.bar.offset(0, -70),
+            ..bottom
+        };
+        let parked_top = Host {
+            bar: top.bar.offset(0, 70),
+            ..top
+        };
         for dy in 0..=72 {
+            assert!(parked_bottom.same_track(Host {
+                bar: bottom.bar.offset(0, -dy),
+                ..bottom
+            }));
+            assert!(parked_top.same_track(Host {
+                bar: top.bar.offset(0, dy),
+                ..top
+            }));
             assert!(bottom.same_track(Host {
                 bar: bottom.bar.offset(0, -dy),
                 ..bottom
@@ -733,22 +821,8 @@ mod tests {
                 ..Default::default()
             });
             Rc::new(Shared {
-                state: RefCell::new(State {
-                    summary: Summary::default(),
-                    layout: None,
-                    dpi: 144,
-                    shown: true,
-                    panel: Panel::default(),
-                    mode: SummaryMode::Ball,
-                    inside: false,
-                    tip_dismissed: false,
-                    hover: None,
-                    screen: host(parent).screen,
-                    fade_start: None,
-                    fade_other: Summary::default(),
-                    fading_out: false,
-                    drag: None,
-                }),
+                state: RefCell::default(),
+                presented: RefCell::default(),
                 tray_hwnd: parent,
                 requests: Default::default(),
                 tooltip: OnceCell::new(),
@@ -769,7 +843,9 @@ mod tests {
             Mount::create(host, slot, &shared).expect("cross-process child creation failed");
         assert!(child.valid(&shared));
         assert_eq!(unsafe { IsWindowVisible(child.hwnd) }, 0);
-        assert!(crate::character_window::present_orb(child.hwnd, 1, &[0; 4]));
+        assert!(crate::character_window::present_indicator(
+            child.hwnd, None, 1, 1, &[0; 4]
+        ));
         assert_eq!(unsafe { IsWindowVisible(child.hwnd) }, 0);
         let parent_pid = unsafe {
             let mut pid = 0;
@@ -825,8 +901,8 @@ mod tests {
             assert_eq!(GetWindowLongW(child.hwnd, GWL_STYLE) as u32 & WS_POPUP, 0);
             assert_eq!(Rc::strong_count(&shared), 2);
             let pixels = crate::ring::Face::from_panel(&Panel::default(), true).pixels(36, false);
-            assert!(crate::character_window::present_orb(
-                child.hwnd, 36, &pixels
+            assert!(crate::character_window::present_indicator(
+                child.hwnd, None, 36, 36, &pixels
             ));
             for shift in (0..=70).chain((0..70).rev()) {
                 assert_ne!(

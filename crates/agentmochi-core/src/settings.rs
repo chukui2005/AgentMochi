@@ -309,6 +309,10 @@ pub struct SettingsForm {
     pub summary_slots: u8,
     pub urgent_first: bool,
     pub summary_mode: crate::summary::SummaryMode,
+    #[serde(default)]
+    pub indicator_style: crate::summary::IndicatorStyle,
+    #[serde(default)]
+    pub provider_layout: crate::summary::ProviderLayout,
     pub fixed_services: Vec<crate::model::Provider>,
     pub carousel_all: bool,
     pub carousel_seconds: u32,
@@ -340,6 +344,8 @@ impl SettingsForm {
             summary_slots: preferences.slots,
             urgent_first: preferences.urgent_first,
             summary_mode: preferences.mode,
+            indicator_style: preferences.indicator_style,
+            provider_layout: preferences.provider_layout.clone(),
             fixed_services: preferences.fixed.clone(),
             carousel_all: preferences.carousel_all,
             carousel_seconds: preferences.carousel_seconds,
@@ -372,6 +378,8 @@ impl SettingsForm {
                 pins: Vec::new(),
                 urgent_first: true,
                 mode: self.summary_mode,
+                indicator_style: self.indicator_style,
+                provider_layout: self.provider_layout.clone(),
                 fixed: self.fixed_services.clone(),
                 carousel_all: self.carousel_all,
                 carousel_seconds: self.carousel_seconds,
@@ -415,6 +423,8 @@ impl SettingsForm {
         prefs.slots = self.summary_slots;
         prefs.urgent_first = self.urgent_first;
         prefs.mode = self.summary_mode;
+        prefs.indicator_style = self.indicator_style;
+        prefs.provider_layout = self.provider_layout.clone();
         prefs.fixed = self.fixed_services.clone();
         prefs.carousel_all = self.carousel_all;
         prefs.carousel_seconds = self.carousel_seconds;
