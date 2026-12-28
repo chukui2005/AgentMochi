@@ -20,7 +20,7 @@ const AGENTS: [(Provider, &str); 3] = [
 ];
 
 #[cfg(windows)]
-fn local_path(path: &Path) -> bool {
+pub(crate) fn local_path(path: &Path) -> bool {
     use std::{
         os::windows::ffi::OsStrExt,
         path::{Component, Prefix},
@@ -43,7 +43,7 @@ fn local_path(path: &Path) -> bool {
     )
 }
 #[cfg(not(windows))]
-fn local_path(path: &Path) -> bool {
+pub(crate) fn local_path(path: &Path) -> bool {
     path.is_absolute()
         && !path
             .components()
@@ -101,7 +101,12 @@ fn inspect(root: &Path, store: &ConfigStore) -> Result<Report, State> {
         } else {
             None
         };
+        let runtime_path = auth
+            .iter()
+            .find(|a| a.provider == provider && a.account_id == account.id)
+            .and_then(|a| monitor::runtime::approved_path(root, a));
         report.entries.push(Entry {
+            runtime_path,
             account,
             monitoring,
             target,
@@ -212,7 +217,11 @@ fn run(root: &Path, job: Job) -> Result<Report, State> {
     }
     let config = store.load().map_err(|_| State::Changed)?;
     let account = match &job {
-        Job::Test(a, _) | Job::Enable(a, _) | Job::Disable(a) => a,
+        Job::Test(a, _)
+        | Job::RefreshRuntime(a, _)
+        | Job::Enable(a, _)
+        | Job::EnableRuntime(a, _, _)
+        | Job::Disable(a) => a,
         Job::Inspect => unreachable!(),
     };
     if !config.accounts.contains(account) || (!account.enabled && !matches!(job, Job::Disable(_))) {
@@ -220,7 +229,28 @@ fn run(root: &Path, job: Job) -> Result<Report, State> {
     }
     let mut session = None;
     let state = match &job {
+        Job::EnableRuntime(_, interval, path) => {
+            if config.refresh_seconds != *interval {
+                return Err(State::Changed);
+            }
+            monitor::runtime::enable(root, &store, &config, account, path.trim(), &now_unix)?;
+            State::Enabled
+        }
+        Job::RefreshRuntime(_, path) => {
+            let result =
+                monitor::runtime::refresh_now(root, &store, &config, account, path, &now_unix)?;
+            if result.status == "needs_auth" {
+                State::RuntimeChanged
+            } else {
+                classify(&result.status)
+            }
+        }
         Job::Test(_, path) => {
+            if monitor::runtime::supports(account.provider)
+                && coordination::generation_for(root, account.provider, account.id).is_some()
+            {
+                return Err(State::RuntimeConflict);
+            }
             session = test(root, &store, &config, account, path.trim())?;
             State::Success
         }
@@ -349,6 +379,10 @@ mod tests {
             let a = accounts::add(root, &store, p, "Demo", true).unwrap();
             assert_eq!(
                 run(root, Job::Test(a.clone(), "cmd.exe".into())).err(),
+                Some(State::InvalidPath)
+            );
+            assert_eq!(
+                run(root, Job::EnableRuntime(a.clone(), 180, "cmd.exe".into())).err(),
                 Some(State::InvalidPath)
             );
             assert_eq!(

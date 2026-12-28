@@ -16,9 +16,9 @@ pub const KEY_SERVICE_LIST: &str = "DeepSeek、Kimi、OpenRouter、智谱 GLM";
 pub fn providers_text() -> String {
     [
         ("claude_code", "Claude Code", "refresh：只重读本地样本；status：实时重读；add-key：不支持"),
-        ("codex", "Codex", "refresh：需 --codex-exe 且交互确认，不落盘；status：不缓存，显示 waiting；add-key：不支持"),
+        ("codex", "Codex", "自动监控：设置 → 连接与授权（codex.exe）；未绑定时 refresh：--codex-exe，确认后只查本次，不保存额度；status：读取监控快照，无快照时显示 waiting；add-key：不支持"),
         ("cursor", "Cursor", "暂不支持个人剩余：官方仅提供团队 Admin API（团队用量/支出），不作为个人配额；无官方公开个人来源"),
-        ("github_copilot", "GitHub Copilot", "refresh：需 --copilot-runtime <绝对 copilot-runtime.exe 路径> 且交互确认，官方 SDK account.getQuota；status：读取最新快照；add-key：不支持（使用本机 Copilot 登录）"),
+        ("github_copilot", "GitHub Copilot", "自动监控：设置 → 连接与授权（copilot-runtime.exe）；未绑定时 refresh：--copilot-runtime，确认后通过官方 SDK account.getQuota 查询；status：读取最新快照；add-key：不支持（使用本机 Copilot 登录）"),
         ("deepseek", "DeepSeek", "refresh：账户余额；status：读取最新快照；add-key：支持"),
         ("kimi", "Kimi 开放平台", "refresh：账户余额；status：读取最新快照；add-key：支持"),
         ("glm", "智谱 GLM Coding Plan", "refresh：Coding Plan 额度（Authorization 原始 Key）；status：读取最新快照；add-key：支持"),
@@ -33,4 +33,22 @@ pub fn providers_text() -> String {
             text
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn runtime_providers_distinguish_manual_and_automatic_readings() {
+        let text = super::providers_text();
+        for (id, flag) in [
+            ("codex ", "--codex-exe"),
+            ("github_copilot ", "--copilot-runtime"),
+        ] {
+            let row = text.lines().find(|line| line.starts_with(id)).unwrap();
+            for hint in ["自动监控", "连接与授权", "未绑定", flag, "快照"] {
+                assert!(row.contains(hint), "{row}");
+            }
+        }
+        assert!(!text.contains("status：不缓存"));
+    }
 }

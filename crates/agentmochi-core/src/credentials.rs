@@ -88,6 +88,19 @@ pub fn open_relay<T>(binding: &[u8], sealed: &[u8], apply: impl FnOnce(&[u8]) ->
     Ok(apply(&value))
 }
 
+/// Protect the confirmed executable and login binding separately from API keys.
+pub fn seal_runtime(binding: &[u8], value: &[u8]) -> Result<Vec<u8>> {
+    let mut scope = b"AgentMochi/runtime/v1/".to_vec();
+    scope.extend_from_slice(binding);
+    dpapi(value, &scope, Operation::Protect).map(|bytes| bytes.to_vec())
+}
+pub fn open_runtime<T>(binding: &[u8], sealed: &[u8], apply: impl FnOnce(&[u8]) -> T) -> Result<T> {
+    let mut scope = b"AgentMochi/runtime/v1/".to_vec();
+    scope.extend_from_slice(binding);
+    let value = dpapi(sealed, &scope, Operation::Unprotect)?;
+    Ok(apply(&value))
+}
+
 enum Operation {
     Protect,
     Unprotect,

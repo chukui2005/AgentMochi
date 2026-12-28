@@ -101,8 +101,8 @@ impl Form {
                 "Local account only. Configure the Claude Code status line bridge before refreshing.",
             ),
             Provider::Codex | Provider::GithubCopilot => tr(
-                "添加后在「连接与授权」核对本机程序，确认当前登录后即可测试。",
-                "After adding, verify the executable and current sign-in in Connections.",
+                "添加后在「连接与授权」核对本机程序和登录账号，选择自动监控或手动查询。",
+                "In Connections, verify the program and sign-in, then choose monitoring or a manual check.",
             ),
             Provider::Cursor | Provider::Siliconflow => tr(
                 "仅创建本地账号。当前没有可用的个人余额查询接口。",

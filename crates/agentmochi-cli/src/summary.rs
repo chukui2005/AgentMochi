@@ -1,8 +1,8 @@
 //! 任务栏摘要命令、独立原子偏好与本地摘要构建。
 //!
 //! 只读取本地配置、缓存快照与 Claude 本地样本，不联网、不读取凭据，
-//! 也不展示别名或密钥。偏好保存在独立的 `summary.json`，缺失或损坏时
-//! 回退默认值（可见、三格抢位、告急优先、无置顶）。
+//! 也不展示别名或密钥。偏好保存在独立的 `summary.json`，缺失时默认显示单球。
+//! 发现已存在但无效的偏好文件时安全隐藏。
 
 use agentmochi_adapters::{BalanceMetric, Decimal};
 use agentmochi_core::{
@@ -446,6 +446,8 @@ pub(crate) struct LocalAccount {
     pub(crate) account: Account,
     pub(crate) data: LocalData,
     pub(crate) observation: AccountObservation,
+    /// Only an explicit, temporary reading has a session deadline.
+    pub(crate) session_expires: Option<i64>,
 }
 
 fn read_local(root: &Path, account: &Account) -> LocalData {
@@ -454,7 +456,8 @@ fn read_local(root: &Path, account: &Account) -> LocalData {
             Some(sample) => LocalData::Claude(sample),
             None => LocalData::None,
         },
-        Provider::Deepseek
+        Provider::Codex
+        | Provider::Deepseek
         | Provider::Kimi
         | Provider::Openrouter
         | Provider::Glm
@@ -464,7 +467,7 @@ fn read_local(root: &Path, account: &Account) -> LocalData {
                 None => LocalData::None,
             }
         }
-        Provider::Codex | Provider::Cursor | Provider::Siliconflow => LocalData::None,
+        Provider::Cursor | Provider::Siliconflow => LocalData::None,
     }
 }
 
@@ -485,6 +488,7 @@ pub(crate) fn local_accounts(root: &Path, config: &Config, now_unix: i64) -> Vec
                 account: account.clone(),
                 data,
                 observation,
+                session_expires: None,
             }
         })
         .collect()
@@ -550,10 +554,7 @@ pub(crate) fn accept_session(root: &Path, body: &str, now: i64) -> bool {
         || r.expires <= now
         || r.expires.saturating_sub(r.observed) > 172_800
         || r.metrics.is_empty()
-        || r.metrics.len() > crate::report::MAX_METRICS
-        || r.metrics
-            .iter()
-            .any(|m| !matches!(m, SafeMetric::Cli(_)) || !cache::valid_metric(m))
+        || !cache::metrics_valid(Provider::Codex, &r.metrics)
     {
         return false;
     }
@@ -605,31 +606,43 @@ pub fn set_session_quota(
     });
     Ok(())
 }
-pub(crate) fn apply_session(
+pub(crate) fn apply_session(root: &Path, locals: &mut [LocalAccount], now: i64, refresh: u32) {
+    if let Ok(mut slot) = SESSION.lock() {
+        apply_session_slot(&mut slot, root, locals, now, refresh);
+    }
+}
+
+fn apply_session_slot(
+    slot: &mut Option<SessionQuota>,
     root: &Path,
     locals: &mut [LocalAccount],
     now: i64,
     refresh: u32,
-) -> i64 {
-    let Ok(mut slot) = SESSION.lock() else {
-        return 0;
-    };
+) {
     let Some(session) = slot.as_ref() else {
-        return 0;
+        return;
     };
     if root != session.root {
-        return 0;
+        return;
     }
     let target = locals.iter_mut().find(|l| l.account == session.account);
     let Some(local) =
         target.filter(|_| now < session.expires && now >= session.snapshot.last_attempt_unix)
     else {
         *slot = None;
-        return 0;
+        return;
     };
+    // A bound monitor owns this account, even before its first reading or
+    // after a failed attempt. A manual query could be from another sign-in.
+    if matches!(local.data, LocalData::Snapshot(_))
+        || crate::coordination::generation_for(root, Provider::Codex, local.account.id).is_some()
+    {
+        *slot = None;
+        return;
+    }
     local.data = LocalData::Snapshot(session.snapshot.clone());
     local.observation = observe_local(&local.account, refresh, now, &local.data);
-    session.expires
+    local.session_expires = Some(session.expires);
 }
 
 fn observe_local(
@@ -690,19 +703,32 @@ fn observe_claude(
     }
 }
 
-/// 余额与 GLM 读取本地缓存快照；错误与首次缺凭据属未知，曾成功后授权失效属紧急。
+/// Codex 订阅窗口和额外积分互相独立。有窗口时，积分为零不代表订阅耗尽。
+/// 保留原始快照供详情与历史显示，摘要、风险和推荐只判断主额度。
+pub(crate) fn monitor_metrics(snapshot: &cache::Snapshot) -> impl Iterator<Item = &SafeMetric> {
+    let has_windows = snapshot
+        .metrics
+        .iter()
+        .any(|m| matches!(m, SafeMetric::Cli(CliMetric::Quota { .. })));
+    snapshot.metrics.iter().filter(move |m| {
+        !has_windows || !matches!(m, SafeMetric::Cli(CliMetric::CodexCredits { .. }))
+    })
+}
+
+/// 将本地快照转换成摘要状态，区分首次缺凭据与已成功后的授权失效。
 fn observe_snapshot(
     account: &Account,
     refresh_seconds: u32,
     now_unix: i64,
     snapshot: &cache::Snapshot,
 ) -> AccountObservation {
-    let values: Vec<Value> = snapshot
-        .metrics
-        .iter()
+    let values: Vec<Value> = monitor_metrics(snapshot)
         .filter_map(|metric| metric_value(metric, now_unix))
         .collect();
     let state = match snapshot.status {
+        SnapshotStatus::Ok if account.provider == Provider::Codex && values.is_empty() => {
+            DataState::Unknown
+        }
         SnapshotStatus::Ok => {
             if cache::is_stale(
                 snapshot.last_success_unix.unwrap_or(0),
@@ -801,12 +827,203 @@ pub(crate) fn metric_value(metric: &SafeMetric, now_unix: i64) -> Option<Value> 
                 remaining.clamp(Decimal::ZERO, Decimal::ONE_HUNDRED),
             ))
         }
-        SafeMetric::Cli(CliMetric::CodexCredits { balance, .. }) => {
+        SafeMetric::Cli(CliMetric::CodexCredits {
+            state,
+            unlimited,
+            balance,
+            ..
+        }) => {
+            if *state == agentmochi_adapters::CreditsState::Unlimited || *unlimited == Some(true) {
+                return Some(Value::Unlimited);
+            }
             balance.map(|amount| Value::Amount {
                 currency: String::new(),
                 amount,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod codex_monitor_tests {
+    use super::*;
+    use crate::{
+        accounts,
+        coordination::{Authorization, save_authorizations},
+        dashboard, panel, risk, status,
+    };
+    use agentmochi_core::{alerts::EventKind, sprites::Pack};
+
+    fn reading(at: i64, remaining: i32) -> cache::Snapshot {
+        cache::Snapshot {
+            status: SnapshotStatus::Ok,
+            last_success_unix: Some(at),
+            last_attempt_unix: at,
+            metrics: vec![
+                SafeMetric::Cli(CliMetric::Quota {
+                    limit_id: "codex".into(),
+                    duration_minutes: Some(300),
+                    reset_at_unix: Some(at + 3600),
+                    used_percent: Some(Decimal::from(100 - remaining)),
+                    remaining_percent: Some(Decimal::from(remaining)),
+                    expired: None,
+                }),
+                SafeMetric::Cli(CliMetric::CodexCredits {
+                    limit_id: "codex".into(),
+                    state: agentmochi_adapters::CreditsState::Zero,
+                    has_credits: Some(false),
+                    unlimited: Some(false),
+                    balance: Some(Decimal::ZERO),
+                }),
+            ],
+        }
+    }
+
+    #[test]
+    fn authorized_codex_snapshot_drives_status_ball_dashboard_sprite_and_alerts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = ConfigStore::new(root);
+        let a = accounts::add(root, &store, Provider::Codex, "Demo", true).unwrap();
+        let cfg = store.load().unwrap();
+        let now = agentmochi_ui::now();
+        let write = |snapshot| {
+            let _lock = cache::lock_account(root, a.provider, a.id).unwrap();
+            assert_eq!(
+                cache::write_snapshot_locked(&store, root, &cfg, a.provider, a.id, snapshot)
+                    .unwrap(),
+                cache::WriteOutcome::Written
+            );
+        };
+        let report = || {
+            status::run_status(root, &store, &|| now)
+                .unwrap()
+                .accounts
+                .remove(0)
+        };
+        let alerts = |when| risk::process_account_alert_at(root, &a, when, true, false, false);
+        save_authorizations(
+            root,
+            &[Authorization {
+                provider: a.provider,
+                account_id: a.id,
+                generation: 1,
+            }],
+        )
+        .unwrap();
+        write(reading(now - 10, 70));
+        assert!(alerts(now - 10).is_empty());
+        write(reading(now, 10));
+        let events = alerts(now);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventKind::Sleepy);
+        assert_eq!(events[0].provider, a.provider);
+        assert!(alerts(now).is_empty());
+        assert_eq!(report().status, "ok");
+        let board = dashboard::load(root, &[]);
+        assert_eq!(board.entries[0].series[0].value.as_deref(), Some("10"));
+        assert_eq!(board.entries[0].series[1].value.as_deref(), Some("0"));
+        let current = panel::build_panel(root, now, "");
+        assert_eq!(current.summary.cells[0].percent, Some(10));
+        assert!(current.sprite_links.0[Pack::ChatGpt as usize].monitored_until > now);
+        let later = now + i64::from(cfg.refresh_seconds) * 2 + 1;
+        let stale = status::run_status(root, &store, &|| later).unwrap();
+        assert!(stale.accounts[0].stale);
+        assert!(
+            !panel::build_panel(root, later, "")
+                .sprite_links
+                .active(Pack::ChatGpt, later)
+        );
+        let reset = now + 3600;
+        let expired = status::run_status(root, &store, &|| reset).unwrap();
+        assert_eq!(expired.accounts[0].status, "expired");
+        assert_eq!(
+            local_accounts(root, &cfg, reset)[0].observation.state,
+            DataState::Unknown
+        );
+        assert!(alerts(reset).is_empty());
+
+        // Simulate revocation even when the old snapshot could not be deleted.
+        save_authorizations(root, &[]).unwrap();
+        assert_eq!(report().status, "waiting");
+        assert!(dashboard::load(root, &[]).entries[0].series.is_empty());
+        let revoked = panel::build_panel(root, now, "");
+        assert_eq!(revoked.summary.cells[0].percent, None);
+        assert!(!revoked.sprite_links.active(Pack::ChatGpt, now));
+        assert!(alerts(now).is_empty());
+        let _lock = cache::lock_account(root, a.provider, a.id).unwrap();
+        cache::clear_codex_snapshot(root, a.id).unwrap();
+        cache::clear_codex_snapshot(root, a.id).unwrap();
+        let dir = root.join("snapshots").join("codex");
+        assert!(!dir.join(format!("{}.json", a.id)).exists());
+        assert!(dir.join(format!("{}.lock", a.id)).exists());
+    }
+
+    #[test]
+    fn unlimited_codex_credits_ignore_placeholder_zero() {
+        let mut sample = reading(500, 42);
+        sample.metrics.remove(0);
+        if let SafeMetric::Cli(CliMetric::CodexCredits {
+            state, unlimited, ..
+        }) = &mut sample.metrics[0]
+        {
+            *state = agentmochi_adapters::CreditsState::Unlimited;
+            *unlimited = Some(true);
+        }
+        assert_eq!(
+            metric_value(&sample.metrics[0], 510),
+            Some(Value::Unlimited)
+        );
+    }
+
+    #[test]
+    fn binding_wins_even_before_first_refresh_and_old_session_never_resurfaces() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = ConfigStore::new(root);
+        let a = accounts::add(root, &store, Provider::Codex, "Demo", true).unwrap();
+        let cfg = store.load().unwrap();
+        let session = || {
+            Some(SessionQuota {
+                root: root.into(),
+                account: a.clone(),
+                expires: 600,
+                snapshot: reading(500, 40),
+            })
+        };
+        let mut slot = session();
+        let mut locals = local_accounts(root, &cfg, 510);
+        apply_session_slot(&mut slot, root, &mut locals, 510, 180);
+        assert_eq!(locals[0].session_expires, Some(600));
+        assert_eq!(locals[0].observation.last_success_unix, Some(500));
+
+        save_authorizations(
+            root,
+            &[Authorization {
+                provider: a.provider,
+                account_id: a.id,
+                generation: 1,
+            }],
+        )
+        .unwrap();
+        let mut locals = local_accounts(root, &cfg, 510);
+        apply_session_slot(&mut slot, root, &mut locals, 510, 180);
+        assert!(slot.is_none());
+        assert!(matches!(locals[0].data, LocalData::None));
+        let mut late = session();
+        locals[0].data = LocalData::Snapshot(reading(490, 15));
+        apply_session_slot(&mut late, root, &mut locals, 510, 180);
+        assert!(late.is_none());
+        assert!(matches!(&locals[0].data, LocalData::Snapshot(s) if s.last_attempt_unix == 490));
+
+        save_authorizations(root, &[]).unwrap();
+        let mut locals = local_accounts(root, &cfg, 520);
+        apply_session_slot(&mut slot, root, &mut locals, 520, 180);
+        assert!(matches!(locals[0].data, LocalData::None));
+        let mut slot = session();
+        apply_session_slot(&mut slot, root, &mut locals, 600, 180);
+        assert!(slot.is_none());
+        assert!(matches!(locals[0].data, LocalData::None));
     }
 }
 

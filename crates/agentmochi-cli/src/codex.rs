@@ -1,12 +1,13 @@
-//! Codex 本地 app-server 单次额度读取。
+//! Codex 本地 app-server 额度读取。
 //!
-//! 仅在用户于交互终端或设置中确认后，用绝对 codex.exe 路径无 shell 启动 app-server，
-//! 通过 stdio JSON-RPC 读取额度。不读取凭据或日志，不保存路径或原始响应。
+//! 手动查询由用户逐次确认，自动监控由调度器核对授权和路径。
+//! 每次查询使用独立的 stdio 会话。不读取凭据或日志，不保存原始响应。
 
 use agentmochi_adapters::{CodexQuotaReport, parse_codex_rate_limits};
 use agentmochi_core::{
     config::ConfigStore,
     model::{Account, Provider},
+    scheduler::{AccountSchedule, AttemptOutcome},
 };
 use serde_json::{Value, json};
 use std::{
@@ -19,7 +20,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::quota::{CODEX_SOURCE, QuotaDetail, QuotaError, QuotaOutput};
+use crate::{
+    cache, coordination,
+    quota::{CODEX_SOURCE, QuotaDetail, QuotaError, QuotaOutput},
+    refresh::{BOUND_RUNTIME_HINT, runtime_bound},
+    report::{codex_credits_metrics, quota_metrics},
+    runtime_reading::{Identity, LoginCheck, Reading, failed},
+};
 
 pub const CODEX_TOTAL_TIMEOUT_SECONDS: u64 = 15;
 pub const CODEX_MAX_LINE_BYTES: usize = 64 * 1024;
@@ -39,6 +46,12 @@ pub enum CodexError {
     Protocol,
     ResponseTooLarge,
     NoUsableData,
+    IdentityChanged,
+    RateLimited,
+    AuthRequired,
+    MonitoringActive,
+    ContextChanged,
+    ScheduleUnavailable,
 }
 
 impl fmt::Display for CodexError {
@@ -57,6 +70,12 @@ impl fmt::Display for CodexError {
             Self::Protocol => write!(f, "Codex app-server 协议响应无效"),
             Self::ResponseTooLarge => write!(f, "Codex app-server 响应超出长度上限"),
             Self::NoUsableData => write!(f, "Codex app-server 没有返回可用的额度数据"),
+            Self::IdentityChanged => write!(f, "无法确认原 Codex 登录，请重新授权"),
+            Self::RateLimited => write!(f, "Codex 请求被限流，请稍后重试"),
+            Self::AuthRequired => write!(f, "请先在 Codex 中登录"),
+            Self::MonitoringActive => f.write_str(BOUND_RUNTIME_HINT),
+            Self::ContextChanged => write!(f, "账号配置已变化，请重新查询"),
+            Self::ScheduleUnavailable => write!(f, "无法访问 Codex 的本地限流记录"),
         }
     }
 }
@@ -325,7 +344,7 @@ pub fn query_codex(
     connection: &mut dyn CodexConnection,
     timeout: Duration,
 ) -> Result<CodexQuotaOutcome, CodexError> {
-    let result = run_session(connection, timeout);
+    let result = run_session(connection, timeout, None);
     connection.shutdown();
     result
 }
@@ -333,6 +352,7 @@ pub fn query_codex(
 fn run_session(
     connection: &mut dyn CodexConnection,
     timeout: Duration,
+    mut login: Option<&mut LoginCheck>,
 ) -> Result<CodexQuotaOutcome, CodexError> {
     let deadline = Instant::now() + timeout;
     let initialize = json!({
@@ -354,15 +374,7 @@ fn run_session(
         r#"{"jsonrpc":"2.0","method":"initialized"}"#,
         deadline,
     )?;
-    let account_request = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "account/read",
-        "params": {"refreshToken": false}
-    });
-    send_json(connection, &account_request, deadline)?;
-    let account_result = wait_response(connection, 2, deadline)?;
-    match account_state(&account_result)? {
+    match read_account(connection, 2, deadline, login.as_deref_mut())? {
         AccountState::NeedsAuth => return Ok(CodexQuotaOutcome::NeedsAuth),
         AccountState::Unsupported => return Ok(CodexQuotaOutcome::Unsupported),
         AccountState::Ready => {}
@@ -374,8 +386,45 @@ fn run_session(
     });
     send_json(connection, &limits_request, deadline)?;
     let result = wait_response(connection, 3, deadline)?;
+    if let Some(login) = login
+        && !matches!(
+            read_account(connection, 4, deadline, Some(login))?,
+            AccountState::Ready
+        )
+    {
+        return Err(CodexError::IdentityChanged);
+    }
     let report = parse_codex_rate_limits(&result).map_err(|_| CodexError::NoUsableData)?;
     Ok(CodexQuotaOutcome::Limits(report))
+}
+
+fn read_account(
+    connection: &mut dyn CodexConnection,
+    id: u64,
+    deadline: Instant,
+    login: Option<&mut LoginCheck>,
+) -> Result<AccountState, CodexError> {
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "account/read",
+        "params": {"refreshToken": false}
+    });
+    send_json(connection, &request, deadline)?;
+    let result = wait_response(connection, id, deadline)?;
+    let state = account_state(&result)?;
+    if let Some(login) = login
+        && matches!(state, AccountState::Ready)
+        && !login.matches(
+            result.pointer("/account/email").and_then(Value::as_str),
+            result
+                .pointer("/account/workspaceName")
+                .and_then(Value::as_str),
+        )
+    {
+        return Err(CodexError::IdentityChanged);
+    }
+    Ok(state)
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, CodexError> {
@@ -441,8 +490,12 @@ fn wait_response(
             skip_line(&mut ignored_lines)?;
             continue;
         }
-        if object.get("error").is_some_and(|error| !error.is_null()) {
-            return Err(CodexError::Protocol);
+        if let Some(error) = object.get("error").filter(|error| !error.is_null()) {
+            return Err(match error.get("code").and_then(Value::as_i64) {
+                Some(429 | -429) => CodexError::RateLimited,
+                Some(401 | -401) => CodexError::AuthRequired,
+                _ => CodexError::Protocol,
+            });
         }
         let result = object.get("result").cloned().ok_or(CodexError::Protocol)?;
         if result.is_null() {
@@ -481,6 +534,54 @@ fn account_state(result: &Value) -> Result<AccountState, CodexError> {
     }
 }
 
+/// Called on the scheduler's blocking worker after authorization and path checks.
+pub(crate) fn monitor_query(
+    exe: &Path,
+    account: &Account,
+    refresh_seconds: u32,
+    now: &dyn Fn() -> i64,
+    expected: Option<Identity>,
+) -> Reading {
+    if !account.enabled || account.provider != Provider::Codex || refresh_seconds == 0 {
+        return failed("error");
+    }
+    let Ok(exe) = validate_codex_exe(exe.to_str().unwrap_or_default()) else {
+        return failed("error");
+    };
+    let Ok(mut connection) = StdCodexFactory.connect(&exe) else {
+        return failed("error");
+    };
+    monitor_session(&mut *connection, now, expected)
+}
+
+fn monitor_session(
+    connection: &mut dyn CodexConnection,
+    now: &dyn Fn() -> i64,
+    expected: Option<Identity>,
+) -> Reading {
+    let mut login = LoginCheck::new(Provider::Codex, expected);
+    let result = run_session(
+        connection,
+        Duration::from_secs(CODEX_TOTAL_TIMEOUT_SECONDS),
+        Some(&mut login),
+    );
+    connection.shutdown();
+    match result {
+        Ok(CodexQuotaOutcome::Limits(report)) => {
+            let details: Vec<_> = report.windows.into_iter().map(QuotaDetail::new).collect();
+            let mut metrics = quota_metrics(&details);
+            metrics.extend(codex_credits_metrics(&report.credits));
+            login.finish(metrics, now())
+        }
+        Err(CodexError::IdentityChanged) => failed("identity_changed"),
+        Ok(CodexQuotaOutcome::NeedsAuth) | Err(CodexError::AuthRequired) => failed("needs_auth"),
+        Ok(CodexQuotaOutcome::Unsupported) => failed("unsupported"),
+        Err(CodexError::Timeout) => failed("timeout"),
+        Err(CodexError::RateLimited) => failed("rate_limited"),
+        Err(_) => failed("error"),
+    }
+}
+
 /// 单次 Codex 额度查询。禁用、路径不合法或用户取消时不会启动任何进程。
 pub fn run_codex_quota(
     store: &ConfigStore,
@@ -502,18 +603,65 @@ pub fn run_codex_quota(
     if account.provider != Provider::Codex {
         return Err(QuotaError::UnsupportedProvider);
     }
+    let config_path = store.path();
+    let root = config_path.parent().ok_or(CodexError::ContextChanged)?;
+    if runtime_bound(root, account) {
+        return Err(CodexError::MonitoringActive.into());
+    }
     let exe = validate_codex_exe(codex_exe).map_err(QuotaError::Codex)?;
     if !confirm(account, &exe) {
         return Err(QuotaError::Cancelled);
+    }
+    let check_account = || -> Result<(), QuotaError> {
+        if store.load()? != config {
+            return Err(CodexError::ContextChanged.into());
+        }
+        if runtime_bound(root, account) {
+            return Err(CodexError::MonitoringActive.into());
+        }
+        Ok(())
+    };
+    let load_schedule = || coordination::load_schedule(root, account.provider, account_id);
+    let lock = || {
+        cache::lock_account(root, account.provider, account_id)
+            .map_err(|_| CodexError::ScheduleUnavailable)
+    };
+    // A standalone read with no prior scheduling state must not create cache
+    // directories. Serialize against existing schedules, or acquire the lock
+    // before recording the first 429. No quota or executable path is persisted.
+    let guard = load_schedule().map(|_| lock()).transpose()?;
+    check_account()?;
+    if load_schedule().is_some_and(|s| s.manual_rate_limit_wait(now()).is_some()) {
+        return Err(CodexError::RateLimited.into());
     }
     let mut connection = factory.connect(&exe).map_err(QuotaError::Codex)?;
     let outcome = query_codex(
         &mut *connection,
         Duration::from_secs(CODEX_TOTAL_TIMEOUT_SECONDS),
-    )
-    .map_err(QuotaError::Codex)?;
+    );
+    if matches!(outcome, Err(CodexError::RateLimited)) {
+        let _guard = if guard.is_none() { Some(lock()?) } else { None };
+        check_account()?;
+        let time = now();
+        let mut schedule = load_schedule()
+            .unwrap_or_else(|| AccountSchedule::new(0, config.refresh_seconds, time));
+        if schedule.manual_rate_limit_wait(time).is_none() {
+            schedule.set_refresh_seconds(config.refresh_seconds);
+            schedule.record(
+                time,
+                AttemptOutcome::RateLimited {
+                    retry_after_seconds: None,
+                },
+                0,
+            );
+            coordination::save_schedule(root, account.provider, account_id, &schedule)
+                .map_err(|_| CodexError::ScheduleUnavailable)?;
+        }
+        return Err(CodexError::RateLimited.into());
+    }
+    check_account()?;
     let refresh_seconds = config.refresh_seconds;
-    match outcome {
+    match outcome? {
         CodexQuotaOutcome::Limits(report) => {
             let now_unix = now();
             let expires = now_unix.saturating_add(i64::from(refresh_seconds).saturating_mul(2));
@@ -565,7 +713,248 @@ pub fn run_codex_quota(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
+    use std::{collections::VecDeque, io::Cursor};
+
+    struct MockRpc {
+        replies: VecDeque<Value>,
+        requests: Vec<Value>,
+        closed: bool,
+    }
+
+    impl CodexConnection for MockRpc {
+        fn send(&mut self, line: &str) -> Result<(), CodexError> {
+            self.requests.push(serde_json::from_str(line).unwrap());
+            Ok(())
+        }
+
+        fn recv(&mut self, _timeout: Duration) -> Result<String, CodexError> {
+            self.replies
+                .pop_front()
+                .map(|v| v.to_string())
+                .ok_or(CodexError::Timeout)
+        }
+
+        fn shutdown(&mut self) {
+            self.closed = true;
+        }
+    }
+
+    fn mock(before: Option<&str>, after: Option<&str>) -> MockRpc {
+        let login = |id: u64, email: Option<&str>| json!({"id":id,"result":{"account":{"type":"chatgpt","email":email}}});
+        MockRpc {
+            replies: [
+                json!({"id":1,"result":{}}),
+                login(2, before),
+                json!({"id":3,"result":{"rateLimits":{
+                    "limitId":"codex",
+                    "primary":{"usedPercent":64,"windowDurationMins":300,"resetsAt":1700003600},
+                    "credits":{"hasCredits":true,"unlimited":false,"balance":"12.5"}
+                }}}),
+                login(4, after),
+            ]
+            .into(),
+            requests: Vec::new(),
+            closed: false,
+        }
+    }
+
+    #[test]
+    fn codex_monitor_checks_the_login_before_and_after_limits() {
+        let now = || 1_700_000_000;
+        let user = Some("work@example.test");
+        let mut rpc = mock(user, user);
+        let (sample, fingerprint) = monitor_session(&mut rpc, &now, None);
+        assert!(rpc.closed && fingerprint.is_some());
+        assert_eq!(sample.status, "ok");
+        assert_eq!(sample.last_success_unix, Some(now()));
+        assert_eq!(sample.metrics.len(), 2);
+        assert!(
+            !serde_json::to_string(&sample)
+                .unwrap()
+                .contains("example.test")
+        );
+        assert_eq!(
+            rpc.requests
+                .iter()
+                .map(|v| v["method"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "initialize",
+                "initialized",
+                "account/read",
+                "account/rateLimits/read",
+                "account/read"
+            ]
+        );
+        for index in [2, 4] {
+            assert_eq!(rpc.requests[index]["params"], json!({"refreshToken":false}));
+        }
+        assert_eq!(
+            monitor_session(&mut mock(user, user), &now, fingerprint),
+            (sample, fingerprint)
+        );
+        let other = Some("personal@example.test");
+        for (before, after, sent) in [
+            (other, user, 3),
+            (None, user, 3),
+            (user, other, 5),
+            (user, None, 5),
+        ] {
+            let mut rpc = mock(before, after);
+            assert_eq!(
+                monitor_session(&mut rpc, &now, fingerprint),
+                failed("identity_changed")
+            );
+            assert!(rpc.closed);
+            assert_eq!(rpc.requests.len(), sent);
+        }
+        assert_eq!(
+            monitor_session(&mut mock(None, None), &now, None),
+            failed("identity_changed")
+        );
+        let mut manual = mock(None, None);
+        assert!(matches!(
+            query_codex(&mut manual, Duration::from_secs(1)),
+            Ok(CodexQuotaOutcome::Limits(_))
+        ));
+        assert_eq!(manual.requests.len(), 4);
+    }
+
+    #[test]
+    fn codex_monitor_includes_workspace_name_if_available() {
+        let user = Some("same@example.test");
+        let mut rpc = mock(user, user);
+        for index in [1, 3] {
+            rpc.replies[index]["result"]["account"]["workspaceName"] = json!("Example Team");
+        }
+        let (sample, fingerprint) = monitor_session(&mut rpc, &|| 0, None);
+        assert_eq!(sample.status, "ok");
+        assert!(
+            !serde_json::to_string(&sample)
+                .unwrap()
+                .contains("Example Team")
+        );
+        let mut other = mock(user, user);
+        other.replies[1]["result"]["account"]["workspaceName"] = json!("Other Team");
+        assert_eq!(
+            monitor_session(&mut other, &|| 0, fingerprint),
+            failed("identity_changed")
+        );
+        assert_eq!(other.requests.len(), 3);
+    }
+
+    #[test]
+    fn standalone_codex_queries_honor_429_and_monitor_binding() {
+        struct Limited(std::cell::Cell<u32>);
+        impl CodexConnectionFactory for Limited {
+            fn connect(&self, _: &Path) -> Result<Box<dyn CodexConnection>, CodexError> {
+                self.0.set(self.0.get() + 1);
+                let mut rpc = mock(Some("work@example.test"), None);
+                rpc.replies[2] = json!({"id":3,"error":{"code":429,"message":"private"}});
+                Ok(Box::new(rpc))
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let exe = root.join("codex.exe");
+        std::fs::write(&exe, b"fictional").unwrap();
+        let account = Account {
+            id: 4,
+            provider: Provider::Codex,
+            alias: "work".into(),
+            enabled: true,
+        };
+        let store = ConfigStore::new(root);
+        store.init().unwrap();
+        store
+            .update(|cfg| cfg.accounts.push(account.clone()))
+            .unwrap();
+        let factory = Limited(std::cell::Cell::new(0));
+        for _ in 0..2 {
+            let result = run_codex_quota(
+                &store,
+                4,
+                exe.to_str().unwrap(),
+                &factory,
+                &|_, _| true,
+                &|| 1_000,
+            );
+            assert!(matches!(
+                result,
+                Err(QuotaError::Codex(CodexError::RateLimited))
+            ));
+        }
+        assert_eq!(factory.0.get(), 1);
+        let schedule = coordination::load_schedule(root, Provider::Codex, 4).unwrap();
+        assert!(schedule.manual_rate_limit_wait(1_000).is_some());
+        assert!(cache::read_snapshot(root, Provider::Codex, 4).is_none());
+        let bind = || {
+            coordination::save_authorizations(
+                root,
+                &[coordination::Authorization {
+                    provider: Provider::Codex,
+                    account_id: 4,
+                    generation: 1,
+                }],
+            )
+            .unwrap()
+        };
+        let result = run_codex_quota(
+            &store,
+            4,
+            exe.to_str().unwrap(),
+            &factory,
+            &|_, _| {
+                bind();
+                true
+            },
+            &|| 2_000,
+        );
+        assert!(matches!(
+            result,
+            Err(QuotaError::Codex(CodexError::MonitoringActive))
+        ));
+        let result = run_codex_quota(
+            &store,
+            4,
+            "",
+            &factory,
+            &|_, _| panic!("already bound"),
+            &|| 2_000,
+        );
+        let Err(error) = result else {
+            panic!("bound account accepted a different runtime")
+        };
+        assert!(error.to_string().contains("立即刷新"));
+        assert_eq!(factory.0.get(), 1);
+    }
+
+    #[test]
+    fn codex_monitor_closes_session_and_sanitizes_errors() {
+        for (reply, status) in [
+            (
+                Some(json!({"id":2,"result":{"account":null}})),
+                "needs_auth",
+            ),
+            (
+                Some(json!({"id":2,"result":{"account":{"type":"apiKey"}}})),
+                "unsupported",
+            ),
+            (
+                Some(json!({"id":2,"error":{"code":429,"message":"private"}})),
+                "rate_limited",
+            ),
+            (Some(json!({"id":2,"error":{"code":401}})), "needs_auth"),
+            (None, "timeout"),
+        ] {
+            let mut rpc = mock(None, None);
+            rpc.replies.truncate(1);
+            rpc.replies.extend(reply);
+            assert_eq!(monitor_session(&mut rpc, &|| 0, None), failed(status));
+            assert!(rpc.closed);
+            assert_eq!(rpc.requests.len(), 3);
+        }
+    }
 
     #[test]
     fn line_reader_enforces_line_and_total_limits() {

@@ -1,0 +1,465 @@
+//! Explicit background grants for local, already signed-in runtimes.
+//! The settings confirmation owns enrollment. Neither PATH discovery nor
+//! a successful one-off test authorizes a later background process.
+use super::*;
+use crate::runtime_reading::{Identity, Reading};
+use agentmochi_windows::connections::State;
+use ring::digest;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::{self, Read},
+};
+
+pub(crate) fn supports(provider: Provider) -> bool {
+    matches!(provider, Provider::Codex | Provider::GithubCopilot)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    path: String,
+    executable: [u8; 32],
+    identity: Identity,
+}
+
+fn binding_path(root: &Path, id: u64) -> PathBuf {
+    root.join("monitor")
+        .join("runtimes")
+        .join(format!("{id}.bin"))
+}
+
+const MAX_BINDING: u64 = 32 * 1024;
+
+#[cfg(windows)]
+fn seal(auth: &Authorization, binding: &Binding) -> Option<Vec<u8>> {
+    agentmochi_core::credentials::seal_runtime(
+        &serde_json::to_vec(auth).ok()?,
+        &serde_json::to_vec(binding).ok()?,
+    )
+    .ok()
+    .filter(|bytes| bytes.len() as u64 <= MAX_BINDING)
+}
+
+#[cfg(windows)]
+fn load(root: &Path, auth: &Authorization) -> Option<Binding> {
+    let mut bytes = Vec::new();
+    File::open(binding_path(root, auth.account_id))
+        .ok()?
+        .take(MAX_BINDING + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_BINDING || bytes.is_empty() {
+        return None;
+    }
+    agentmochi_core::credentials::open_runtime(&serde_json::to_vec(auth).ok()?, &bytes, |plain| {
+        serde_json::from_slice(plain).ok()
+    })
+    .ok()?
+}
+
+#[cfg(not(windows))]
+fn seal(_: &Authorization, _: &Binding) -> Option<Vec<u8>> {
+    None
+}
+#[cfg(not(windows))]
+fn load(_: &Path, _: &Authorization) -> Option<Binding> {
+    None
+}
+
+pub(crate) fn approved_path(root: &Path, auth: &Authorization) -> Option<String> {
+    if !supports(auth.provider) {
+        return None;
+    }
+    let schedule = coordination::load_schedule(root, auth.provider, auth.account_id)?;
+    if schedule.generation != auth.generation || schedule.paused_until_reauth {
+        return None;
+    }
+    Some(load(root, auth)?.path)
+}
+
+pub(super) fn forget(root: &Path, id: u64) -> io::Result<()> {
+    match fs::remove_file(binding_path(root, id)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    coordination::remove_marker(root, Provider::Codex, id);
+    cache::clear_codex_snapshot(root, id)
+}
+
+// Pin the bytes the user approved, not a command name or a search path.
+// Hold a read-only sharing handle through the process launch and query.
+fn inspect_executable(provider: Provider, raw: &str) -> Option<(File, [u8; 32])> {
+    if !crate::connections::local_path(Path::new(raw)) || raw.trim() != raw {
+        return None;
+    }
+    let path = match provider {
+        Provider::Codex => crate::codex::validate_codex_exe(raw).ok()?,
+        Provider::GithubCopilot => crate::copilot::validate_runtime_path(raw).ok()?,
+        _ => return None,
+    };
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+    }
+    let mut file = options.open(&path).ok()?;
+    let resolved = path.canonicalize().ok()?;
+    let resolved = resolved.to_str()?;
+    let local = resolved.strip_prefix(r"\\?\").unwrap_or(resolved);
+    if !crate::connections::local_path(Path::new(local))
+        || !local.eq_ignore_ascii_case(&raw.replace('/', "\\"))
+        || !file.metadata().ok()?.is_file()
+    {
+        return None;
+    }
+    let mut hash = digest::Context::new(&digest::SHA256);
+    let mut block = vec![0u8; 128 * 1024];
+    loop {
+        let count = file.read(&mut block).ok()?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&block[..count]);
+    }
+    Some((file, hash.finish().as_ref().try_into().ok()?))
+}
+
+struct Request<'a> {
+    root: &'a Path,
+    store: &'a ConfigStore,
+    config: &'a Config,
+    account: &'a Account,
+    now: &'a dyn Fn() -> i64,
+}
+
+fn query(exe: &Path, request: &Request<'_>, expected: Option<Identity>) -> Reading {
+    let read = match request.account.provider {
+        Provider::Codex => crate::codex::monitor_query,
+        Provider::GithubCopilot => crate::copilot::monitor_query,
+        _ => return crate::runtime_reading::failed("unsupported"),
+    };
+    read(
+        exe,
+        request.account,
+        request.config.refresh_seconds,
+        request.now,
+        expected,
+    )
+}
+
+pub(crate) fn enable(
+    root: &Path,
+    store: &ConfigStore,
+    config: &Config,
+    account: &Account,
+    path: &str,
+    now: &dyn Fn() -> i64,
+) -> Result<(), State> {
+    Request {
+        root,
+        store,
+        config,
+        account,
+        now,
+    }
+    .enroll(path, query)?;
+    // Set the initial alert baseline without popping a notification on setup.
+    let _ = crate::risk::process_account_alert_at(root, account, now(), false, false, false);
+    Ok(())
+}
+
+pub(crate) fn refresh_now(
+    root: &Path,
+    store: &ConfigStore,
+    config: &Config,
+    account: &Account,
+    path: &str,
+    now: &dyn Fn() -> i64,
+) -> Result<QueryResult, State> {
+    let auth = coordination::load_authorizations(root)
+        .into_iter()
+        .find(|a| a.account_id == account.id && a.provider == account.provider)
+        .ok_or(State::Changed)?;
+    if approved_path(root, &auth).as_deref() != Some(path) {
+        return Err(State::RuntimeChanged);
+    }
+    Request {
+        root,
+        store,
+        config,
+        account,
+        now,
+    }
+    .refresh(auth.generation, true, query)
+}
+
+pub(super) fn poll(
+    root: &Path,
+    store: &ConfigStore,
+    config: &Config,
+    account: &Account,
+    generation: u64,
+    now: &dyn Fn() -> i64,
+) -> QueryResult {
+    Request {
+        root,
+        store,
+        config,
+        account,
+        now,
+    }
+    .refresh(generation, false, query)
+    .unwrap_or_else(|state| {
+        failure_result(
+            root,
+            account,
+            if state == State::Failed {
+                "error"
+            } else {
+                "skipped"
+            },
+        )
+    })
+}
+
+impl Request<'_> {
+    fn active(&self, generation: u64) -> bool {
+        config_matches(self.store, self.config)
+            && coordination::generation_for(self.root, self.account.provider, self.account.id)
+                == Some(generation)
+    }
+
+    fn available(&self) -> Result<Vec<Authorization>, State> {
+        if !self.account.enabled
+            || !self.config.accounts.contains(self.account)
+            || !config_matches(self.store, self.config)
+        {
+            return Err(State::Changed);
+        }
+        let entries = coordination::load_authorizations_strict(self.root).ok_or(State::Failed)?;
+        if entries
+            .iter()
+            .any(|a| a.account_id == self.account.id || a.provider == self.account.provider)
+        {
+            return Err(State::RuntimeConflict);
+        }
+        Ok(entries)
+    }
+
+    fn enroll(
+        &self,
+        path: &str,
+        read: impl FnOnce(&Path, &Self, Option<Identity>) -> Reading,
+    ) -> Result<(), State> {
+        let (root, provider, id) = (self.root, self.account.provider, self.account.id);
+        if !supports(provider) {
+            return Err(State::Unsupported);
+        }
+        let _account_lock = cache::lock_account(root, provider, id).map_err(|_| State::Failed)?;
+        self.available()?;
+        let start = (self.now)();
+        let mut schedule = coordination::load_schedule(root, provider, id)
+            .unwrap_or_else(|| AccountSchedule::new(0, self.config.refresh_seconds, start));
+        if schedule.manual_rate_limit_wait(start).is_some() {
+            return Err(State::Limited);
+        }
+        let (_handle, executable) = inspect_executable(provider, path).ok_or(State::InvalidPath)?;
+        let (result, identity) = read(Path::new(path), self, None);
+        let time = (self.now)();
+        // Never hold the global authorization lock over an external call.
+        let _lock = coordination::lock_monitor(root).map_err(|_| State::Failed)?;
+        let mut entries = self.available()?;
+        if result.status != "ok" {
+            return Err(match result.status.as_str() {
+                "identity_changed" | "needs_auth" => State::Auth,
+                "unsupported" => State::Unsupported,
+                "rate_limited" => {
+                    schedule.record(
+                        time,
+                        AttemptOutcome::RateLimited {
+                            retry_after_seconds: None,
+                        },
+                        0,
+                    );
+                    coordination::save_schedule(root, provider, id, &schedule)
+                        .map_err(|_| State::Failed)?;
+                    State::Limited
+                }
+                _ => State::Failed,
+            });
+        }
+        let binding = Binding {
+            path: path.into(),
+            executable,
+            identity: identity.ok_or(State::Auth)?,
+        };
+        let generation = coordination::now_ns().max(schedule.generation.saturating_add(1));
+        let auth = Authorization {
+            provider,
+            account_id: id,
+            generation,
+        };
+        let sealed = seal(&auth, &binding).ok_or(State::Failed)?;
+        entries.push(auth);
+        entries.sort_by_key(|a| (provider_segment(a.provider), a.account_id));
+        schedule.set_refresh_seconds(self.config.refresh_seconds);
+        schedule.authorize(generation, time);
+        schedule.record(time, AttemptOutcome::Success, 0);
+        let file = binding_path(root, id);
+        let rollback = (provider == Provider::GithubCopilot)
+            .then(|| cache::backup_copilot_snapshot(root, id))
+            .transpose()
+            .map_err(|_| State::Failed)?;
+        coordination::atomic_write(&file, &sealed).map_err(|_| State::Failed)?;
+        // Publish the grant last. A partially written binding cannot start a process.
+        let commit = (|| {
+            self.save(&schedule, &result, time)?;
+            if !config_matches(self.store, self.config) {
+                return Err(State::Changed);
+            }
+            coordination::save_authorizations(root, &entries).map_err(|_| State::Failed)
+        })();
+        if commit.is_err() {
+            let _ = forget(root, id);
+            if let Some(restore) = rollback {
+                restore().map_err(|_| State::Failed)?;
+            }
+            return commit;
+        }
+        coordination::remove_marker(root, provider, id);
+        records::record_success(
+            root,
+            provider,
+            id,
+            result.last_success_unix.unwrap_or(time),
+            time,
+            &result.metrics,
+        );
+        Ok(())
+    }
+
+    fn refresh(
+        &self,
+        generation: u64,
+        manual: bool,
+        read: impl FnOnce(&Path, &Self, Option<Identity>) -> Reading,
+    ) -> Result<QueryResult, State> {
+        let (root, provider, id) = (self.root, self.account.provider, self.account.id);
+        let _account_lock = cache::lock_account(root, provider, id).map_err(|_| State::Failed)?;
+        let mut schedule = coordination::load_schedule(root, provider, id).ok_or(State::Changed)?;
+        schedule.set_refresh_seconds(self.config.refresh_seconds);
+        let start = (self.now)();
+        if schedule.paused_until_reauth {
+            return Err(State::RuntimeChanged);
+        }
+        if manual && schedule.manual_rate_limit_wait(start).is_some() {
+            return Err(State::Limited);
+        }
+        if schedule.generation != generation
+            || (!manual && !schedule.is_due(start))
+            || !self.active(generation)
+        {
+            return Err(State::Changed);
+        }
+        let auth = Authorization {
+            provider,
+            account_id: id,
+            generation,
+        };
+        let verified = load(root, &auth).and_then(|binding| {
+            let (handle, fingerprint) = inspect_executable(provider, &binding.path)?;
+            (fingerprint == binding.executable).then_some((handle, binding))
+        });
+        let mut result = if let Some((_handle, binding)) = verified {
+            if !self.active(generation) {
+                return Err(State::Changed);
+            }
+            let (result, identity) = read(Path::new(&binding.path), self, Some(binding.identity));
+            if result.status == "ok" && identity != Some(binding.identity) {
+                failure_result(root, self.account, "identity_changed")
+            } else {
+                result
+            }
+        } else {
+            failure_result(root, self.account, "needs_auth")
+        };
+        let _lock = coordination::lock_monitor(root).map_err(|_| State::Failed)?;
+        if !self.active(generation) {
+            return Err(State::Changed);
+        }
+        let time = (self.now)();
+        let outcome = match result.status.as_str() {
+            "ok" => AttemptOutcome::Success,
+            "identity_changed" | "needs_auth" | "unsupported" => AttemptOutcome::AuthFailure,
+            "rate_limited" => AttemptOutcome::RateLimited {
+                retry_after_seconds: None,
+            },
+            "timeout" | "network_error" => AttemptOutcome::NetworkFailure,
+            _ => AttemptOutcome::OtherFailure,
+        };
+        if outcome != AttemptOutcome::Success {
+            result = failure_result(
+                root,
+                self.account,
+                if outcome == AttemptOutcome::AuthFailure {
+                    "needs_auth"
+                } else {
+                    &result.status
+                },
+            );
+        }
+        schedule.record(time, outcome, jitter_for(id, time));
+        self.save(&schedule, &result, time)?;
+        if outcome == AttemptOutcome::Success {
+            records::record_success(
+                root,
+                provider,
+                id,
+                result.last_success_unix.unwrap_or(time),
+                time,
+                &result.metrics,
+            );
+        } else {
+            records::record_diagnostic(
+                root,
+                provider,
+                id,
+                time,
+                records::diagnostic_outcome(outcome),
+            );
+        }
+        Ok(result)
+    }
+
+    fn save(
+        &self,
+        schedule: &AccountSchedule,
+        result: &QueryResult,
+        time: i64,
+    ) -> Result<(), State> {
+        let (root, p, id) = (self.root, self.account.provider, self.account.id);
+        let status = match result.status.as_str() {
+            "ok" => SnapshotStatus::Ok,
+            "needs_auth" => SnapshotStatus::NeedsAuth,
+            _ => SnapshotStatus::Error,
+        };
+        let snapshot = Snapshot {
+            status,
+            last_success_unix: result.last_success_unix,
+            last_attempt_unix: time,
+            metrics: result.metrics.clone(),
+        };
+        coordination::save_schedule(root, p, id, schedule).map_err(|_| State::Failed)?;
+        match cache::write_snapshot_locked(self.store, root, self.config, p, id, snapshot) {
+            Ok(WriteOutcome::Written) => Ok(()),
+            Ok(WriteOutcome::ConfigChanged) => Err(State::Changed),
+            Err(_) => Err(State::Failed),
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests;

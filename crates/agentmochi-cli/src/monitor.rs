@@ -1,7 +1,9 @@
 //! 后台监控授权、查看与有界并发调度。
 //!
-//! 只有显式执行 `monitor enable` 并交互确认的已启用账号才会被后台读取或联网。
+//! 只有在设置或命令行显式授权的已启用账号才会被后台读取或联网。
 //! 授权文件与调度状态位于 %APPDATA% 私有目录，按服务与内部账号隔离。
+
+pub(crate) mod runtime;
 
 use agentmochi_adapters::{
     HttpTransport, Transport, TransportError, TransportRequest, TransportResponse,
@@ -49,7 +51,7 @@ pub enum MonitorError {
     Config(ConfigError),
     AccountNotFound,
     Disabled,
-    CodexUnsupported,
+    RuntimePathRequired,
     Unsupported,
     Cancelled,
     ConfigChanged,
@@ -63,8 +65,11 @@ impl fmt::Display for MonitorError {
             Self::Config(error) => write!(f, "{error}"),
             Self::AccountNotFound => write!(f, "找不到该账号"),
             Self::Disabled => write!(f, "账号未启用，未写入监控授权"),
-            Self::CodexUnsupported => {
-                write!(f, "Codex 仅支持单次查询，不启用后台监控")
+            Self::RuntimePathRequired => {
+                write!(
+                    f,
+                    "请在设置的连接与授权中确认本机程序和当前登录账号，再开启自动监控"
+                )
             }
             Self::Unsupported => {
                 write!(f, "该服务暂不支持后台监控，未写入监控授权")
@@ -92,13 +97,13 @@ impl From<std::io::Error> for MonitorError {
 }
 
 fn supported_provider(provider: Provider) -> bool {
-    key_plan(provider).is_some() || provider == Provider::ClaudeCode
+    key_plan(provider).is_some() || provider == Provider::ClaudeCode || runtime::supports(provider)
 }
 
 /// 交互确认前的说明：账号、固定目标、持久后台读取或联网范围。
 pub fn monitor_notice(account: &Account, config: &Config) -> Result<String, MonitorError> {
-    if account.provider == Provider::Codex {
-        return Err(MonitorError::CodexUnsupported);
+    if runtime::supports(account.provider) {
+        return Err(MonitorError::RuntimePathRequired);
     }
     if !supported_provider(account.provider) {
         return Err(MonitorError::Unsupported);
@@ -203,19 +208,28 @@ pub fn enable(
 
 /// 撤销授权。保留按账号持久化的 429 等待，避免重新授权绕过限流。
 pub fn disable(root: &Path, _store: &ConfigStore, id: u64) -> Result<String, MonitorError> {
-    if !coordination::auth_path(root).exists() {
+    let Some(_lock) = coordination::lock_monitor_if_exists(root)? else {
         return Ok(format!("账号 #{id} 未启用后台监控，无需撤销"));
-    }
-    let _lock = coordination::lock_monitor(root)?;
+    };
     let mut entries =
         coordination::load_authorizations_strict(root).ok_or(MonitorError::CorruptAuth)?;
     let before = entries.len();
+    let runtime_provider = entries
+        .iter()
+        .find(|a| a.account_id == id && runtime::supports(a.provider))
+        .map(|a| a.provider);
     // 按账号 ID 撤销所有旧服务记录，避免残留授权继续生效。
     entries.retain(|entry| entry.account_id != id);
     if entries.len() == before {
+        runtime::forget(root, id)?;
         return Ok(format!("账号 #{id} 未启用后台监控，无需撤销"));
     }
     coordination::save_authorizations(root, &entries)?;
+    runtime::forget(root, id)?;
+    drop(_lock);
+    if let Some(provider) = runtime_provider {
+        crate::activity::clear_account(root, provider, id, true);
+    }
     Ok(format!(
         "已撤销账号 #{id} 的后台监控授权，后续自动查询已停止"
     ))
@@ -522,9 +536,14 @@ fn due_accounts(root: &Path, config: &Config, now: &dyn Fn() -> i64) -> Vec<(Acc
         if let Some(mut schedule) = coordination::load_schedule(root, account.provider, account.id)
         {
             schedule.set_refresh_seconds(config.refresh_seconds);
-            if !schedule.is_due(now_unix) {
+            if !schedule.is_due(now_unix)
+                || (runtime::supports(account.provider) && schedule.generation != entry.generation)
+            {
                 continue;
             }
+        } else if runtime::supports(account.provider) {
+            // Missing runtime state requires fresh consent. Avoid a hot retry loop.
+            continue;
         }
         due.push((account.clone(), entry.generation));
     }
@@ -652,7 +671,9 @@ pub fn run_account_once<T: Transport + Sync>(
             status: "skipped".to_owned(),
         };
     }
-    let result = if account.provider == Provider::ClaudeCode {
+    let result = if runtime::supports(account.provider) {
+        runtime::poll(root, &store, &config, account, generation, now)
+    } else if account.provider == Provider::ClaudeCode {
         run_claude_background(root, &store, &config, account, generation, now)
     } else {
         query_key_account(KeyQueryContext {
@@ -906,13 +927,25 @@ impl MonitorService {
                             tasks.spawn_blocking(move || {
                                 if !task_stop.load(Ordering::SeqCst) {
                                     let now = || crate::quota::now_unix();
-                                    run_account_once(
+                                    let tick = run_account_once(
                                         &task_root,
                                         &account,
                                         generation,
                                         &now,
                                         task_transport.as_ref(),
                                     );
+                                    if task_stop.load(Ordering::SeqCst)
+                                        || tick.status == "skipped"
+                                        || (runtime::supports(account.provider)
+                                            && tick.status != "ok")
+                                        || coordination::generation_for(
+                                            &task_root,
+                                            account.provider,
+                                            account.id,
+                                        ) != Some(generation)
+                                    {
+                                        return account.id;
+                                    }
                                     let events = crate::risk::process_account_alert(
                                         &task_root, &account, true,
                                     );

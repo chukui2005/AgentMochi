@@ -96,16 +96,11 @@ fn ring_style(local: &LocalAccount, settings: &Settings, now: i64) -> RingStyle 
         LocalData::Snapshot(s) if local.account.provider == Provider::Codex => {
             for m in &s.metrics {
                 if let SafeMetric::Cli(CliMetric::Quota {
-                    duration_minutes,
-                    remaining_percent,
-                    expired,
-                    reset_at_unix,
-                    ..
+                    duration_minutes, ..
                 }) = m
-                    && *expired != Some(true)
-                    && reset_at_unix.is_none_or(|r| r > now)
+                    && let Some(Value::Percent(remaining)) = crate::summary::metric_value(m, now)
                 {
-                    windows.push((*duration_minutes, *remaining_percent));
+                    windows.push((*duration_minutes, Some(remaining)));
                 }
             }
         }
@@ -172,12 +167,11 @@ fn build_panel_internal(
         })
         .unwrap_or_default();
     let sprite_links = if let Some(cfg) = &config {
-        let expiry =
-            crate::summary::apply_session(root, &mut locals, now_unix, cfg.refresh_seconds);
+        crate::summary::apply_session(root, &mut locals, now_unix, cfg.refresh_seconds);
         if settings.privacy {
             Default::default()
         } else {
-            crate::sprites::links::collect(root, &locals, now_unix, cfg.refresh_seconds, expiry)
+            crate::sprites::links::collect(root, &locals, now_unix, cfg.refresh_seconds)
         }
     } else {
         Default::default()
@@ -343,13 +337,13 @@ fn refresh_guidance(provider: Provider, language: Language) -> String {
     match provider {
         Provider::Codex => localized(
             language,
-            "点击「连接与授权」，核对 Codex 登录和本机程序后查询一次。",
-            "Open Connections and verify the Codex sign-in and executable for a one-time check.",
+            "可在「连接与授权」中查询 Codex 用量或管理自动监控。",
+            "Open Connections to check Codex usage or manage automatic monitoring.",
         ),
         Provider::GithubCopilot => localized(
             language,
-            "点击「连接与授权」，核对 Copilot 登录并选择 copilot-runtime.exe。",
-            "Open Connections and verify the current Copilot sign-in and copilot-runtime.exe.",
+            "可在「连接与授权」中选择 copilot-runtime.exe，查询用量或管理自动监控。",
+            "Open Connections to select copilot-runtime.exe, check usage or manage automatic monitoring.",
         ),
         Provider::Cursor => localized(
             language,

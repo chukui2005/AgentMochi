@@ -316,7 +316,7 @@ fn build_metrics(
     };
     match &local.data {
         LocalData::Snapshot(snapshot) => {
-            for metric in &snapshot.metrics {
+            for metric in crate::summary::monitor_metrics(snapshot) {
                 match metric {
                     SafeMetric::Balance(BalanceMetric::Balance(amount)) => {
                         let currency = amount.currency.code();
@@ -530,9 +530,13 @@ fn build_metrics(
                             reasons: Vec::new(),
                         });
                     }
-                    SafeMetric::Cli(CliMetric::CodexCredits { balance, .. }) => {
-                        let Some(balance) = balance else {
-                            continue;
+                    SafeMetric::Cli(CliMetric::CodexCredits { .. }) => {
+                        let value = match crate::summary::metric_value(metric, now_unix) {
+                            Some(SummaryValue::Unlimited) => RiskValue::Unlimited,
+                            Some(SummaryValue::Amount { currency, amount }) => {
+                                RiskValue::Amount { currency, amount }
+                            }
+                            _ => continue,
                         };
                         metrics.push(MetricRiskView {
                             kind: MetricKind::Credits,
@@ -540,10 +544,7 @@ fn build_metrics(
                             period_key: "codex_credits".to_owned(),
                             label_zh: "Codex 积分".to_owned(),
                             label_en: "Codex credits".to_owned(),
-                            value: RiskValue::Amount {
-                                currency: String::new(),
-                                amount: *balance,
-                            },
+                            value,
                             reset_at_unix: None,
                             reset_text: None,
                             forecast: ForecastView::NotApplicable,
@@ -1408,7 +1409,7 @@ pub fn process_account_alert_at(
     };
     let settings = SettingsStore::new(root).load_or_default();
     let locals = local_accounts(root, &config, now);
-    let Some(local) = locals.iter().find(|local| local.account.id == account.id) else {
+    let Some(local) = locals.iter().find(|local| &local.account == account) else {
         return Vec::new();
     };
     let risks = assess_locals(root, &config, std::slice::from_ref(local), &settings, now);

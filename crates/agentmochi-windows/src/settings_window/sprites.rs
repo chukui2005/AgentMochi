@@ -229,10 +229,9 @@ impl Form {
     fn can_connect(&self, p: Pack) -> bool {
         !self.private
             && match p {
-                Pack::Claude | Pack::Kimi | Pack::DeepSeek => {
+                Pack::Claude | Pack::ChatGpt | Pack::Kimi | Pack::DeepSeek => {
                     self.links.0[p as usize].monitored_until <= self.now
                 }
-                Pack::ChatGpt => !self.links.active(p, self.now),
                 _ => false,
             }
     }
@@ -245,7 +244,6 @@ impl Form {
                 "Cursor · 暂无自动采集",
                 "Cursor · Preview only, no collection",
             ),
-            Pack::ChatGpt => t("Codex · 手动查询", "Codex · Manual checks"),
             _ if self.private => t("可用于预警与预览", "Alerts and preview"),
             _ if !link.configured => t("未连接，可预览", "Not connected · Preview available"),
             _ if !self.links.active(p, self.now) => t("等待读数", "Waiting for readings"),
@@ -277,6 +275,7 @@ impl Form {
         let status = self.usage(p, en);
         match p {
             Pack::Claude => format!("Claude Code · {status}"),
+            Pack::ChatGpt => format!("Codex · {status}"),
             Pack::Kimi => format!("{} · {status}", t("月之暗面 API", "Moonshot API")),
             Pack::DeepSeek => format!("DeepSeek API · {status}"),
             _ => status.into(),

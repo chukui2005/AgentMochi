@@ -1,5 +1,5 @@
-//! Only the settings process sees paths. The tray gets a bounded Codex reading
-//! or a wake-up, never an executable, command, API key or raw server response.
+//! The settings IPC channel only returns a bounded Codex reading or a wake-up.
+//! A runtime binding is saved locally by the connector after explicit approval.
 use agentmochi_core::model::{Account, Provider};
 use std::sync::Arc;
 
@@ -8,12 +8,16 @@ pub enum Job {
     Inspect,
     Test(Account, String),
     Enable(Account, u32),
+    EnableRuntime(Account, u32, String),
+    RefreshRuntime(Account, String),
     Disable(Account),
 }
 #[derive(Clone)]
 pub struct Entry {
     pub account: Account,
     pub monitoring: bool,
+    /// The approved executable for this account, never a PATH suggestion.
+    pub runtime_path: Option<String>,
     pub target: Option<String>,
     pub bridge: Option<String>,
 }
@@ -36,6 +40,8 @@ pub enum State {
     Disabled,
     Changed,
     InvalidPath,
+    RuntimeConflict,
+    RuntimeChanged,
     Unsupported,
     Auth,
     Waiting,
@@ -58,6 +64,14 @@ impl State {
             Self::InvalidPath => (
                 "请选择正确的本机可执行文件。",
                 "Check the local executable path.",
+            ),
+            Self::RuntimeConflict => (
+                "请先关闭此服务其他账号的监控。",
+                "Stop monitoring the other account for this service first.",
+            ),
+            Self::RuntimeChanged => (
+                "程序或登录已变更，请关闭监控后重新授权。",
+                "Program or sign-in changed. Stop monitoring and authorize again.",
             ),
             Self::Unsupported => ("当前服务仅支持本地记录。", "Local entry only."),
             Self::Auth => (

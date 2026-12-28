@@ -12,7 +12,7 @@ use agentmochi_core::{
 };
 use std::path::Path;
 
-fn expiration(l: &LocalAccount, now: i64, refresh: u32, session: i64) -> Option<i64> {
+fn expiration(l: &LocalAccount, now: i64, refresh: u32) -> Option<i64> {
     let obs = &l.observation;
     let at = obs.last_success_unix?;
     if !l.account.enabled
@@ -37,9 +37,8 @@ fn expiration(l: &LocalAccount, now: i64, refresh: u32, session: i64) -> Option<
                 .max()?
         }
         (Provider::Codex, LocalData::Snapshot(s)) => {
-            let last = s
-                .metrics
-                .iter()
+            let session = l.session_expires.unwrap_or(deadline);
+            let last = crate::summary::monitor_metrics(s)
                 .filter(|m| metric_value(m, now).is_some())
                 .filter_map(|m| match m {
                     SafeMetric::Cli(CliMetric::Quota { reset_at_unix, .. }) => {
@@ -64,13 +63,7 @@ fn expiration(l: &LocalAccount, now: i64, refresh: u32, session: i64) -> Option<
     (until > now).then_some(until)
 }
 
-pub(crate) fn collect(
-    root: &Path,
-    locals: &[LocalAccount],
-    now: i64,
-    refresh: u32,
-    session: i64,
-) -> Links {
+pub(crate) fn collect(root: &Path, locals: &[LocalAccount], now: i64, refresh: u32) -> Links {
     let mut links = Links::default();
     let mut monitors = None;
     for local in locals.iter().filter(|l| l.account.enabled) {
@@ -83,19 +76,22 @@ pub(crate) fn collect(
         }
         let link = &mut links.0[p as usize];
         link.configured = true;
-        let Some(until) = expiration(local, now, refresh, session) else {
+        let Some(until) = expiration(local, now, refresh) else {
             continue;
         };
-        link.multiple |= link.until > now;
-        link.until = link.until.max(until);
         // Read only the bounded local authorization flags, once and only when
         // a valid observation needs a monitoring label. No secret store access.
-        if provider != Provider::Codex
-            && monitors
-                .get_or_insert_with(|| load_authorizations(root))
-                .iter()
-                .any(|e| e.provider == provider && e.account_id == local.account.id)
-        {
+        let monitored = monitors
+            .get_or_insert_with(|| load_authorizations(root))
+            .iter()
+            .any(|e| e.provider == provider && e.account_id == local.account.id);
+        if provider == Provider::Codex && monitored == local.session_expires.is_some() {
+            // Grant or revocation raced the read. Wait for a consistent source.
+            continue;
+        }
+        link.multiple |= link.until > now;
+        link.until = link.until.max(until);
+        if monitored {
             link.monitored_until = link.monitored_until.max(until);
         }
     }
@@ -154,6 +150,7 @@ mod tests {
                 enabled: true,
             },
             data,
+            session_expires: None,
             observation: AccountObservation {
                 provider,
                 account_id: id,
@@ -172,7 +169,8 @@ mod tests {
             sample(Provider::ClaudeCode, 12),
             sample(Provider::Codex, 13),
         ];
-        let links = collect(root.path(), &locals, 510, 120, 550);
+        locals[2].session_expires = Some(550);
+        let links = collect(root.path(), &locals, 510, 120);
         assert_eq!(
             Pack::ALL
                 .into_iter()
@@ -183,7 +181,8 @@ mod tests {
         assert!(links.0[0].multiple);
         assert!(!links.active(Pack::ChatGpt, 550));
         assert!(!links.active(Pack::Claude, 650));
-        assert_eq!(collect(root.path(), &locals, 510, 120, 750).0[1].until, 610);
+        locals[2].session_expires = Some(750);
+        assert_eq!(collect(root.path(), &locals, 510, 120).0[1].until, 610);
         let wire = serde_json::to_string(&links).unwrap();
         for key in [
             "Private", "alias", "account", "balance", "42", "token", "path",
@@ -191,29 +190,60 @@ mod tests {
             assert!(!wire.contains(key));
         }
         locals[0].account.enabled = false;
-        let links = collect(root.path(), &locals, 510, 120, 0);
+        locals[2].session_expires = None;
+        let links = collect(root.path(), &locals, 510, 120);
         assert!(!links.0[0].multiple);
         assert!(links.active(Pack::Claude, 510));
         assert!(!links.active(Pack::ChatGpt, 510));
         locals[1].observation.state = DataState::AuthFailed;
-        assert!(!collect(root.path(), &locals, 510, 120, 0).active(Pack::Claude, 510));
+        assert!(!collect(root.path(), &locals, 510, 120).active(Pack::Claude, 510));
         assert!(root.path().read_dir().unwrap().next().is_none());
     }
+
+    #[test]
+    fn monitored_codex_and_another_accounts_manual_session_expire_independently() {
+        use crate::coordination::{Authorization, save_authorizations};
+        let root = tempfile::tempdir().unwrap();
+        let mut locals = [sample(Provider::Codex, 13), sample(Provider::Codex, 14)];
+        locals[1].session_expires = Some(550);
+        save_authorizations(
+            root.path(),
+            &[Authorization {
+                provider: Provider::Codex,
+                account_id: 13,
+                generation: 1,
+            }],
+        )
+        .unwrap();
+        let links = collect(root.path(), &locals, 510, 120);
+        let link = &links.0[Pack::ChatGpt as usize];
+        assert!(link.multiple);
+        assert_eq!(link.monitored_until, 610);
+        assert_eq!(link.until, 610);
+
+        save_authorizations(root.path(), &[]).unwrap();
+        let links = collect(root.path(), &locals, 510, 120);
+        let link = &links.0[Pack::ChatGpt as usize];
+        assert!(!link.multiple);
+        assert_eq!(link.monitored_until, 0);
+        assert_eq!(link.until, 550);
+    }
+
     #[test]
     fn disabled_expired_waiting_detected_only_and_unmapped_never_count() {
         let root = tempfile::tempdir().unwrap();
         let mut locals = Provider::ALL.map(|p| sample(p, 1));
         locals[0].data = LocalData::None;
         locals[1].account.enabled = false;
-        let links = collect(root.path(), &locals, 550, 100, 600);
+        let links = collect(root.path(), &locals, 550, 100);
         assert!(!Pack::ALL.into_iter().any(|p| links.active(p, 550)));
         let mut c = sample(Provider::ClaudeCode, 2);
-        assert_eq!(expiration(&c, 601, 50, 0), None);
-        assert_eq!(expiration(&c, 499, 50, 0), None);
+        assert_eq!(expiration(&c, 601, 50), None);
+        assert_eq!(expiration(&c, 499, 50), None);
         c.observation.state = DataState::Stale;
-        assert_eq!(expiration(&c, 501, 50, 0), None);
+        assert_eq!(expiration(&c, 501, 50), None);
         c.observation.state = DataState::Ok;
         c.observation.values.clear();
-        assert_eq!(expiration(&c, 501, 50, 0), None);
+        assert_eq!(expiration(&c, 501, 50), None);
     }
 }

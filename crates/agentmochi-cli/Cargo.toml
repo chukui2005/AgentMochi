@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 crc32fast = "1"
+ring = "0.17"
 image = { version = "0.25.10", default-features = false, features = ["png", "webp"] }
 agentmochi-ui = { path = "../agentmochi-ui" }
 agentmochi-adapters = { path = "../agentmochi-adapters" }

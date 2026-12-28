@@ -1,4 +1,4 @@
-//! 余额与 GLM 快照缓存：按账号与服务隔离，只存类型化安全字段。
+//! 快照按账号与服务隔离，只存类型化安全字段。
 //!
 //! 调用方在确认后获取账号锁，并在同一把锁内完成配置校验、解密请求与原子写回；
 //! 本模块的 `write_snapshot_locked` 不再加锁，避免嵌套锁。写入前复查配置未变；
@@ -99,6 +99,14 @@ fn lock_path(root: &Path, provider: Provider, account_id: u64) -> PathBuf {
     snapshot_dir(root, provider).join(format!("{account_id}.lock"))
 }
 
+/// 撤销监控时只清理指定 Codex 的自动快照，保留调用方正持有的账号锁。
+pub(crate) fn clear_codex_snapshot(root: &Path, account_id: u64) -> io::Result<()> {
+    match fs::remove_file(snapshot_path(root, Provider::Codex, account_id)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 /// 删除指定账号的快照与账号锁文件；其他账号不受影响。
 pub fn remove_account_cache(root: &Path, provider: Provider, account_id: u64) -> io::Result<()> {
     for path in [
@@ -120,6 +128,27 @@ fn read_bounded(file: &mut File) -> Option<Vec<u8>> {
         .read_to_end(&mut bytes)
         .ok()?;
     (bytes.len() <= MAX_SNAPSHOT_BYTES).then_some(bytes)
+}
+
+// An unsuccessful Copilot enrollment must not replace a prior one-off snapshot.
+// Caller holds the account lock until the grant is committed or rolled back.
+pub(crate) fn backup_copilot_snapshot(
+    root: &Path,
+    id: u64,
+) -> io::Result<impl FnOnce() -> io::Result<()> + use<>> {
+    let path = snapshot_path(root, Provider::GithubCopilot, id);
+    let previous = match File::open(&path) {
+        Ok(mut file) => Some(read_bounded(&mut file).ok_or(io::ErrorKind::InvalidData)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    Ok(move || match previous {
+        Some(bytes) => atomic_write(&path, &bytes),
+        None => match fs::remove_file(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        },
+    })
 }
 
 fn valid_limit_id(raw: &str) -> bool {
@@ -198,7 +227,7 @@ fn valid_reset(value: &str) -> bool {
     safe_reset(value).as_deref() == Some(value)
 }
 
-/// 缓存只接受四家 Key 服务与 Claude 本地样本的指标类型，拒绝跨服务混入。
+/// 按服务限定快照和协调标记的指标类型，拒绝跨服务混入。
 fn provider_accepts(provider: Provider, metrics: &[SafeMetric]) -> bool {
     match provider {
         Provider::Deepseek | Provider::Kimi => metrics
@@ -217,6 +246,9 @@ fn provider_accepts(provider: Provider, metrics: &[SafeMetric]) -> bool {
         Provider::ClaudeCode => metrics
             .iter()
             .all(|metric| matches!(metric, SafeMetric::Cli(CliMetric::Quota { .. }))),
+        Provider::Codex => metrics
+            .iter()
+            .all(|metric| matches!(metric, SafeMetric::Cli(_))),
         _ => false,
     }
 }
@@ -255,6 +287,11 @@ fn validate_parts(
 /// 读取指定账号与服务的快照。文件缺失、损坏、跨服务、空成功或字段异常时返回 None。
 pub fn read_snapshot(root: &Path, provider: Provider, account_id: u64) -> Option<Snapshot> {
     let mut file = File::open(snapshot_path(root, provider, account_id)).ok()?;
+    // Codex 手动查询只在托盘内存中展示。撤销监控或授权文件损坏后，
+    // 即便磁盘上仍残留自动监控快照，也不能再读取它。
+    if provider == Provider::Codex {
+        crate::coordination::generation_for(root, provider, account_id)?;
+    }
     let bytes = read_bounded(&mut file)?;
     let stored: SnapshotFile = serde_json::from_slice(&bytes).ok()?;
     if stored.schema_version != SNAPSHOT_SCHEMA_VERSION

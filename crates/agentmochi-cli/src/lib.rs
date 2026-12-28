@@ -20,6 +20,7 @@ pub mod refresh;
 pub mod relays;
 pub mod report;
 pub mod risk;
+mod runtime_reading;
 pub mod settings;
 pub mod sprites;
 pub mod statistics;

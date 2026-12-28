@@ -62,9 +62,9 @@ fn metric(m: &SafeMetric) -> Series {
             limit_id,
             duration_minutes,
             remaining_percent,
+            used_percent,
             reset_at_unix,
             expired,
-            ..
         }) => {
             let label = match duration_minutes {
                 Some(10080) => "7 d".into(),
@@ -79,20 +79,32 @@ fn metric(m: &SafeMetric) -> Series {
                 if *expired == Some(true) {
                     None
                 } else {
-                    *remaining_percent
+                    remaining_percent
+                        .or_else(|| used_percent.and_then(|v| Decimal::ONE_HUNDRED.checked_sub(v)))
                 },
                 *reset_at_unix,
             )
         }
         SafeMetric::Cli(CliMetric::CodexCredits {
-            limit_id, balance, ..
-        }) => make(
-            format!("credits/{limit_id}"),
-            "Credits".into(),
-            "",
-            *balance,
-            None,
-        ),
+            limit_id,
+            balance,
+            state,
+            unlimited,
+            ..
+        }) => {
+            let unlimited =
+                *state == agentmochi_adapters::CreditsState::Unlimited || *unlimited == Some(true);
+            Series {
+                unlimited,
+                ..make(
+                    format!("credits/{limit_id}"),
+                    "Credits".into(),
+                    "",
+                    if unlimited { None } else { *balance },
+                    None,
+                )
+            }
+        }
         SafeMetric::Balance(b) => {
             let (kind, currency, value, used) = match b {
                 BalanceMetric::Balance(v) => ("Balance", v.currency, v.available, None),

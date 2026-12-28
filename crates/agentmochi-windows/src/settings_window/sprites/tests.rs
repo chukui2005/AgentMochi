@@ -72,8 +72,16 @@ fn preview_only_codex_and_monitoring_messages_do_not_imply_authorization() {
         assert!(!f.can_connect(p));
         assert!(f.usage(p, true).contains("Preview only"));
     }
-    assert_eq!(f.usage(Pack::ChatGpt, true), "Codex · Manual checks");
-    assert_eq!(f.usage(Pack::ChatGpt, false), "Codex · 手动查询");
+    assert_eq!(
+        f.description(Pack::ChatGpt, false),
+        "Codex · 未连接，可预览"
+    );
+    f.links.0[Pack::ChatGpt as usize] = active();
+    assert!(f.can_connect(Pack::ChatGpt));
+    assert_eq!(f.description(Pack::ChatGpt, true), "Codex · Monitoring off");
+    f.links.0[Pack::ChatGpt as usize].monitored_until = f.now + 300;
+    assert!(!f.can_connect(Pack::ChatGpt));
+    assert_eq!(f.description(Pack::ChatGpt, false), "Codex · 已开启监控");
     assert!(f.usage(Pack::Claude, false).contains("未连接"));
     f.links.0[0] = active();
     assert_eq!(f.usage(Pack::Claude, false), "未开启监控");
@@ -81,6 +89,11 @@ fn preview_only_codex_and_monitoring_messages_do_not_imply_authorization() {
     assert!(!f.can_connect(Pack::Claude));
     assert_eq!(f.usage(Pack::Claude, false), "已开启监控");
     f.privacy(true);
+    assert!(!f.can_connect(Pack::ChatGpt));
+    assert_eq!(
+        f.description(Pack::ChatGpt, true),
+        "Codex · Alerts and preview"
+    );
     assert!(!f.can_connect(Pack::Kimi));
     assert_eq!(f.usage(Pack::Claude, false), "可用于预警与预览");
 }
@@ -316,6 +329,7 @@ fn pages_render_from_offline_data_in_both_languages() {
                     draft.form.character_enabled = true;
                     f.links.0[0] = active();
                     f.links.0[1] = active();
+                    f.links.0[1].monitored_until = f.links.0[1].until;
                     f.jobs.local[1] = Local {
                         state: State::Installed,
                         bytes: Pack::ChatGpt.info().bytes,
