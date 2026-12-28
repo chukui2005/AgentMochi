@@ -80,4 +80,4 @@ For automatic alerts, enable monitoring for the account, turn on **Show sprites 
 
 Usage history stays on your PC. Before sharing your screen, enable [privacy mode](docs/getting-started.md#share-your-screen-safely) in **Settings → General** to hide account names and amounts on the dashboard and in new alerts.
 
-[User guide](docs/getting-started.md) · [Report a problem](https://github.com/chukui2005/AgentMochi/issues) · [Apache-2.0 license](LICENSE) · [Third-party notices](docs/licenses.md)
+[User guide](docs/getting-started.md) · [Report a problem](https://github.com/chukui2005/AgentMochi/issues) · [Contributing](CONTRIBUTING.md#english-quick-start) · [Apache-2.0 license](LICENSE) · [Third-party notices](docs/licenses.md)

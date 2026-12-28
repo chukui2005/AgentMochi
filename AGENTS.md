@@ -1,5 +1,7 @@
 # 开发约定
 
+遵循[贡献指南](CONTRIBUTING.md)。所有改动在独立分支或工作树完成，通过 PR 合入主分支。合并前检查最新差异及 Windows 工作流的 `check` 和 `package` 两项结果。普通 PR 保留现有版本号，发布另行授权。
+
 协作按 [开发与交接规范](docs/agent/collaboration.md) 进行。DSH 负责被派发的实现、测试和修复，Codex 负责 OpenSpec、独立审查、验收和版本管理。以当前明确派发的工作范围为准。
 
 Windows 上 DSH 交接前用 pwsh 直接执行 `& .\scripts\Test-DshWorkspace.ps1 -Release`，使用独立构建目录。报告失败时提供命令与首个错误。Codex 在常规 target 目录独立复验。
