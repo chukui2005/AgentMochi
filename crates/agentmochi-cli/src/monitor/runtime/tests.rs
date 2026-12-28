@@ -243,3 +243,27 @@ fn unsuccessful_enrollment_never_grants_and_rate_limit_survives_revoke() {
         );
     });
 }
+
+#[test]
+fn windows_short_folder_names_match_only_the_same_program() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("A long local folder");
+    fs::create_dir(&dir).unwrap();
+    let exe = dir.join("codex.exe");
+    fs::write(&exe, b"demo").unwrap();
+    let source: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut dest = vec![0u16; 32768];
+    // SAFETY: NUL-terminated input, nonoverlapping output and its exact capacity.
+    let count = unsafe { GetShortPathNameW(source.as_ptr(), dest.as_mut_ptr(), dest.len() as u32) };
+    assert!((1..dest.len() as u32).contains(&count));
+    let short =
+        PathBuf::from(String::from_utf16(&dest[..count as usize]).unwrap()).join("codex.exe");
+    let raw = short.to_str().unwrap();
+    assert!(inspect_executable(Provider::Codex, raw).is_some());
+    assert!(!same_local_path(
+        raw,
+        dir.join("other.exe").to_str().unwrap()
+    ));
+}

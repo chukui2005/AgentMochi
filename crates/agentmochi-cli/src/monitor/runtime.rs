@@ -87,6 +87,37 @@ pub(super) fn forget(root: &Path, id: u64) -> io::Result<()> {
     cache::clear_codex_snapshot(root, id)
 }
 
+// Windows can report a short path for TEMP and installed programs. Expanding
+// 8.3 names is lexical: it does not follow a junction like canonicalize does.
+// Keep the final comparison so redirection cannot change the approved target.
+fn same_local_path(raw: &str, resolved: &str) -> bool {
+    let native = raw.replace('/', "\\");
+    if native.eq_ignore_ascii_case(resolved) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+        let source: Vec<u16> = native.encode_utf16().chain([0]).collect();
+        // SAFETY: source is NUL-terminated, the first call queries the buffer
+        // length in UTF-16 units, and the second call receives that capacity.
+        let size = unsafe { GetLongPathNameW(source.as_ptr(), std::ptr::null_mut(), 0) };
+        if !(1..=32768).contains(&size) {
+            return false;
+        }
+        let mut long = vec![0u16; size as usize];
+        let count = unsafe { GetLongPathNameW(source.as_ptr(), long.as_mut_ptr(), size) };
+        count > 0
+            && count < size
+            && String::from_utf16(&long[..count as usize])
+                .is_ok_and(|expanded| expanded.eq_ignore_ascii_case(resolved))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 // Pin the bytes the user approved, not a command name or a search path.
 // Hold a read-only sharing handle through the process launch and query.
 fn inspect_executable(provider: Provider, raw: &str) -> Option<(File, [u8; 32])> {
@@ -110,7 +141,7 @@ fn inspect_executable(provider: Provider, raw: &str) -> Option<(File, [u8; 32])>
     let resolved = resolved.to_str()?;
     let local = resolved.strip_prefix(r"\\?\").unwrap_or(resolved);
     if !crate::connections::local_path(Path::new(local))
-        || !local.eq_ignore_ascii_case(&raw.replace('/', "\\"))
+        || !same_local_path(raw, local)
         || !file.metadata().ok()?.is_file()
     {
         return None;
