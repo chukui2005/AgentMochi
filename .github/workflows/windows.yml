@@ -11,5 +11,6 @@ jobs:
       - run: cargo +stable fmt --all -- --check
       - run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo +stable test --workspace --locked
+      - run: cargo +stable test --locked -p agentmochi-windows --features text-marks --lib icon::tests
       - run: cargo +stable build --release --workspace --locked
       - run: .\target\release\agentmochi.exe --version

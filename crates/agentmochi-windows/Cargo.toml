@@ -7,7 +7,7 @@ publish.workspace = true
 description = "Windows 原生桌面集成"
 
 [features]
-# Omit third-party masks when packaging builds for distribution.
+# Opt in to initials for builds without provider graphics.
 text-marks = []
 
 [dependencies]

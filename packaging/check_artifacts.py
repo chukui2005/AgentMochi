@@ -9,7 +9,7 @@ import tempfile
 import zipfile
 
 import yaml
-from build_release import NAME, REPO, TAG, VERSION, checksum, run, sprite_files
+from build_release import NAME, REPO, TAG, VERSION, checksum, run, sprite_files, verify_provider_icons
 import sign_release
 
 
@@ -39,6 +39,7 @@ def check(folder, trusted, previous):
             files.extend(p.name for p in packs)
         require((folder / 'SHA256SUMS').read_text('ascii') == ''.join(
             f'{checksum(folder / name)}  {name}\n' for name in files), 'checksum list')
+        verify_provider_icons(trusted)
         sign_release.verify(folder, VERSION)
         execute(trusted, 'update', 'verify', folder)
         with zipfile.ZipFile(folder / portable) as z:

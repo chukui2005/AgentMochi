@@ -196,7 +196,7 @@ impl Form {
                             u.add_space(4.);
                             u.label(
                                 RichText::new(if is_codex {
-                                    tr("仅启动一次 Codex app-server，额度只保留在内存中。", "Run Codex app-server once. Readings stay in memory.")
+                                    tr("可重复手动查询，每次需确认。读数仅保存在内存中。", "Check again anytime. Confirm each check. Readings stay in memory.")
                                 } else {
                                     tr("通过 Copilot SDK 读取当前额度，保存用量快照。", "Read quota via the Copilot SDK and save a usage snapshot.")
                                 })

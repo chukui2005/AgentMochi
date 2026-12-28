@@ -72,7 +72,8 @@ fn preview_only_codex_and_monitoring_messages_do_not_imply_authorization() {
         assert!(!f.can_connect(p));
         assert!(f.usage(p, true).contains("Preview only"));
     }
-    assert_eq!(f.usage(Pack::ChatGpt, true), "Codex · One-time checks only");
+    assert_eq!(f.usage(Pack::ChatGpt, true), "Codex · Manual checks");
+    assert_eq!(f.usage(Pack::ChatGpt, false), "Codex · 手动查询");
     assert!(f.usage(Pack::Claude, false).contains("未连接"));
     f.links.0[0] = active();
     assert_eq!(f.usage(Pack::Claude, false), "未开启监控");

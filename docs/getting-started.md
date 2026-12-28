@@ -25,7 +25,7 @@ To change the language, open **设置 → 通用** (Settings → General), selec
   <img src="releases/sprites-en.png" width="720" alt="Sprite settings showing recommendations, installs and previews with sample data." />
 </p>
 
-**What triggers an alert?** For monitored Claude Code, DeepSeek and Kimi accounts, check **Show sprites on alerts** and save. The first reading sets a baseline. The sprite appears when risk crosses a threshold or escalates. Full screen, mute and Do Not Disturb suppress alerts. Codex maps to ChatGPT for one-time checks. Grok, Gemini, Doubao and Qwen currently support manual previews.
+**What triggers an alert?** For monitored Claude Code, DeepSeek and Kimi accounts, check **Show sprites on alerts** and save. The first reading sets a baseline. The sprite appears when risk crosses a threshold or escalates. Full screen, mute and Do Not Disturb suppress alerts. Codex supports repeated manual checks and ChatGPT sprite previews. It has no automatic alerts. Grok, Gemini, Doubao and Qwen currently support manual previews.
 
 Suggestions use valid local readings and disappear in privacy mode. Only an install, repair or retry requests a pack from GitHub. Its filename identifies the sprite. After an interruption, use **Retry failed** to keep completed packs. [See all eight packs and sizes](releases/v0.0.21.md).
 
@@ -41,7 +41,7 @@ Start with **Add account**. Choose the service, give the account a local name an
 | --- | --- |
 | **DeepSeek, Kimi, GLM, OpenRouter** | Supply the API key when adding the account. Verify the URL in Connections, then select **Authorize test**. Kimi reads Moonshot API balances. GLM reads the China personal Coding Plan. OpenRouter defaults to the key limit. A [separate CLI request](balance.md) can read account credits if permitted. |
 | **Claude Code** | Select **Copy bridge JSON** and merge it into Claude Code's `settings.json`. Preserve any existing `statusLine` command with a [wrapper](quota.md). The bridge is silent. After Claude Code sends a rate-limit sample, select **Authorize test** to read it. |
-| **OpenAI Codex** | Sign in to Codex first. Verify the full path to `codex.exe` or choose **Browse…**. Select **Authorize test**, confirm the current sign-in belongs to this local account, then **Confirm and run once**. Readings expire and are cleared on exit. |
+| **OpenAI Codex** | Sign in to Codex first. Verify the full path to `codex.exe` or choose **Browse…**. Select **Authorize test**, confirm the current sign-in belongs to this local account, then **Confirm and run once**. Repeat whenever needed. Each check requires approval. Readings stay in memory for twice the refresh interval (six minutes by default) or until exit. Refreshing the dashboard does not query Codex. |
 | **GitHub Copilot** | Use an installed, signed-in, compatible `copilot-runtime.exe`. Check its path and identity as above. A successful one-time SDK request saves a local usage snapshot. The runtime is supplied separately. |
 | **Cursor, SiliconFlow China** | You can organize accounts locally. These entries currently have no live quota source. |
 

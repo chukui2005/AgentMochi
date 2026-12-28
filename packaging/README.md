@@ -9,26 +9,26 @@
 ```powershell
 python -m pip install -r packaging/requirements.txt
 cargo fmt --all -- --check
-cargo test --locked --workspace --features agentmochi-windows/text-marks
-cargo clippy --locked --workspace --all-targets --features agentmochi-windows/text-marks -- -D warnings
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
 $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/user" + [char]31 + "--remap-path-prefix=$($PWD.Path)=/src"
-cargo build --locked --workspace --release --features agentmochi-windows/text-marks
+cargo build --locked --workspace --release
 $icon = Get-ChildItem 'target/release/build/agentmochi-cli-*/out/mochi.ico' |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
 $nsis = (Get-Command makensis.exe).Source
 $binary = 'target/release/agentmochi.exe'
-$previous = 'target/releases/v0.0.20/agentmochi.exe'
-$folder = 'target/releases/v0.0.21'
+$previous = 'target/releases/v0.0.21/agentmochi.exe'
+$folder = 'target/releases/v0.0.22'
 python -B packaging/build_release.py --folder $folder --binary $binary --makensis $nsis --icon $icon --qa --baseline $previous
 ```
 
-如设置了 `CARGO_TARGET_DIR`，请相应调整示例路径。主程序仅内置可分发的文字标记、占位素材和小头像。不要把本机的用户配置、密钥、授权记录、外部自定义皮肤或未核准资产放进发布目录。图标和 EXE 版本资源由 Rust 构建脚本生成。
+如设置了 `CARGO_TARGET_DIR`，请相应调整示例路径。从可信的上一版便携包解压旧程序到 $previous。v0.0.22 起，公开包采用默认构建。打包前检查九张图标及 --icon-license 输出，拒绝 text-marks 纯文字版。不要把本机的用户配置、密钥、授权记录、外部自定义皮肤或未核准资产放进发布目录。图标和 EXE 版本资源由 Rust 构建脚本生成。
 
 ## 可选动画成品
 
 v0.0.21 的发布者在打包命令中增加 `--sign --sprite-packs <已批准成品目录>`。使用可信的源码和空的输出目录。该目录应含 `claude_code.pack`、`codex.pack`、`deepseek.pack`、`kimi.pack`、`grok.pack`、`gemini.pack`、`doubao.pack`、`qwen.pack`。每套独立上传。完整成品不写入应用包、更新清单或 Git。
 
-`cargo run --offline --locked -p agentmochi-cli --features agentmochi-windows/text-marks --example sprite-catalog -- <成品目录>` 在临时目录按客户端下发流程逐套核验。首次离线使用前先准备好依赖。附加第二个输出目录参数可重建 72 × 72 像素的小头像。打包与 `check_artifacts.py` 复用该程序检查八个动画包的固定长度、SHA-256、解码和帧数。发布级检查需要完整的八套成品。仅从源码编译或运行工作区测试无需下载它们。
+`cargo run --offline --locked -p agentmochi-cli --example sprite-catalog -- <成品目录>` 在临时目录按客户端下发流程逐套核验。首次离线使用前先准备好依赖。附加第二个输出目录参数可重建 72 × 72 像素的小头像。打包与 `check_artifacts.py` 复用该程序检查八个动画包的固定长度、SHA-256、解码和帧数。只在发布动画包时需要完整的八套成品。v0.0.22 沿用 v0.0.21 的固定动画目录，只发布六项客户端附件。仅从源码编译或运行工作区测试无需下载它们。
 
 ## 身份与校验
 

@@ -32,6 +32,7 @@ use std::{
 const USAGE: &str = "AgentMochi • Windows
   agentmochi                 打开仪表盘并启动托盘
   agentmochi --version
+  agentmochi --icon-license
   agentmochi skin apply <服务> <skin.json> | skin reset <服务>
   agentmochi update check | update verify <directory>
   agentmochi update download <version> <portable|installer>
@@ -132,6 +133,13 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         }
         ["--help"] | ["-h"] => {
             println!("{USAGE}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        ["--icon-license"] => {
+            print!(
+                "{}",
+                include_str!("../../agentmochi-windows/src/marks/LICENSE")
+            );
             return Ok(ExitCode::SUCCESS);
         }
         ["--version"] => {

@@ -101,7 +101,7 @@ def sprite_files(source):
                 or not path.is_file() or not 0 < path.stat().st_size <= 32 * 1024 * 1024):
             raise ValueError('Invalid sprite asset')
     cmd = ['cargo', 'run', '--offline', '--locked', '--quiet', '-p', 'agentmochi-cli',
-           '--features', 'agentmochi-windows/text-marks', '--example', 'sprite-catalog',
+           '--example', 'sprite-catalog',
            '--', source.resolve(strict=True)]
     rows = sp.run(cmd, cwd=ROOT, check=True, stdout=sp.PIPE,
                   creationflags=sp.CREATE_NO_WINDOW).stdout.decode('ascii').splitlines()
@@ -112,6 +112,18 @@ def sprite_files(source):
     return paths
 
 
+def verify_provider_icons(binary):
+    """Reject an initials-only or incomplete client before signing a public build."""
+    directory = ROOT / 'crates/agentmochi-windows/src/marks'
+    image = binary.read_bytes()
+    masks = {file.read_bytes() for file in directory.glob('*.alpha')}
+    if len(masks) != 9 or any(len(mask) != 96 * 96 or mask not in image for mask in masks):
+        raise ValueError('Expected nine embedded provider icons. Rebuild without text-marks.')
+    license_text = (directory / 'LICENSE').read_text('utf8')
+    if run(binary, '--icon-license').decode('utf8').replace('\r\n', '\n') != license_text:
+        raise ValueError('Missing Lobe Icons license')
+
+
 def build(args):
     folder = args.folder.resolve()
     folder.mkdir(parents=True, exist_ok=True)
@@ -120,6 +132,7 @@ def build(args):
     binary = (args.binary or folder / 'agentmochi.exe').resolve(strict=True)
     if run(binary, '--version').strip() != f'AgentMochi {VERSION}'.encode():
         raise ValueError('Executable version does not match the workspace')
+    verify_provider_icons(binary)
     notes = ROOT / 'docs' / 'releases' / (TAG + '.md')
     with tempfile.TemporaryDirectory(dir=folder, prefix='package-') as tmp:
         tmp = Path(tmp)
