@@ -19,7 +19,8 @@ TAG = 'v' + VERSION
 NAME = f'AgentMochi-{TAG}-windows-x64'
 REPO = 'https://github.com/chukui2005/AgentMochi'
 RELEASE = f'{REPO}/releases/tag/{TAG}'
-ID = 'chukui2005.AgentMochi.Preview'
+STABLE = 'stable' in sign_release.channels(VERSION)
+ID = 'chukui2005.AgentMochi' if STABLE else 'chukui2005.AgentMochi.Preview'
 SCHEMA = '1.10.0'
 
 
@@ -86,8 +87,8 @@ def manifest(directory, installer, *, native=True):
                                        ProductCode='AgentMochi')],
           Installers=[dict(Architecture='x64', InstallerUrl=url, InstallerSha256=digest)])
     for locale, kind, summary in [
-        ('en-US', 'defaultLocale', 'Windows taskbar monitor for AI usage, balances and reset times. Development pre-release.'),
-        ('zh-CN', 'locale', '在 Windows 任务栏查看 AI 用量、余额和重置时间。开发预发布。'),
+        ('en-US', 'defaultLocale', 'Windows taskbar monitor for AI usage, balances and reset times.'),
+        ('zh-CN', 'locale', '在 Windows 任务栏查看 AI 用量、余额和重置时间。'),
     ]:
         write('.locale.' + locale, kind, PackageLocale=locale, Publisher='chukui2005',
               PublisherUrl='https://github.com/chukui2005', PackageName='AgentMochi',
@@ -165,7 +166,7 @@ def build(args):
         if args.sign:
             sign_release.sign(tmp, VERSION)
             run(binary, 'update', 'verify', tmp)
-            files.extend([tmp / 'update.json', tmp / 'update.sig'])
+            files.extend(tmp / name for name in sign_release.metadata(VERSION))
         files.append(winget)
         if args.sprite_packs:
             # Copy by allowlist only. Full packs never enter the installer,

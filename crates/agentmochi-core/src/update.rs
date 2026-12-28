@@ -158,8 +158,14 @@ impl Signed {
             .verify(self.payload.as_bytes(), &self.signature)
             .map_err(|_| Issue::Signature)?;
         let data: Manifest = serde_json::from_str(&self.payload).map_err(|_| Issue::Manifest)?;
-        version(&data.version)?;
-        if data.schema != 1 || data.platform != "windows-x64" || data.channel != "development" {
+        // Old, signed Beta cache entries can still be read. They are all below
+        // CURRENT, so cannot be selected or offered by the stable client.
+        let channel = if version(&data.version)? < [0, 1, 0] {
+            "development"
+        } else {
+            "stable"
+        };
+        if data.schema != 1 || data.platform != "windows-x64" || data.channel != channel {
             return Err(Issue::Manifest);
         }
         for item in [&data.installer, &data.portable] {
@@ -284,11 +290,17 @@ fn read_small(path: &Path, limit: u64) -> Result<Vec<u8>> {
 }
 /// Explicit offline verification. No download or execution.
 pub fn verify_directory(dir: &Path) -> Result<String> {
+    let has_stable = |file: &str| dir.join(file).try_exists().map_err(|_| Issue::Storage);
+    let stable = has_stable("stable.json")? || has_stable("stable.sig")?;
+    let stem = if stable { "stable" } else { "update" };
     let package = Signed::new(
-        read_small(&dir.join("update.json"), MANIFEST_LIMIT)?,
-        read_small(&dir.join("update.sig"), 64)?,
+        read_small(&dir.join(format!("{stem}.json")), MANIFEST_LIMIT)?,
+        read_small(&dir.join(format!("{stem}.sig")), 64)?,
     )?
     .verified()?;
+    if stable != (package.0.channel == "stable") {
+        return Err(Issue::Manifest);
+    }
     for kind in Artifact::BOTH {
         package.verify_file(
             kind,

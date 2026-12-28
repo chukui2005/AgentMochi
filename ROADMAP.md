@@ -37,14 +37,13 @@
 | [v0.0.29](docs/releases/v0.0.29.md) | [九家接入核验](docs/providers.md)、密钥更新、失败提示和暂停恢复 | [专项任务](openspec/changes/archive/2026-12-28-clarify-provider-access/tasks.md) · [验收记录](docs/reviews/v0.0.29.md) · 11.2 |
 | [v0.0.30](docs/releases/v0.0.30.md) | 后台驻留对照、面板与精灵回收、隐私切换和凭据隔离 | [专项任务](openspec/changes/archive/2026-12-28-stabilize-resident-runtime/tasks.md) · [验收记录](docs/reviews/v0.0.30.md) · 11.3 |
 | [v0.0.31](docs/releases/v0.0.31.md) | Windows CI、Beta 交付检查与[历史变更归档](docs/reviews/v0.0.31-archive.md) | [专项任务](openspec/changes/verify-release-pipeline/tasks.md) · [验收记录](docs/reviews/v0.0.31.md) · 11.4 |
-| v0.1.0 Beta | 联合验收，冻结配置与 CLI JSON 契约，验证旧版迁移 | 8.1–8.3 |
-| v0.1.0 稳定版 | 真实服务覆盖和核心验收全部通过后单独评审 | [发布判断](docs/acceptance.md) |
+| [v0.1.0 正式版](docs/releases/v0.1.0.md) | Windows x64、稳定更新、配置与 CLI JSON 契约、Beta 迁移和回退 | [交付进度](openspec/changes/release-windows-stable/tasks.md) · [实测记录](docs/reviews/v0.1.0.md) |
 
 ## 近期安排
 
-v0.0.25–v0.0.31 已生成本地构建，尚未公开。v0.0.27 已完成 Windows 11 本机隔离验证，独立干净系统验收待补。v0.0.28 起按 [MVP 第 11 组](openspec/changes/add-agentmochi-windows-mvp/tasks.md)推进，跨屏 DPI 暂缓，系统实测限 Windows 11。
+v0.0.25–v0.0.31 为本地里程碑，累计改动合入 v0.1.0。v0.0.27 已完成 Windows 11 本机隔离验证，独立干净系统验收待补。v0.0.28 起按 [MVP 第 11 组](openspec/changes/add-agentmochi-windows-mvp/tasks.md)推进，跨屏 DPI 暂缓，系统实测限 Windows 11。
 
-v0.0.29 复核九家接入。Codex 与 DeepSeek 沿用 v0.0.24 实测结果，五家仅有离线验证，两家来源受阻。实测累计 2/9，维持原门槛。v0.0.30 在 Windows 11 单屏完成同机驻留对照、隐私与资源回收复审。v0.0.31 完成本地 CI 与签名预发布演练，归档 11 个已验收变更。下一步进入 v0.1.0 Beta 联合验收，核对旧版迁移、配置和 CLI JSON 契约，保留环境缺口与发布授权边界。v0.1.0 Beta 用于开发验证，覆盖预览与稳定版仍需分别满足下列要求。
+v0.0.29 复核九家接入。Codex 与 DeepSeek 沿用 v0.0.24 实测结果，五家仅有离线验证，两家来源受阻。实测累计 2/9，维持原门槛。v0.0.30 在 Windows 11 单屏完成同机驻留对照、隐私与资源回收复审。v0.0.31 完成本地 CI 与签名预发布演练，归档 11 个已验收变更。v0.1.0 直接进入正式版。后续由有条件的参与者按服务补充对账记录，跨屏与干净系统继续独立跟踪。
 
 ## 验收边界
 
@@ -54,4 +53,4 @@ v0.0.6 从通知区域进入，右键提供本地操作和退出。首次启动�
 
 v0.0.7 仅对明确授权的账号启用后台采集。手动刷新和后台共用同一账号的限流状态。历史数据库不可写时仍应能查看实时读数。诊断导出只包含允许的字段。
 
-真实账号核验贯穿各版，2.14 独立跟踪前三家。按[核验表](docs/providers.md)累计，7 家实测通过才可发布覆盖预览版，9 家全部通过才可发布稳定版。模拟测试不计入实测。
+真实账号核验贯穿各版，2.14 独立跟踪前三家。按[核验表](docs/providers.md)累计，原计划以 7 家实测作为覆盖预览、9 家作为完整覆盖目标。经维护者确认，v0.1.0 按已核实范围发布，另行补验其他厂商。模拟测试不计入实测。

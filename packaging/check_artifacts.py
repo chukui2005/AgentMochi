@@ -30,9 +30,8 @@ def check(folder, trusted, previous):
             return p.stdout
 
         portable, installer = NAME + '.zip', NAME + '-setup.exe'
-        meta, sig = 'update.json', 'update.sig'
         winget = f'AgentMochi-{TAG}-winget.zip'
-        files = [portable, installer, meta, sig, winget]
+        files = [portable, installer, *sign_release.metadata(VERSION), winget]
         if TAG == 'v0.0.21' or any(folder.glob('*.pack')):
             packs = sprite_files(folder)
             require(set(folder.glob('*.pack')) == set(packs), 'unexpected sprite pack')
@@ -62,9 +61,11 @@ def check(folder, trusted, previous):
 
         changed = root / 'copies'
         changed.mkdir()
-        for name in files[:4]:
+        stem = 'stable' if 'stable' in sign_release.channels(VERSION) else 'update'
+        signed = [portable, installer, stem + '.json', stem + '.sig']
+        for name in signed:
             (changed / name).write_bytes((folder / name).read_bytes())
-        for name in files[:4]:
+        for name in signed:
             data = bytearray((folder / name).read_bytes())
             data[len(data) // 2] ^= 1
             (changed / name).write_bytes(data)
@@ -75,6 +76,7 @@ def check(folder, trusted, previous):
         print('PASS one-bit changes in each signed artifact rejected, no unverified download')
 
         for old in previous:
+            execute(old, 'update', 'verify', folder)
             with tempfile.TemporaryDirectory(dir=tmp) as account_root:
                 env.update(APPDATA=account_root, LOCALAPPDATA=account_root)
                 execute(old, 'config', 'init')

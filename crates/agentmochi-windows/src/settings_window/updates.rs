@@ -121,10 +121,7 @@ impl Form {
                     u.set_height(ROW);
                     u.label(RichText::new(format!("AgentMochi   v{CURRENT}")).size(18.));
                     u.with_layout(Layout::right_to_left(Align::Center), |u| {
-                        hint(
-                            u,
-                            t("开发预发布  ·  Windows x64", "Development  ·  Windows x64"),
-                        );
+                        hint(u, t("正式版  ·  Windows x64", "Stable  ·  Windows x64"));
                     });
                 });
                 let status = if let Some(work) = &self.pending {

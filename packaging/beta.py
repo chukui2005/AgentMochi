@@ -8,14 +8,16 @@ import subprocess
 import tempfile
 import zipfile
 
+from sign_release import metadata
 from build_release import (
+    STABLE,
     NAME, ROOT, TAG, VERSION, checksum, check_binary, entry_bytes, manifest, run, verify_provider_icons,
 )
 from check_artifacts import check as check_signed, require
 
 REPOSITORY = 'chukui2005/AgentMochi'
 NOTES = ROOT / 'docs' / 'releases' / (TAG + '.md')
-TITLE = 'AgentMochi ' + TAG + ' Beta'
+TITLE = 'AgentMochi ' + TAG + ('' if STABLE else ' Beta')
 PORTABLE = NAME + '.zip'
 SETUP = NAME + '-setup.exe'
 WINGET = 'AgentMochi-' + TAG + '-winget.zip'
@@ -23,7 +25,7 @@ SUMS = 'SHA256SUMS'
 
 
 def expected(candidate):
-    return [PORTABLE, SETUP, *([] if candidate else ['update.json', 'update.sig']), WINGET, SUMS]
+    return [PORTABLE, SETUP, *([] if candidate else metadata(VERSION)), WINGET, SUMS]
 
 
 def check_zip(path, contents):
@@ -102,7 +104,7 @@ def check_tag(commit):
 def check_remote(record, assets, draft_id, *, draft):
     require(record['id'] == draft_id and record['tag_name'] == TAG and
             record['name'] == TITLE and record['draft'] is draft and
-            record['prerelease'] is True, 'unexpected release or state')
+            record['prerelease'] is (not STABLE), 'unexpected release or state')
     require(record['body'].replace('\r\n', '\n').strip() == NOTES.read_text('utf8').strip(),
             'release notes mismatch')
     files = record['assets']
@@ -112,15 +114,16 @@ def check_remote(record, assets, draft_id, *, draft):
                 'remote asset incomplete or changed')
 
 
-def deliver(folder, trusted, *, candidate=False, create=False, publish=None, commit=None):
+def deliver(folder, trusted, *, candidate=False, create=False, publish=None, commit=None, stable=False):
     remote = create or publish is not None
     require(not (create and publish is not None) and not (candidate and remote),
             'candidate, create and publish are mutually exclusive')
     require(remote == bool(commit), 'only remote operations require --commit')
     require(publish is None or publish > 0, 'expected a positive draft ID')
+    require(stable == (remote and STABLE), 'stable delivery requires explicit --stable and a stable version')
     assets = verify(folder, trusted, candidate)
     if not remote:
-        print('PASS', TAG, 'unsigned candidate' if candidate else 'signed Beta',
+        print('PASS', TAG, 'unsigned candidate' if candidate else 'signed release',
               len(assets), 'files, offline only')
         return
     check_tag(commit)
@@ -128,7 +131,7 @@ def deliver(folder, trusted, *, candidate=False, create=False, publish=None, com
         pages = api('releases?per_page=100', pages=True)
         require(not any(r['tag_name'] == TAG for page in pages for r in page),
                 'release or draft already exists')
-        gh('release', 'create', TAG, '--repo', REPOSITORY, '--draft', '--prerelease',
+        gh('release', 'create', TAG, '--repo', REPOSITORY, '--draft', *([] if STABLE else ['--prerelease']),
            '--latest=false', '--verify-tag', '--title', TITLE, '--notes-file', str(NOTES),
            *(str(folder / n) for n in assets))
         pages = api('releases?per_page=100', pages=True)
@@ -136,13 +139,15 @@ def deliver(folder, trusted, *, candidate=False, create=False, publish=None, com
         require(len(records) == 1, 'inspect draft manually, do not retry automatically')
         record = records[0]
         check_remote(record, assets, record['id'], draft=True)
-        print('Verified unpublished Beta draft', record['id'])
+        print('Verified unpublished draft', record['id'])
         return
     path = 'releases/' + str(publish)
     check_remote(api(path), assets, publish, draft=True)
-    result = api(path, body={'draft': False, 'prerelease': True, 'make_latest': 'false'})
+    result = api(path, body={'draft': False, 'prerelease': not STABLE, 'make_latest': 'true' if STABLE else 'false'})
     check_remote(result, assets, publish, draft=False)
-    print('Verified published Beta', TAG)
+    if STABLE:
+        check_remote(api('releases/latest'), assets, publish, draft=False)
+    print('Verified published release', TAG)
 
 
 if __name__ == '__main__':
@@ -151,9 +156,10 @@ if __name__ == '__main__':
     p.add_argument('--trusted', type=Path, required=True, help='Known-good local release build')
     action = p.add_mutually_exclusive_group()
     action.add_argument('--candidate', action='store_true', help='Only verify four unsigned files')
-    action.add_argument('--create-draft', action='store_true', help='Create a private Beta draft')
-    action.add_argument('--publish-draft', type=int, metavar='ID', help='Publish this exact Beta draft')
+    action.add_argument('--create-draft', action='store_true', help='Create a private draft')
+    action.add_argument('--publish-draft', type=int, metavar='ID', help='Publish this exact draft')
     p.add_argument('--commit', help='Approved full commit SHA for a remote operation')
+    p.add_argument('--stable', action='store_true', help='Explicitly target the stable channel and Latest')
     a = p.parse_args()
     deliver(a.folder.absolute(), a.trusted.resolve(strict=True), candidate=a.candidate,
-            create=a.create_draft, publish=a.publish_draft, commit=a.commit)
+            create=a.create_draft, publish=a.publish_draft, commit=a.commit, stable=a.stable)

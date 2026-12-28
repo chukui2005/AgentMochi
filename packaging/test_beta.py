@@ -54,21 +54,41 @@ class BetaTests(unittest.TestCase):
         pin = self.root / 'fixture.pub'
         pin.write_text(key.public_key().public_bytes_raw().hex(), encoding='ascii')
         self.enterContext(patch.object(sign_release, 'PIN', pin))
-        data = sign_release.release_data(self.folder, beta.VERSION)
-        (self.folder / 'update.json').write_bytes(data)
-        (self.folder / 'update.sig').write_bytes(key.sign(data))
+        for stem, channel in sign_release.channels(beta.VERSION).items():
+            data = sign_release.release_data(self.folder, beta.VERSION, channel)
+            (self.folder / f'{stem}.json').write_bytes(data)
+            (self.folder / f'{stem}.sig').write_bytes(key.sign(data))
         self.sums(False)
         # Only the production executable knows the fixed production key.
         # Use a one-time test key here and run real client verification separately.
         self.enterContext(patch.object(beta, 'check_signed',
                           side_effect=lambda folder, *_: sign_release.verify(folder, beta.VERSION)))
         assets = beta.verify(self.folder, self.trusted)
-        return dict(id=42, draft=True, prerelease=True, name=beta.TITLE, tag_name=beta.TAG,
+        return dict(id=42, draft=True, prerelease=False, name=beta.TITLE, tag_name=beta.TAG,
                     body='Beta notes\r\n', assets=[dict(name=n, digest=d, size=s, state='uploaded')
                                                  for n, (s, d) in assets.items()])
 
     def deliver(self, **options):
-        beta.deliver(self.folder, self.trusted, **options)
+        remote = options.get('create') or options.get('publish') is not None
+        beta.deliver(self.folder, self.trusted, stable=remote, **options)
+
+    def test_explicit_stable_required_and_old_metadata_still_recognized(self):
+        self.assertEqual(sign_release.metadata('0.0.24'), ['update.json', 'update.sig'])
+        self.assertEqual(sign_release.metadata(beta.VERSION),
+                         ['update.json', 'update.sig', 'stable.json', 'stable.sig'])
+        for operation in [dict(create=True), dict(publish=42)]:
+            with self.assertRaisesRegex(RuntimeError, '--stable'):
+                beta.deliver(self.folder, self.trusted, commit=self.commit, **operation)
+        self.gh_api.assert_not_called()
+
+    def test_compatibility_manifest_cannot_replace_stable(self):
+        self.signed()
+        for ext in ('json', 'sig'):
+            (self.folder / ('stable.' + ext)).write_bytes((self.folder / ('update.' + ext)).read_bytes())
+        self.sums(False)
+        with self.assertRaisesRegex(ValueError, 'channel'):
+            self.deliver(create=True, commit=self.commit)
+        self.gh_api.assert_not_called()
 
     def test_default_is_offline_and_rejects_unsigned_or_mixed_outputs(self):
         self.deliver(candidate=True)
@@ -156,14 +176,15 @@ class BetaTests(unittest.TestCase):
         self.deliver(create=True, commit=self.commit)
         self.shell.assert_called_once()
         args = self.shell.call_args.args
-        for flag in ('--draft', '--prerelease', '--verify-tag', '--latest=false'):
+        self.assertNotIn('--prerelease', args)
+        for flag in ('--draft', '--verify-tag', '--latest=false'):
             self.assertIn(flag, args)
-        self.assertEqual(set(args[-6:]), {str(self.folder / n) for n in beta.expected(False)})
+        self.assertEqual(set(args[-8:]), {str(self.folder / n) for n in beta.expected(False)})
         self.assertFalse(any('body' in c.kwargs for c in self.gh_api.call_args_list))
 
     def test_remote_drift_or_incomplete_upload_never_publishes(self):
         draft = self.signed()
-        for change in [dict(id=7), dict(draft=False), dict(prerelease=False),
+        for change in [dict(id=7), dict(draft=False), dict(prerelease=True),
                        dict(tag_name='v9.0.1'), dict(body='other notes'),
                        dict(assets=draft['assets'][:-1]), dict(assets=draft['assets']*2),
                        dict(assets=[dict(a, digest=None) for a in draft['assets']]),
@@ -181,13 +202,15 @@ class BetaTests(unittest.TestCase):
         for end in [dict(draft, draft=False), OSError('offline')]:
             self.gh_api.reset_mock()
             self.gh_api.side_effect = [dict(object=dict(type='commit', sha=self.commit)),
-                                       copy.deepcopy(draft), end]
+                                       copy.deepcopy(draft), end, end]
             if isinstance(end, OSError):
                 with self.assertRaises(OSError):
                     self.deliver(publish=42, commit=self.commit)
             else:
                 self.deliver(publish=42, commit=self.commit)
-            self.assertEqual(self.gh_api.call_count, 3)
-            self.gh_api.assert_called_with('releases/42', body={
-                'draft': False, 'prerelease': True, 'make_latest': 'false'})
+            self.assertEqual(self.gh_api.call_count, 3 if isinstance(end, OSError) else 4)
+            self.gh_api.assert_any_call('releases/42', body={
+                'draft': False, 'prerelease': False, 'make_latest': 'true'})
+            if not isinstance(end, OSError):
+                self.gh_api.assert_called_with('releases/latest')
             self.shell.assert_not_called()

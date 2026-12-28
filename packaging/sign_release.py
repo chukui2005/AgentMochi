@@ -68,10 +68,23 @@ def init_key() -> None:
     print('Pinned public key in packaging/update-key.pub. Keep the DPAPI file private.')
 
 
-def release_data(folder: Path, version: str) -> bytes:
+def channels(version: str) -> dict[str, str]:
+    # Beta clients hard-code update.json and the development channel. Never
+    # weaken their checks or publish a different binary under that filename.
+    names = {'update': 'development'}
+    if not version.startswith('0.0.'):
+        names['stable'] = 'stable'
+    return names
+
+
+def metadata(version: str) -> list[str]:
+    return [stem + suffix for stem in channels(version) for suffix in ('.json', '.sig')]
+
+
+def release_data(folder: Path, version: str, channel: str) -> bytes:
     if not re.fullmatch(r'(0|[1-9][0-9]{0,5})(\.(0|[1-9][0-9]{0,5})){2}', version):
         raise ValueError('Invalid version')
-    payload = dict(schema=1, version=version, platform='windows-x64', channel='development')
+    payload = dict(schema=1, version=version, platform='windows-x64', channel=channel)
     for field, suffix in [('portable', '.zip'), ('installer', '-setup.exe')]:
         path = folder / f'AgentMochi-v{version}-windows-x64{suffix}'
         if path.is_symlink() or not path.is_file() or not 100000 <= path.stat().st_size <= 64000000:
@@ -84,10 +97,11 @@ def release_data(folder: Path, version: str) -> bytes:
 
 def verify(folder: Path, version: str) -> None:
     pin = Ed25519PublicKey.from_public_bytes(bytes.fromhex(PIN.read_text('ascii').strip()))
-    raw = (folder / 'update.json').read_bytes()
-    pin.verify((folder / 'update.sig').read_bytes(), raw)
-    if raw != release_data(folder, version):
-        raise ValueError('Artifacts or version changed since signing')
+    for stem, channel in channels(version).items():
+        raw = (folder / f'{stem}.json').read_bytes()
+        pin.verify((folder / f'{stem}.sig').read_bytes(), raw)
+        if raw != release_data(folder, version, channel):
+            raise ValueError('Artifacts, channel or version changed since signing')
     print('Verified Ed25519 manifest and both Windows packages for', version)
 
 
@@ -99,11 +113,12 @@ def sign(folder: Path, version: str) -> None:
     key = Ed25519PrivateKey.from_private_bytes(dpapi(local_key().read_bytes(), False))
     if key.public_key().public_bytes_raw().hex() != PIN.read_text('ascii').strip():
         raise ValueError('Key mismatch')
-    raw = release_data(folder, version)
-    signed = key.sign(raw)
-    key.public_key().verify(signed, raw)
-    (folder / 'update.json').write_bytes(raw)
-    (folder / 'update.sig').write_bytes(signed)
+    for stem, channel in channels(version).items():
+        raw = release_data(folder, version, channel)
+        signed = key.sign(raw)
+        key.public_key().verify(signed, raw)
+        (folder / f'{stem}.json').write_bytes(raw)
+        (folder / f'{stem}.sig').write_bytes(signed)
     verify(folder, version)
 
 

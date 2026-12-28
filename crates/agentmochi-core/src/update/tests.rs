@@ -4,6 +4,9 @@ use ring::{
     signature::{Ed25519KeyPair, KeyPair},
 };
 fn signed() -> (Signed, Vec<u8>, Vec<u8>) {
+    signed_for("0.0.25", "development")
+}
+fn signed_for(release: &str, channel: &str) -> (Signed, Vec<u8>, Vec<u8>) {
     let body = vec![42u8; 123456];
     let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
     let pair = Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap();
@@ -18,9 +21,9 @@ fn signed() -> (Signed, Vec<u8>, Vec<u8>) {
     };
     let m = Manifest {
         schema: 1,
-        version: "0.0.25".into(),
+        version: release.into(),
         platform: "windows-x64".into(),
-        channel: "development".into(),
+        channel: channel.into(),
         portable: item.clone(),
         installer: item,
     };
@@ -31,6 +34,27 @@ fn signed() -> (Signed, Vec<u8>, Vec<u8>) {
         pair.public_key().as_ref().to_vec(),
         body,
     )
+}
+#[test]
+fn stable_channel_cannot_be_substituted_even_by_a_signed_compatibility_manifest() {
+    for (v, channel) in [
+        ("0.1.0", "development"),
+        ("0.0.24", "stable"),
+        ("1.2.3", "beta"),
+    ] {
+        let (s, pin, _) = signed_for(v, channel);
+        assert_eq!(s.verified_with(&pin).unwrap_err(), Issue::Manifest);
+    }
+    let (s, pin, _) = signed_for("0.1.0", "stable");
+    s.verified_with(&pin)
+        .unwrap()
+        .accepts("0.1.0", "0.1.0")
+        .unwrap();
+    let (old, pin, _) = signed_for("0.0.24", "development");
+    assert_eq!(
+        old.verified_with(&pin).unwrap().accepts("0.0.24", CURRENT),
+        Err(Issue::Downgrade)
+    );
 }
 #[test]
 fn signed_payload_rejects_any_tamper_key_substitution_or_replay() {

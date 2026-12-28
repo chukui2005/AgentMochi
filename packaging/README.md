@@ -20,12 +20,12 @@ $icon = Get-ChildItem "$release/build/agentmochi-cli-*/out/mochi.ico" |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
 $nsis = (Get-Command makensis.exe).Source
 $binary = Join-Path $release 'agentmochi.exe'
-$previous = 'target/qa/v0.0.30/agentmochi.exe'
-$folder = 'target/releases/v0.0.31'
+$previous = 'target/qa/v0.0.31/agentmochi.exe'
+$folder = 'target/releases/v0.1.0'
 python -B packaging/build_release.py --folder $folder --binary $binary --makensis $nsis --icon $icon --qa --baseline $previous
 ```
 
-示例中先将可信 v0.0.26 便携 ZIP 解压到 `target/qa/v0.0.26`。发行目录使用空目录。普通 `cargo build --release` 仍可用于开发。发行构建脚本对 `x86_64-pc-windows-msvc` 显式启用 `+crt-static`，构建之后与打包之前均检查架构、应用清单、直接和延迟导入。检查只针对 Rust 主程序。`check_windows_compat.py` 仅用 Python 标准库，遇到未识别的 DLL 应先核实来源。预检不能证明所有系统 API 或运行时加载均可用。
+示例中先将可信 v0.0.31 便携 ZIP 解压到 `target/qa/v0.0.31`。发行目录使用空目录。普通 `cargo build --release` 仍可用于开发。发行构建脚本对 `x86_64-pc-windows-msvc` 显式启用 `+crt-static`，构建之后与打包之前均检查架构、应用清单、直接和延迟导入。检查只针对 Rust 主程序。`check_windows_compat.py` 仅用 Python 标准库，遇到未识别的 DLL 应先核实来源。预检不能证明所有系统 API 或运行时加载均可用。
 
 v0.0.22 起，公开包采用默认图标。打包前检查九张图标及 `--icon-license` 输出，拒绝 text-marks 纯文字版。不要把用户配置、密钥、授权记录、自定义皮肤或未核准资产放进发布目录。
 
@@ -34,7 +34,7 @@ v0.0.22 起，公开包采用默认图标。打包前检查九张图标及 `--ic
 `--qa` 编译故障副本以验证错误恢复。以下命令另用本地留存的可信历史发行包验证实际版本往返。仅提供本机拥有的历史版本路径即可。不要并发执行安装验收，所有安装器共享同一个互斥锁。
 
 ```powershell
-python -B packaging/smoke_upgrades.py $folder target/releases/v0.0.30 target/releases/v0.0.24 target/releases/v0.0.20
+python -B packaging/smoke_upgrades.py $folder target/releases/v0.0.31 target/releases/v0.0.24 target/releases/v0.0.20
 python -B packaging/smoke_registration.py --work $target --makensis $nsis --icon $icon --baseline $previous --binary $binary
 pwsh -NoProfile -File packaging/Test-CleanWindows.ps1 -Releases target/releases
 ```
@@ -58,15 +58,18 @@ v0.0.21 的发布者在打包命令中增加 `--sign --sprite-packs <已批准�
 
 ```powershell
 python -B packaging/check_artifacts.py --folder $folder --trusted $binary --previous $previous
+python -B packaging/check_upgrade.py --trusted $binary --previous $previous --previous target/qa/v0.0.24/agentmochi.exe --beta target/releases/v0.0.24
 ```
 
 ## 范围与发布
 
 `--qa` 在临时目录运行 `/S /LOCAL /D=...`。该模式跳过系统注册。另编译旧版、错误版本和替换失败的测试安装器，确认失败后恢复原文件。`smoke_registration.py` 编译专用测试副本，将开始菜单重定向到临时目录，使用随机命名的临时 HKCU 测试项。退出时清理这些测试项。两种测试均不操作真实的自启和卸载项。
 
-应用发行文件共六项，包括 `AgentMochi-vX.Y.Z-windows-x64.zip`、`AgentMochi-vX.Y.Z-windows-x64-setup.exe`、`AgentMochi-vX.Y.Z-winget.zip`、`update.json`、`update.sig`、`SHA256SUMS`。v0.0.21 另有上述八个 `.pack`，共 14 个附件。校验清单覆盖另 13 项。对照 Git 标签、清单和远端资产 SHA-256。WinGet 清单仅在本机用 `winget validate` 验证。开发预发布必须标记为 Pre-release。保留干净系统、跨屏 DPI 和真实账号的独立验收要求。
+历史 Beta 发行文件共六项，包括 `AgentMochi-vX.Y.Z-windows-x64.zip`、`AgentMochi-vX.Y.Z-windows-x64-setup.exe`、`AgentMochi-vX.Y.Z-winget.zip`、`update.json`、`update.sig`、`SHA256SUMS`。v0.0.21 另有上述八个 `.pack`，共 14 个附件。校验清单覆盖另 13 项。对照 Git 标签、清单和远端资产 SHA-256。WinGet 清单仅在本机用 `winget validate` 验证。开发预发布必须标记为 Pre-release。保留干净系统、跨屏 DPI 和真实账号的独立验收要求。
 
-## 持续集成与 Beta 预发布
+v0.1.0 起正式版共八项。新增 `stable.json` 和 `stable.sig`，签名清单通道为 stable。保留 `update.json` 和 `update.sig` 供旧 Beta 读取，通道为 development。两份清单必须对应相同的版本及安装文件。新版只根据固定仓库的 [Latest 接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)检查正式更新。历史 Beta 不会被推荐。签名目录须有七条 SHA256SUMS 记录。
+
+## 持续集成与正式版交付
 
 [Windows 工作流](../.github/workflows/windows.yml) 在推送、拉取请求和手动运行时做只读检查。只在主分支手动运行时保存短期候选包，保留七天。公开下载页仍指向最近一次已发布版本。远端验证需先将工作流合入默认分支，参见 [GitHub 手动运行说明](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)。
 
@@ -88,7 +91,7 @@ openspec validate --all --strict
 
 ### 创建草稿与发布
 
-以下操作仅供获得相应授权的维护者使用。先确认可信提交的 CI、Windows 本机测试和版本说明通过。在干净的源码检出中，从已审查的静态构建开始，在独立空目录按上文使用 `--sign` 生成六件套。将 `$signed` 设为该目录，先离线检查。本流程不含精灵附件，也不接受混入的旧文件。
+以下操作仅供获得相应授权的维护者使用。先确认可信提交的 CI、Windows 本机测试和版本说明通过。在干净的源码检出中，从已审查的静态构建开始，在独立空目录按上文使用 `--sign` 生成八个附件。将 `$signed` 设为该目录，先离线检查。本流程不含精灵附件，也不接受混入的旧文件。
 
 ~~~powershell
 python -B packaging/beta.py --folder $signed --trusted $binary
@@ -98,13 +101,13 @@ python -B packaging/beta.py --folder $signed --trusted $binary
 
 ~~~powershell
 $commit = git rev-parse HEAD
-python -B packaging/beta.py --folder $signed --trusted $binary --create-draft --commit $commit
+python -B packaging/beta.py --folder $signed --trusted $binary --stable --create-draft --commit $commit
 ~~~
 
-核对草稿 ID、标题、版本说明、六个附件和 GitHub 返回的摘要。取得本次公开发布授权后，把该正整数 ID 填入 `$draftId`，从相同可信检出执行下列命令。
+核对草稿 ID、标题、版本说明、八个附件和 GitHub 返回的摘要。取得本次公开发布授权后，把该正整数 ID 填入 `$draftId`，从相同可信检出执行下列命令。
 
 ~~~powershell
-python -B packaging/beta.py --folder $signed --trusted $binary --publish-draft $draftId --commit $commit
+python -B packaging/beta.py --folder $signed --trusted $binary --stable --publish-draft $draftId --commit $commit
 ~~~
 
-仅对指定草稿提交一次发布请求，保留 Pre-release 并传入 `make_latest=false`。请求超时、验证错误或部分上传后先检查远端实际状态。工具不会自动重试、覆盖或删除资产。若远端已公开而后置核验失败，应立即核查公开页面。更新首页下载入口需要单独确认。参见 [GitHub CLI 创建草稿](https://cli.github.com/manual/gh_release_create) 和 [Releases 接口](https://docs.github.com/en/rest/releases/releases)。
+仅对指定草稿提交一次发布请求，正式版明确传入 `prerelease=false` 和 `make_latest=true`，发布后复查 Latest。工具保留历史文件名 beta.py，正式版远端操作未指定 `--stable` 时拒绝执行。请求超时、验证错误或部分上传后先检查远端实际状态。工具不会自动重试、覆盖或删除资产。若远端已公开而后置核验失败，应立即核查公开页面。在确认可公开下载后，按授权范围更新中英文入口。参见 [GitHub CLI 创建草稿](https://cli.github.com/manual/gh_release_create) 和 [Releases 接口](https://docs.github.com/en/rest/releases/releases)。
