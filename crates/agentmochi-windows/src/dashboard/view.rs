@@ -276,7 +276,6 @@ mod tests {
                 v.leave();
                 restored(draw(&mut v, &board).1);
                 click(&mut v, [326., 221.]);
-                assert!(v.changing());
                 assert!(draw(&mut v, &board).1 != main);
                 click(&mut v, [110., 75.]);
                 let (_, balance) = draw(&mut v, &board);

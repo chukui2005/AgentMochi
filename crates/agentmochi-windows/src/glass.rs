@@ -6,9 +6,7 @@ use windows_sys::Win32::{
     UI::{
         Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
         Controls::*,
-        WindowsAndMessaging::{
-            SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SystemParametersInfoW,
-        },
+        WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW},
     },
 };
 
@@ -17,19 +15,6 @@ use windows_sys::Win32::{
 #[cfg(test)]
 thread_local! {
     pub(crate) static REJECT_BACKDROP: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
-}
-
-pub fn animations_enabled() -> bool {
-    let mut enabled = 0i32;
-    unsafe {
-        SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            (&mut enabled as *mut i32).cast(),
-            0,
-        ) != 0
-            && enabled != 0
-    }
 }
 
 pub fn contrast() -> bool {

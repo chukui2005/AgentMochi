@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- 修复仪表盘切换账号、趋势指标或重置时间线时短暂闪回上一页的问题。
+
 ## v0.1.1 · Windows x64 正式版
 
 [发行说明](docs/releases/v0.1.1.md) · [任务栏设置](docs/summary.md) · [多厂商验收](docs/reviews/taskbar-provider-layouts.md)
