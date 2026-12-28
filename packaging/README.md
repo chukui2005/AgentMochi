@@ -11,7 +11,7 @@ python -m pip install -r packaging/requirements.txt
 cargo fmt --all -- --check
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
-python -B -m unittest discover -s packaging -p 'test_windows_compat.py'
+python -B -m unittest discover -s packaging -p 'test_*.py'
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
 pwsh -NoProfile -File packaging/Build-WindowsRelease.ps1 -TargetDir $target
 if ($LASTEXITCODE) { throw 'Windows release build failed' }
@@ -20,8 +20,8 @@ $icon = Get-ChildItem "$release/build/agentmochi-cli-*/out/mochi.ico" |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
 $nsis = (Get-Command makensis.exe).Source
 $binary = Join-Path $release 'agentmochi.exe'
-$previous = 'target/qa/v0.0.26/agentmochi.exe'
-$folder = 'target/releases/v0.0.27'
+$previous = 'target/qa/v0.0.30/agentmochi.exe'
+$folder = 'target/releases/v0.0.31'
 python -B packaging/build_release.py --folder $folder --binary $binary --makensis $nsis --icon $icon --qa --baseline $previous
 ```
 
@@ -34,7 +34,7 @@ v0.0.22 起，公开包采用默认图标。打包前检查九张图标及 `--ic
 `--qa` 编译故障副本以验证错误恢复。以下命令另用本地留存的可信历史发行包验证实际版本往返。仅提供本机拥有的历史版本路径即可。不要并发执行安装验收，所有安装器共享同一个互斥锁。
 
 ```powershell
-python -B packaging/smoke_upgrades.py $folder target/releases/v0.0.26 target/releases/v0.0.24 target/releases/v0.0.20
+python -B packaging/smoke_upgrades.py $folder target/releases/v0.0.30 target/releases/v0.0.24 target/releases/v0.0.20
 python -B packaging/smoke_registration.py --work $target --makensis $nsis --icon $icon --baseline $previous --binary $binary
 pwsh -NoProfile -File packaging/Test-CleanWindows.ps1 -Releases target/releases
 ```
@@ -65,3 +65,46 @@ python -B packaging/check_artifacts.py --folder $folder --trusted $binary --prev
 `--qa` 在临时目录运行 `/S /LOCAL /D=...`。该模式跳过系统注册。另编译旧版、错误版本和替换失败的测试安装器，确认失败后恢复原文件。`smoke_registration.py` 编译专用测试副本，将开始菜单重定向到临时目录，使用随机命名的临时 HKCU 测试项。退出时清理这些测试项。两种测试均不操作真实的自启和卸载项。
 
 应用发行文件共六项，包括 `AgentMochi-vX.Y.Z-windows-x64.zip`、`AgentMochi-vX.Y.Z-windows-x64-setup.exe`、`AgentMochi-vX.Y.Z-winget.zip`、`update.json`、`update.sig`、`SHA256SUMS`。v0.0.21 另有上述八个 `.pack`，共 14 个附件。校验清单覆盖另 13 项。对照 Git 标签、清单和远端资产 SHA-256。WinGet 清单仅在本机用 `winget validate` 验证。开发预发布必须标记为 Pre-release。保留干净系统、跨屏 DPI 和真实账号的独立验收要求。
+
+## 持续集成与 Beta 预发布
+
+[Windows 工作流](../.github/workflows/windows.yml) 在推送、拉取请求和手动运行时做只读检查。只在主分支手动运行时保存短期候选包，保留七天。公开下载页仍指向最近一次已发布版本。远端验证需先将工作流合入默认分支，参见 [GitHub 手动运行说明](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)。
+
+### 离线检查
+
+先完成上文的静态构建，确保 `$binary` 指向本机可信主程序，`$nsis` 指向可信 NSIS 编译器。第一行使用全新的临时目录复现 CI。托管环境只核验 WinGet 清单内容，原生 `winget validate` 仍由正式打包与签名预检执行。
+
+~~~powershell
+$ciFolder = Join-Path $env:TEMP ("mochi-ci-" + [guid]::NewGuid())
+pwsh -NoProfile -File packaging/Test-Candidate.ps1 -TargetDir $target -OutputDir $ciFolder -MakeNsis $nsis
+python -B packaging/beta.py --candidate --folder $ciFolder --trusted $binary
+python -B scripts/check-doc-links.py --staged
+openspec validate --all --strict
+~~~
+
+链接检查的 `--staged` 只读 Git 暂存内容。省略该参数时检查工作区，允许本地草稿链接到本机验收材料。便携包内的说明和许可文件统一使用 LF 换行，确保不同检出环境的文本字节一致。
+
+候选包只有安装器、便携 ZIP、WinGet ZIP 和 SHA256SUMS。任何额外文件、错误摘要、版本、内嵌主程序、说明或清单差异都会导致失败。候选结果用于评审，无权写入 Releases。CI 不访问本机签名材料。
+
+### 创建草稿与发布
+
+以下操作仅供获得相应授权的维护者使用。先确认可信提交的 CI、Windows 本机测试和版本说明通过。在干净的源码检出中，从已审查的静态构建开始，在独立空目录按上文使用 `--sign` 生成六件套。将 `$signed` 设为该目录，先离线检查。本流程不含精灵附件，也不接受混入的旧文件。
+
+~~~powershell
+python -B packaging/beta.py --folder $signed --trusted $binary
+~~~
+
+远端操作需要已登录的 GitHub CLI，仓库固定为 chukui2005/AgentMochi。版本号取自 Cargo.toml。另行授权创建并推送同版本的 Git 标签后，核对已批准的完整提交 SHA。工具不会自行创建标签。获得草稿授权后，只执行下列命令。
+
+~~~powershell
+$commit = git rev-parse HEAD
+python -B packaging/beta.py --folder $signed --trusted $binary --create-draft --commit $commit
+~~~
+
+核对草稿 ID、标题、版本说明、六个附件和 GitHub 返回的摘要。取得本次公开发布授权后，把该正整数 ID 填入 `$draftId`，从相同可信检出执行下列命令。
+
+~~~powershell
+python -B packaging/beta.py --folder $signed --trusted $binary --publish-draft $draftId --commit $commit
+~~~
+
+仅对指定草稿提交一次发布请求，保留 Pre-release 并传入 `make_latest=false`。请求超时、验证错误或部分上传后先检查远端实际状态。工具不会自动重试、覆盖或删除资产。若远端已公开而后置核验失败，应立即核查公开页面。更新首页下载入口需要单独确认。参见 [GitHub CLI 创建草稿](https://cli.github.com/manual/gh_release_create) 和 [Releases 接口](https://docs.github.com/en/rest/releases/releases)。

@@ -43,6 +43,8 @@
 
 ## 开发与维护 · Development
 
+- [当前规格](../openspec/specs/) · [历史变更和待验收项](reviews/v0.0.31-archive.md) · [Windows CI 和 Beta 交付检查](reviews/v0.0.31.md)
+
 - [Windows 构建与测试](build.md) · [打包与更新清单](../packaging/README.md) · [第三方依赖](licenses.md) · [许可证](../LICENSE)
 - [界面规范](../DESIGN.md) · [OpenSpec 开发任务](../openspec/changes/add-agentmochi-windows-mvp/tasks.md) · [开发交接](agent/collaboration.md)
 - [产品评审稿](product-review.md) · [原始需求简报](agentmochi-requirements.md) · [角色设计与素材边界](ai-characters.md) · [历次评审记录](reviews/)

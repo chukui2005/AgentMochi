@@ -1,6 +1,6 @@
 # Windows 原生界面验收
 
-[OpenSpec 任务](../../../openspec/changes/native-windows-ui/tasks.md) · [交互说明](../../summary.md) · [变更记录](../../../CHANGELOG.md)
+[OpenSpec 任务](../../../openspec/changes/archive/2026-12-28-native-windows-ui/tasks.md) · [交互说明](../../summary.md) · [变更记录](../../../CHANGELOG.md)
 
 本地开发构建沿用 0.0.15 版本号。全部截图使用临时 APPDATA、虚构账号及样本。未进行真实余额对账。
 
