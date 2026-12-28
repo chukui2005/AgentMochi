@@ -11,9 +11,9 @@
 <p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64-setup.exe"><strong>Windows x64 installer</strong></a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64.zip">Portable ZIP</a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.0">v0.1.0 Stable</a>
+  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.1/AgentMochi-v0.1.1-windows-x64-setup.exe"><strong>Windows x64 installer</strong></a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.1/AgentMochi-v0.1.1-windows-x64.zip">Portable ZIP</a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.1">v0.1.1 Stable</a>
   · <a href="docs/getting-started.md">User guide</a>
 </p>
 
@@ -30,15 +30,16 @@
   <sub>Sample data · Claude Code’s five-hour quota drops from 72% to 15% while its weekly quota stays at 49%. <a href="docs/assets/readme/overview-en.webp">View still image</a></sub>
 </p>
 
-## Read the ring
+## Check usage from the taskbar
 
 - **Taskbar.** The center icon identifies the service. The shorter the arc, the less quota remains. For Claude Code, the top arc shows the five-hour window and the bottom arc shows the weekly window.
-- **Sprite alerts.** When your quota runs low, a sprite pops up in the lower-right corner, yawns and disappears after five seconds.
+- **Multiple providers.** In [Settings → Taskbar](docs/getting-started.md), select providers to show side by side or rotate every 10 seconds. Choose a ring, a number or a progress bar.
+- **Sprite alerts.** A sprite appears for five seconds when your quota runs low. AgentMochi skips the Windows banner for the same alert.
 - **Dashboard.** Click the ring to compare accounts. Open **24h resets** to see which account resets first, in your local time.
 
 ## Download and install
 
-On Windows x64, run the [installer](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64-setup.exe) and open AgentMochi from Start. For the [portable version](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64.zip), extract the ZIP and double-click `agentmochi.exe`. Quit the old tray app before upgrading.
+On Windows x64, run the [installer](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.1/AgentMochi-v0.1.1-windows-x64-setup.exe) and open AgentMochi from Start. For the [portable version](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.1/AgentMochi-v0.1.1-windows-x64.zip), extract the ZIP and double-click `agentmochi.exe`. Quit the old tray app before upgrading.
 
 Upgrading from the Beta? Open **Settings → Updates**. This release was tested on Windows 11 and only offers stable updates.
 

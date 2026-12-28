@@ -1,15 +1,15 @@
 # AgentMochi 使用指南
 
-[项目首页](../README.zh-CN.md) · [English](getting-started.md) · [文档目录](README.md) · [下载 v0.1.0](https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.0)
+[项目首页](../README.zh-CN.md) · [English](getting-started.md) · [文档目录](README.md) · [下载 v0.1.1](https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.1)
 
-**v0.1.0 正式版** 面向 Windows x64，已在 Windows 11 上验证。计划购买、充值或执行大任务前，请以服务商账号页的实际读数为准。
+**v0.1.1 正式版** 面向 Windows x64，已在 Windows 11 上验证。计划购买、充值或执行大任务前，请以服务商账号页的实际读数为准。
 
 ## 安装与启动
 
 | 选择 | 怎么打开 | 注意事项 |
 | --- | --- | --- |
-| [安装版](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64-setup.exe) | 为当前 Windows 用户安装，从开始菜单打开 AgentMochi | 提供卸载入口 |
-| [便携版 ZIP](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64.zip) | 解压到独立目录，双击 `agentmochi.exe` | 如果设置了登录自启，请保持目录位置不变 |
+| [安装版](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.1/AgentMochi-v0.1.1-windows-x64-setup.exe) | 为当前 Windows 用户安装，从开始菜单打开 AgentMochi | 提供卸载入口 |
+| [便携版 ZIP](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.1/AgentMochi-v0.1.1-windows-x64.zip) | 解压到独立目录，双击 `agentmochi.exe` | 如果设置了登录自启，请保持目录位置不变 |
 
 两种版本共用当前 Windows 用户的本机数据。切换版本前，右键旧版图标并选择「退出」。再次双击程序会唤回面板，关闭面板后托盘仍在运行。
 
@@ -93,10 +93,10 @@ Codex 和 Copilot 各可绑定一个登录账号。程序变更或检测到登�
 
 ## 校验下载文件
 
-安装器和主程序暂未使用 Windows Authenticode 证书，系统可能提示未知发布者。将 [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/SHA256SUMS) 和下载的包放在同一目录。需要手动核对时，在该目录打开 PowerShell 执行以下命令。便携版请替换第一行中的文件名。
+安装器和主程序暂未使用 Windows Authenticode 证书，系统可能提示未知发布者。将 [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.1/SHA256SUMS) 和下载的包放在同一目录。需要手动核对时，在该目录打开 PowerShell 执行以下命令。便携版请替换第一行中的文件名。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\AgentMochi-v0.1.0-windows-x64-setup.exe
+Get-FileHash -Algorithm SHA256 -LiteralPath .\AgentMochi-v0.1.1-windows-x64-setup.exe
 Get-Content -LiteralPath .\SHA256SUMS
 ```
 
@@ -104,7 +104,7 @@ Get-Content -LiteralPath .\SHA256SUMS
 
 ## 更新与回退
 
-在「设置 → 更新 → 检查更新」手动检查。每日检查默认关闭。从 Beta 升级时可直接检查并下载 v0.1.0。正式版只推荐稳定版本。程序会验证更新清单签名、下载文件长度和 SHA-256，下载与运行安装程序由你决定。两个安装版之间升级后，可以从开始菜单「还原上一版」回退一次。便携版请保留旧目录。更换路径前先在旧版关闭自启，再从新版重新开启。
+在「设置 → 更新 → 检查更新」手动检查。每日检查默认关闭。从 Beta 升级时可直接检查并下载 v0.1.1。正式版只推荐稳定版本。程序会验证更新清单签名、下载文件长度和 SHA-256，下载与运行安装程序由你决定。两个安装版之间升级后，可以从开始菜单「还原上一版」回退一次。便携版请保留旧目录。更换路径前先在旧版关闭自启，再从新版重新开启。
 
 ## 常见问题
 

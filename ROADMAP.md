@@ -1,6 +1,6 @@
 # AgentMochi 版本路线图
 
-[v0.1.0 正式版](https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.0) 支持 Windows x64。用量环默认显示服务图标。八套高清精灵可按需安装。使用方法见[上手指南](docs/getting-started.zh-CN.md)。
+[v0.1.1 正式版](https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.1) 支持 Windows x64。可在任务栏同时显示多家用量，或每 10 秒轮换一家。八套高清精灵可按需安装。使用方法见[上手指南](docs/getting-started.zh-CN.md)。
 
 下表按交付顺序列出各版本。完成状态见 [OpenSpec 任务表](openspec/changes/add-agentmochi-windows-mvp/tasks.md)、[服务核验表](docs/providers.md)和[联合验收记录](docs/acceptance.md)。任务编号按功能分组。早期设计保留在[产品评审稿](docs/product-review.md)。
 
@@ -38,6 +38,7 @@
 | [v0.0.30](docs/releases/v0.0.30.md) | 后台驻留对照、面板与精灵回收、隐私切换和凭据隔离 | [专项任务](openspec/changes/archive/2026-12-28-stabilize-resident-runtime/tasks.md) · [验收记录](docs/reviews/v0.0.30.md) · 11.3 |
 | [v0.0.31](docs/releases/v0.0.31.md) | Windows CI、Beta 交付检查与[历史变更归档](docs/reviews/v0.0.31-archive.md) | [专项任务](openspec/changes/verify-release-pipeline/tasks.md) · [验收记录](docs/reviews/v0.0.31.md) · 11.4 |
 | [v0.1.0 正式版](docs/releases/v0.1.0.md) | Windows x64、稳定更新、配置与 CLI JSON 契约、Beta 迁移和回退 | [交付进度](openspec/changes/release-windows-stable/tasks.md) · [实测记录](docs/reviews/v0.1.0.md) |
+| [v0.1.1 正式版](docs/releases/v0.1.1.md) | 多厂商并排与轮换、任务栏收展、设置页头、精灵提醒去重 | [多厂商展示](openspec/changes/add-taskbar-provider-layouts/tasks.md) · [精灵优先](openspec/changes/prefer-sprite-alerts/tasks.md) |
 
 ## 近期安排
 
