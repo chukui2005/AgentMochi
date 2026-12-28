@@ -437,6 +437,21 @@ pub struct SettingsStore {
     root: PathBuf,
 }
 
+/// Keeps local settings writers out until a compound edit is committed or rolled back.
+pub struct SettingsWriter<'a> {
+    store: &'a SettingsStore,
+    _lock: fs::File,
+}
+
+impl SettingsWriter<'_> {
+    pub fn save(&self, settings: &Settings) -> Result<(), SettingsError> {
+        if !settings.validate() {
+            return Err(SettingsError::Invalid);
+        }
+        self.store.replace(settings)
+    }
+}
+
 impl SettingsStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
@@ -516,6 +531,14 @@ impl SettingsStore {
         self.load().unwrap_or_else(|_| Settings {
             privacy: self.privacy(),
             ..Default::default()
+        })
+    }
+
+    /// 在多文件提交完成前禁止其他设置写入；持有期间应通过返回的 guard 保存。
+    pub fn writer(&self) -> Result<SettingsWriter<'_>, SettingsError> {
+        Ok(SettingsWriter {
+            store: self,
+            _lock: self.lock()?,
         })
     }
 

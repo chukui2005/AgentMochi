@@ -735,7 +735,7 @@ fn restore_optional(path: &Path, original: Option<&Vec<u8>>) -> bool {
     }
 }
 
-/// 写入导入计划。先保存原文件快照，任一步失败都回滚配置、设置与摘要偏好。
+/// 导入按 config → settings 的固定顺序持有写锁，摘要偏好作为最后一次原子替换。
 pub fn apply_import(
     root: &Path,
     plan: ImportPlan,
@@ -743,21 +743,20 @@ pub fn apply_import(
 ) -> Result<ImportReport, SettingsCommandError> {
     let config_store = ConfigStore::new(root);
     let settings_store = SettingsStore::new(root);
+    let config_writer = config_store.writer()?;
+    let settings_writer = settings_store
+        .writer()
+        .map_err(|_| SettingsCommandError::Io)?;
     let current_settings = load_settings_strict(root)?;
     let current_config = load_config_or_none(&config_store)?;
     let config_path = config_store.path();
     let config_backup_path = root.join("config.json.bak");
     let settings_path = settings_store.path();
-    let settings_backup_path = root.join("settings.json.bak");
-    let prefs_path = root.join("summary.json");
-
-    let originals = [
-        read_optional(&config_path)?,
-        read_optional(&config_backup_path)?,
-        read_optional(&settings_path)?,
-        read_optional(&settings_backup_path)?,
-        read_optional(&prefs_path)?,
-    ];
+    let config_before = read_optional(&config_path)?;
+    let backup_before = read_optional(&config_backup_path)?;
+    let settings_before = read_optional(&settings_path)?;
+    let mut config_started = false;
+    let mut settings_written = false;
 
     let result = (|| -> Result<ImportReport, SettingsCommandError> {
         let id_store = AccountIdStore::new(root);
@@ -811,15 +810,16 @@ pub fn apply_import(
         }
 
         // 先写配置，再写设置与摘要偏好；写入过程均在临时文件上完成。
+        config_started = true; // update can write the backup before the main file.
         if current_config.is_none() {
-            config_store.init()?;
+            config_writer.init()?;
         }
-        config_store.update(|c| *c = config.clone())?;
-        settings_store
+        config_writer.update(|c| *c = config)?;
+        settings_writer
             .save(&next_settings)
             .map_err(|_| SettingsCommandError::Io)?;
+        settings_written = true;
         save_preferences(root, &next_prefs).map_err(|_| SettingsCommandError::Io)?;
-        let _ = cleanup_history(root, now_unix);
         Ok(ImportReport {
             schema_version: IMPORT_REPORT_SCHEMA_VERSION,
             accounts_added: added,
@@ -830,15 +830,17 @@ pub fn apply_import(
 
     if result.is_err() {
         let mut rollback_failed = false;
-        let paths = [
-            &config_path,
-            &config_backup_path,
-            &settings_path,
-            &settings_backup_path,
-            &prefs_path,
-        ];
-        for (path, original) in paths.into_iter().zip(originals.iter()) {
-            if !restore_optional(path, original.as_ref()) {
+        // save() and save_preferences() each replace a single file atomically.
+        // Neither settings.json.bak nor summary.json needs recovery on failure.
+        for (attempted, path, original) in [
+            (settings_written, &settings_path, &settings_before),
+            (config_started, &config_path, &config_before),
+            (config_started, &config_backup_path, &backup_before),
+        ] {
+            if attempted
+                && !matches!(read_optional(path), Ok(current) if current == *original)
+                && !restore_optional(path, original.as_ref())
+            {
                 rollback_failed = true;
             }
         }
@@ -847,6 +849,11 @@ pub fn apply_import(
                 "写入失败且回滚不完整，请检查本地配置与备份",
             ));
         }
+    }
+    drop(settings_writer);
+    drop(config_writer);
+    if result.is_ok() {
+        let _ = cleanup_history(root, now_unix);
     }
     result
 }

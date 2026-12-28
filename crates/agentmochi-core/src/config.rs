@@ -91,6 +91,30 @@ pub struct ConfigStore {
     root: PathBuf,
 }
 
+/// Holds the ordinary config writer lock across a compound local edit.
+pub struct ConfigWriter<'a> {
+    store: &'a ConfigStore,
+    _lock: fs::File,
+}
+
+impl ConfigWriter<'_> {
+    pub fn init(&self) -> Result<(), ConfigError> {
+        if self.store.path().try_exists()? {
+            return Err(ConfigError::Exists);
+        }
+        self.store.replace(&Config::default())
+    }
+
+    pub fn update(&self, edit: impl FnOnce(&mut Config)) -> Result<(), ConfigError> {
+        let previous = fs::read(self.store.path())?;
+        let mut config = Config::parse(&previous)?;
+        edit(&mut config);
+        config.validate()?;
+        atomic_write(&self.store.backup(), &previous)?;
+        self.store.replace(&config)
+    }
+}
+
 impl ConfigStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
@@ -119,22 +143,20 @@ impl ConfigStore {
         Ok(file)
     }
 
+    /// Use the guard for writes while holding it; the normal methods acquire the same lock.
+    pub fn writer(&self) -> Result<ConfigWriter<'_>, ConfigError> {
+        Ok(ConfigWriter {
+            store: self,
+            _lock: self.lock()?,
+        })
+    }
+
     pub fn init(&self) -> Result<(), ConfigError> {
-        let _lock = self.lock()?;
-        if self.path().try_exists()? {
-            return Err(ConfigError::Exists);
-        }
-        self.replace(&Config::default())
+        self.writer()?.init()
     }
 
     pub fn update(&self, edit: impl FnOnce(&mut Config)) -> Result<(), ConfigError> {
-        let _lock = self.lock()?;
-        let previous = fs::read(self.path())?;
-        let mut config = Config::parse(&previous)?;
-        edit(&mut config);
-        config.validate()?;
-        atomic_write(&self.backup(), &previous)?;
-        self.replace(&config)
+        self.writer()?.update(edit)
     }
 
     pub fn restore(&self) -> Result<(), ConfigError> {

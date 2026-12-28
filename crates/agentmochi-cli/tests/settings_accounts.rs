@@ -241,6 +241,129 @@ fn export_import_excludes_credentials_and_authorizations_and_imports_disabled_ac
 }
 
 #[test]
+fn import_preserves_a_rename_queued_during_account_allocation() {
+    use std::{
+        fs::File,
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+    #[derive(Clone, Copy, PartialEq)]
+    enum Outcome {
+        Imported,
+        AtCapacity,
+        LastWriteFails,
+    }
+    for outcome in [
+        Outcome::Imported,
+        Outcome::AtCapacity,
+        Outcome::LastWriteFails,
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("AgentMochi");
+        let mut existing = vec![account(1, Provider::Kimi, "before", true)];
+        if outcome == Outcome::AtCapacity {
+            for id in 2..agentmochi_core::accounts::MAX_ACCOUNTS as u64 {
+                existing.push(account(id, Provider::Kimi, &format!("fixture-{id}"), false));
+            }
+        }
+        let original_count = existing.len();
+        let store = init_store(&root, existing);
+        let mut plan = agentmochi_core::transfer::ImportPlan {
+            refresh_seconds: 100,
+            settings: Settings::default(),
+            preferences: Preferences::default(),
+            accounts: vec![agentmochi_core::transfer::ImportedAccount {
+                provider: Provider::Kimi,
+                alias: "imported".into(),
+            }],
+        };
+        if outcome == Outcome::AtCapacity {
+            plan.accounts
+                .push(agentmochi_core::transfer::ImportedAccount {
+                    provider: Provider::Kimi,
+                    alias: "past-limit".into(),
+                });
+        }
+        if outcome == Outcome::LastWriteFails {
+            fs::create_dir(root.join("summary.json")).unwrap();
+        }
+        // Hold ID allocation so the importer cannot finish until the test lets it proceed.
+        let allocator = File::create(root.join("account_ids.lock")).unwrap();
+        allocator.lock().unwrap();
+        let probe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join("config.lock"))
+            .unwrap();
+        let dir = root.clone();
+        let import = thread::spawn(move || apply_import(&dir, plan, 1_000));
+
+        // Probe the same OS writer lock (no guessed delay). Without the fix the
+        // importer waits for the allocator AFTER reading config but BEFORE locking it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match probe.try_lock() {
+                Err(fs::TryLockError::WouldBlock) => break,
+                Ok(()) => probe.unlock().unwrap(),
+                Err(e) => panic!("could not probe config writer: {e}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "import didn't serialize account changes before ID allocation"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let dir = root.clone();
+        let (ready, rx) = mpsc::channel();
+        let rename = thread::spawn(move || {
+            ready.send(()).unwrap();
+            accounts::rename(&ConfigStore::new(dir), 1, "renamed").unwrap()
+        });
+        rx.recv().unwrap();
+        drop(allocator);
+        let result = import.join().unwrap();
+        match outcome {
+            Outcome::Imported => assert_eq!(result.unwrap().accounts_added, 1),
+            Outcome::AtCapacity => assert!(matches!(
+                result,
+                Err(settings::SettingsCommandError::Invalid(
+                    "账号数量超过上限，未导入"
+                ))
+            )),
+            Outcome::LastWriteFails => {
+                assert!(matches!(result, Err(settings::SettingsCommandError::Io)))
+            }
+        }
+        rename.join().unwrap();
+        let cfg = store.load().unwrap();
+        assert_eq!(
+            cfg.accounts.len(),
+            original_count + usize::from(outcome == Outcome::Imported)
+        );
+        assert!(
+            cfg.accounts
+                .iter()
+                .any(|a| a.id == 1 && a.alias == "renamed")
+        );
+        assert_eq!(
+            cfg.accounts
+                .iter()
+                .any(|a| a.alias == "imported" && !a.enabled),
+            outcome == Outcome::Imported
+        );
+        if outcome != Outcome::Imported {
+            assert_eq!(
+                cfg.refresh_seconds,
+                agentmochi_core::config::Config::default().refresh_seconds
+            );
+            assert!(!root.join("settings.json").exists());
+        }
+    }
+}
+
+#[test]
 fn bad_import_keeps_original_files_and_write_failure_rolls_back() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("AgentMochi");
@@ -250,7 +373,8 @@ fn bad_import_keeps_original_files_and_write_failure_rolls_back() {
         .unwrap();
     let config_before = fs::read(root.join("config.json")).unwrap();
     let settings_before = fs::read(root.join("settings.json")).unwrap();
-    let prefs_before = fs::read(root.join("summary.json")).ok();
+    let config_backup_before = fs::read(root.join("config.json.bak")).ok();
+    let settings_backup_before = fs::read(root.join("settings.json.bak")).ok();
 
     for body in [
         b"not json".as_slice(),
@@ -281,7 +405,15 @@ fn bad_import_keeps_original_files_and_write_failure_rolls_back() {
         fs::read(root.join("settings.json")).unwrap(),
         settings_before
     );
-    let _ = prefs_before;
+    assert_eq!(
+        fs::read(root.join("config.json.bak")).ok(),
+        config_backup_before
+    );
+    assert_eq!(
+        fs::read(root.join("settings.json.bak")).ok(),
+        settings_backup_before
+    );
+    assert!(root.join("summary.json").is_dir());
 }
 
 #[test]
