@@ -22,16 +22,16 @@
     <source media="(max-width: 600px) and (prefers-reduced-motion: no-preference)" srcset="docs/assets/readme/workflow-mobile-en.webp" />
     <source media="(max-width: 600px)" srcset="docs/assets/readme/dashboard-en.webp" />
     <source media="(prefers-reduced-motion: no-preference)" srcset="docs/assets/readme/workflow-en.webp" />
-    <img src="docs/assets/readme/overview-en.webp" width="920" alt="Claude Code has 15% left in its five-hour window. A sprite yawns beside the taskbar readout. The demo shows usage trends, reset times and three more sprite alerts." />
+    <img src="docs/assets/readme/overview-en.webp" width="920" alt="The top half of the taskbar ring drops from 72% to 15% while the bottom stays at 49%. A Claude sprite yawns in the lower right. Clicking the ring opens a usage chart in the dashboard." />
   </picture>
 </p>
 
 <p align="center">
-  <sub>A sprite appears in the bottom-right corner for five seconds when an alert fires.</sub><br />
-  <sub>Sample data · <a href="docs/getting-started.md#try-a-sprite">Install any of eight sprites in the app</a> · <a href="docs/assets/readme/workflow-en.webp">Watch the demo</a> · <a href="docs/assets/readme/overview-en.webp">Still image</a></sub>
+  <sub>The Claude Code ring shows your remaining 5-hour quota on top and your remaining 7-day quota below. A sprite appears for five seconds when an alert fires.</sub><br />
+  <sub>Sample data · <a href="docs/assets/readme/workflow-en.webp">Watch the taskbar demo</a> · <a href="docs/assets/readme/overview-en.webp">Still image</a> · <a href="docs/getting-started.md#try-a-sprite">Install a sprite</a></sub>
 </p>
 
-Before a long coding session, hover over the ring to check your limits. Click to switch between **Claude Code**, **OpenAI Codex** and **GitHub Copilot**, or check a **DeepSeek API** balance. AgentMochi is a Windows utility built in Rust with egui.
+Before a long coding session, hover over the taskbar ring to check your quota and reset time. Click to open the dashboard and switch between **Claude Code**, **OpenAI Codex** and **GitHub Copilot**, or check a **DeepSeek API** balance. AgentMochi is a Windows utility built in Rust with egui.
 
 ## Try a sprite
 
