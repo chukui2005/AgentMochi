@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import subprocess as sp
 import tempfile
+import threading
 import time
 import winreg
 
@@ -106,7 +107,19 @@ def exercise(root, args):
     finally:
         kernel.CloseHandle(handle)
     if args.wrong_binary:
-        install(args.wrong_binary, 32)
+        # A brief exclusive reader must not turn a version mismatch (32)
+        # into a permanent 'app in use' error (31). A persistent one above
+        # must still fail before any replacement.
+        handle = create(str(exe), 0x80000000, 0, None, 3, 128, None)
+        if handle == win.HANDLE(-1).value:
+            raise ct.WinError(ct.get_last_error())
+        release = threading.Timer(0.5, kernel.CloseHandle, args=(handle,))
+        release.start()
+        try:
+            install(args.wrong_binary, 32)
+        finally:
+            release.join()
+        print('PASS brief file lock released before version validation', flush=True)
     install(args.fault, 32)
     require(all(digest(p) == h for p, h in original.items()) and not old.exists(),
             'failed upgrade did not restore previous files exactly')
@@ -147,7 +160,11 @@ def exercise(root, args):
             break
         require(time.monotonic() < timeout, 'temporary uninstaller still active')
         time.sleep(0.1)
-    require(set(target.iterdir()) == {own}, 'uninstall incomplete or removed unrelated file')
+    require(own.is_file() and own.read_bytes() == b'outside the installer',
+            'uninstall removed or changed the unrelated file')
+    remaining = [p.name for p in (exe, old, un, state) if p.exists()]
+    require(not remaining, f'uninstall left application files: {remaining}')
+    require(set(target.iterdir()) == {own}, 'unexpected staging files after uninstall')
     require(config.read_bytes() == b'isolated example', 'profile changed')
     require(registration() == before, 'registration changed')
     print('PASS uninstall, retained user files, no change to HKCU registration', flush=True)

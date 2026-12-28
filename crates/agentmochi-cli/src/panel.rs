@@ -45,7 +45,7 @@ pub fn build_panel_with_settings(
     notice: &str,
     settings: &Settings,
 ) -> Panel {
-    build_panel_internal(root, now_unix, notice, settings, None, None).0
+    build_panel_internal(root, now_unix, notice, settings, None, None, None).0
 }
 
 /// 指定轮播页生成面板；用于测试和可注入时间验证。
@@ -56,7 +56,7 @@ pub fn build_panel_with_settings_and_page(
     settings: &Settings,
     carousel_page: Option<usize>,
 ) -> Panel {
-    build_panel_internal(root, now_unix, notice, settings, carousel_page, None).0
+    build_panel_internal(root, now_unix, notice, settings, carousel_page, None, None).0
 }
 
 /// 托盘后台使用轮播时钟生成面板：悬停暂停，移开后重新计满间隔。
@@ -67,7 +67,28 @@ pub fn build_panel_with_clock(
     settings: &Settings,
     clock: &mut CarouselClock,
 ) -> Panel {
-    build_panel_internal(root, now_unix, notice, settings, None, Some(clock)).0
+    build_panel_internal(root, now_unix, notice, settings, None, Some(clock), None).0
+}
+
+/// 仅供常驻摘要线程复用历史。轮播、到期判断、风险和面板每次重新计算。
+pub(crate) fn build_panel_with_clock_and_cache(
+    root: &Path,
+    now_unix: i64,
+    notice: &str,
+    settings: &Settings,
+    clock: &mut CarouselClock,
+    cache: &mut risk::ForecastCache,
+) -> Panel {
+    build_panel_internal(
+        root,
+        now_unix,
+        notice,
+        settings,
+        None,
+        Some(clock),
+        Some(cache),
+    )
+    .0
 }
 
 fn ring_style(local: &LocalAccount, settings: &Settings, now: i64) -> RingStyle {
@@ -152,6 +173,7 @@ fn build_panel_internal(
     settings: &Settings,
     explicit_page: Option<usize>,
     clock: Option<&mut CarouselClock>,
+    forecast_cache: Option<&mut risk::ForecastCache>,
 ) -> (Panel, usize) {
     let preferences = load_preferences(root);
     let store = ConfigStore::new(root);
@@ -176,10 +198,14 @@ fn build_panel_internal(
     } else {
         Default::default()
     };
-    let risks = config
-        .as_ref()
-        .map(|config| risk::assess_locals(root, config, &locals, settings, now_unix))
-        .unwrap_or_default();
+    let risks = if let Some(config) = &config {
+        risk::assess_locals_with_cache(root, config, &locals, settings, now_unix, forecast_cache)
+    } else {
+        if let Some(cache) = forecast_cache {
+            *cache = risk::ForecastCache::default();
+        }
+        Default::default()
+    };
     let mut ball_account = None;
     let (mut summary, pages) = if preferences.visible {
         let overrides = risk::summary_overrides(&risks);

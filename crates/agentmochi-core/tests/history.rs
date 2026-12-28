@@ -971,3 +971,92 @@ fn concurrent_writers_and_readers_share_one_database() {
             .is_empty()
     );
 }
+
+#[test]
+fn forecast_scans_past_batch_limit_and_preserves_retention_order_and_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HistoryStore::new(dir.path());
+    let provider = Provider::Deepseek;
+    store.record_sample(provider, 1, 0, METRICS).unwrap();
+    let mut db = raw_connection(&store.path());
+    let tx = db.transaction().unwrap();
+    let limit = agentmochi_core::history::MAX_RANGE_SAMPLES;
+    let now = limit as i64 * 30;
+    {
+        let mut insert = tx
+            .prepare(
+                "INSERT INTO samples(provider, account_id, sampled_unix, metrics_json)
+             VALUES ('deepseek', '1', ?1, ?2)",
+            )
+            .unwrap();
+        for time in (30..=now + 30).step_by(30) {
+            insert.execute((time, METRICS)).unwrap();
+        }
+        insert.execute((now, r#"[{"fixed":true}]"#)).unwrap();
+        insert.execute((now, "invalid JSON")).unwrap();
+    }
+    tx.commit().unwrap();
+    store.record_sample(provider, 2, now, METRICS).unwrap();
+    store
+        .record_sample(Provider::Kimi, 1, now, METRICS)
+        .unwrap();
+
+    let mut reader = store.reader().unwrap();
+    let mut visited = Vec::new();
+    reader
+        .visit_forecast_samples(provider, 1, 0, now, |row| visited.push(row))
+        .unwrap();
+    assert_eq!(visited.len(), limit + 2);
+    assert_eq!(visited[0].sampled_unix, 0);
+    assert_eq!(visited[limit].sampled_unix, now);
+    assert_eq!(visited[limit + 1].metrics_json, r#"[{"fixed":true}]"#);
+    assert_eq!(
+        store
+            .range_samples(provider, 1, 0, now, now, usize::MAX)
+            .unwrap()
+            .len(),
+        limit
+    );
+
+    let short = HistoryStore::with_options(dir.path(), HistoryOptions::new(1, 7));
+    let mut retained = Vec::new();
+    short
+        .reader()
+        .unwrap()
+        .visit_forecast_samples(provider, 1, 0, now, |row| retained.push(row.sampled_unix))
+        .unwrap();
+    assert_eq!(retained[0], now - DAY);
+    assert_eq!(retained.last(), Some(&now));
+    assert!(matches!(
+        reader.visit_forecast_samples(provider, 1, 0, 9 * DAY, |_| {}),
+        Err(HistoryError::Invalid)
+    ));
+}
+
+#[test]
+fn history_token_detects_database_and_wal_without_creating_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("isolated");
+    let store = HistoryStore::new(&root);
+    let empty = store.change_token().unwrap();
+    store
+        .reader()
+        .unwrap()
+        .visit_forecast_samples(Provider::Codex, 7, 0, DAY, |_| panic!("no rows"))
+        .unwrap();
+    assert!(!root.exists());
+    store
+        .record_sample(Provider::Codex, 7, DAY, METRICS)
+        .unwrap();
+    let written = store.change_token().unwrap();
+    assert_ne!(empty, written);
+    assert_eq!(written, store.change_token().unwrap());
+    let wal = root.join("history.sqlite3-wal");
+    fs::write(&wal, b"offline WAL fixture").unwrap();
+    let changed = store.change_token().unwrap();
+    assert_ne!(changed, written);
+    fs::write(&wal, b"other fixture").unwrap();
+    assert_ne!(store.change_token().unwrap(), changed);
+    fs::write(root.join("history.sqlite3-journal"), b"busy fixture").unwrap();
+    assert!(matches!(store.change_token(), Err(HistoryError::Busy)));
+}

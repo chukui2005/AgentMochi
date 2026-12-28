@@ -80,9 +80,25 @@ Var SetupLock
 
 !macro CheckFree file label
     ; Do not attempt to stop a process. A write handle also detects mapped executables.
-    System::Call 'kernel32::CreateFileW(w "${file}", i 0x40000000, i 0, p 0, i 3, i 128, p 0) p.r6'
-    StrCmp $6 -1 ${label}
-    System::Call 'kernel32::CloseHandle(p r6)'
+    ; A just-exited process can still have its image mapped. Recheck for
+    ; at most one second, without sharing, forcing release, or bypassing a lock.
+    StrCpy $R8 10
+    ${Do}
+        System::Call 'kernel32::CreateFileW(w "${file}", i 0x40000000, i 0, p 0, i 3, i 128, p 0) p.r6 ?e'
+        Pop $R9
+        ${If} $6 != -1
+            System::Call 'kernel32::CloseHandle(p r6)'
+            ${ExitDo}
+        ${EndIf}
+        ${If} $R9 != 32
+        ${AndIf} $R9 != 33
+        ${AndIf} $R9 != 5
+            Goto ${label}
+        ${EndIf}
+        StrCmp $R8 0 ${label}
+        IntOp $R8 $R8 - 1
+        Sleep 100
+    ${Loop}
 !macroend
 
 !macro MoveIfPresent from to
