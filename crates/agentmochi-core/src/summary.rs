@@ -42,6 +42,55 @@ pub const QUIET_DOT_MARK: &str = "dot";
 /// 固定/轮播模式的空状态引导格标记。
 pub const GUIDE_MARK: &str = "guide";
 
+/// Appearance of the single taskbar entry, independent of account selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndicatorStyle {
+    #[default]
+    Ring,
+    Inline,
+    Progress,
+}
+
+impl IndicatorStyle {
+    pub fn is_ring(&self) -> bool {
+        *self == Self::Ring
+    }
+}
+
+/// Independent of the retired multi-cell summary modes, including Carousel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderMode {
+    #[default]
+    Auto,
+    Rotate,
+    Parallel,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderLayout {
+    pub mode: ProviderMode,
+    /// Empty follows enabled providers, including any added later.
+    pub providers: Vec<Provider>,
+}
+
+impl ProviderLayout {
+    pub fn is_default(&self) -> bool {
+        self.mode == ProviderMode::Auto && self.providers.is_empty()
+    }
+
+    pub fn includes(&self, provider: Provider) -> bool {
+        self.providers.is_empty() || self.providers.contains(&provider)
+    }
+
+    pub fn validate(&self) -> bool {
+        self.providers.len() <= Provider::ALL.len()
+            && unique_providers(&self.providers).len() == self.providers.len()
+    }
+}
+
 /// 任务栏摘要显示模式。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -227,6 +276,8 @@ pub struct Preferences {
     pub pins: Vec<Provider>,
     pub urgent_first: bool,
     pub mode: SummaryMode,
+    pub indicator_style: IndicatorStyle,
+    pub provider_layout: ProviderLayout,
     /// 固定模式独立保存的 2–4 家服务及顺序。
     pub fixed: Vec<Provider>,
     /// 轮播默认只选置顶；开启后包含全部状态正常的启用服务。
@@ -243,6 +294,8 @@ impl Default for Preferences {
             pins: Vec::new(),
             urgent_first: true,
             mode: SummaryMode::Smart,
+            indicator_style: IndicatorStyle::Ring,
+            provider_layout: ProviderLayout::default(),
             fixed: Vec::new(),
             carousel_all: false,
             carousel_seconds: DEFAULT_CAROUSEL_SECONDS,
@@ -254,6 +307,7 @@ impl Default for Preferences {
 impl Preferences {
     pub fn validate(&self) -> bool {
         (MIN_SLOTS..=MAX_SLOTS).contains(&self.slots)
+            && self.provider_layout.validate()
             && self.pins.len() <= MAX_PINS
             && unique_providers(&self.pins).len() == self.pins.len()
             && (self.fixed.is_empty()
@@ -1046,7 +1100,8 @@ pub fn summarize_with_risk_at_page_lang(
     (summary, pages)
 }
 
-/// Keep the selected account tied to the same read as the tray percentage.
+/// In Ball mode the IDs correspond one-to-one to the returned cells. Keep
+/// the entire rotation here so the UI can advance without fetching data.
 #[allow(clippy::too_many_arguments)]
 pub fn summarize_for_panel(
     input: &SummaryInput,
@@ -1057,13 +1112,17 @@ pub fn summarize_for_panel(
     now_unix: i64,
     carousel_page: Option<usize>,
     language: Language,
-) -> (Summary, usize, Option<u64>) {
+) -> (Summary, usize, Vec<u64>) {
     let slots = preferences.slots.clamp(MIN_SLOTS, MAX_SLOTS) as usize;
     let pins = unique_pins(&preferences.pins);
 
     let mut views: Vec<AccountView> = input
         .accounts
         .iter()
+        .filter(|o| {
+            preferences.mode != SummaryMode::Ball
+                || preferences.provider_layout.includes(o.provider)
+        })
         .map(|observation| match risk.get(&observation.account_id) {
             Some(override_) => evaluate_with_risk(observation, override_),
             None => evaluate(observation),
@@ -1106,6 +1165,38 @@ pub fn summarize_for_panel(
         .collect();
 
     let all_urgent: Vec<&AccountView> = views.iter().filter(|view| view.is_urgent()).collect();
+    if preferences.mode == SummaryMode::Ball {
+        let selected: Vec<&AccountView> = if preferences.provider_layout.mode == ProviderMode::Auto
+        {
+            all_urgent
+                .first()
+                .copied()
+                .filter(|_| preferences.urgent_first)
+                .or_else(|| {
+                    smart_order(&services, &pins, &input.active, preferences.urgent_first)
+                        .iter()
+                        .find_map(|p| services.iter().find(|(k, _)| k == p).map(|(_, v)| v))
+                })
+                .into_iter()
+                .collect()
+        } else {
+            // Provider order is stable across risk and activity updates.
+            services.iter().map(|(_, view)| view).collect()
+        };
+        let (cells, ids) = selected
+            .into_iter()
+            .map(|v| (cell_from_view(v.provider, v), v.account_id))
+            .unzip();
+        return (
+            Summary {
+                visible: preferences.visible,
+                folded: 0,
+                cells,
+            },
+            1,
+            ids,
+        );
+    }
     let urgent_cell = preferences
         .urgent_first
         .then(|| build_urgent_cell(&all_urgent, &views, labels, language))
@@ -1133,31 +1224,7 @@ pub fn summarize_for_panel(
     };
 
     match preferences.mode {
-        SummaryMode::Ball => {
-            let order = smart_order(&services, &pins, &input.active, preferences.urgent_first);
-            let selected = all_urgent
-                .first()
-                .copied()
-                .filter(|_| preferences.urgent_first)
-                .or_else(|| {
-                    order
-                        .iter()
-                        .find_map(|p| services.iter().find(|(k, _)| k == p).map(|(_, v)| v))
-                        .or_else(|| services.first().map(|(_, v)| v))
-                });
-            return (
-                Summary {
-                    visible: preferences.visible,
-                    folded: 0,
-                    cells: selected
-                        .map(|v| cell_from_view(v.provider, v))
-                        .into_iter()
-                        .collect(),
-                },
-                1,
-                selected.map(|v| v.account_id),
-            );
-        }
+        SummaryMode::Ball => unreachable!("handled before legacy grouped modes"),
         SummaryMode::Smart => {
             let order = smart_order(&services, &pins, &input.active, preferences.urgent_first);
             place_order(&mut cells, &mut placed, order, &services, slots);
@@ -1330,7 +1397,7 @@ pub fn summarize_for_panel(
             visible: preferences.visible,
         },
         pages,
-        None,
+        Vec::new(),
     )
 }
 

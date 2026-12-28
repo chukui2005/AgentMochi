@@ -124,6 +124,21 @@ impl View {
         }
         language_changed
     }
+    /// A direct click on a different taskbar item should retarget this
+    /// popup. A second click on the current item keeps the toggle gesture.
+    pub fn switch_from_taskbar(&mut self, id: u64) -> bool {
+        if self.account == Some(id) {
+            return false;
+        }
+        self.interacted = true;
+        self.pending = None;
+        self.pressed = None;
+        self.focus = None;
+        self.pointer = None;
+        self.select(id, 0);
+        true
+    }
+
     fn hit_at(&self, pos: Point) -> Option<Hit> {
         self.controls
             .iter()

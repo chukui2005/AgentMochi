@@ -13,6 +13,7 @@ use windows_sys::Win32::{
     System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*},
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
+mod caption;
 mod nav;
 pub use nav::{Symbol, account_nav, nav, picker, service_picker};
 mod theme;
@@ -29,6 +30,12 @@ pub trait Content: Sized + 'static {
     fn closing(&mut self) {}
     const CLASS: &'static str;
     fn title(&self) -> String;
+    fn english(&self) -> bool;
+    fn frame(&mut self, ui: &mut Ui) -> (Option<Self::Action>, Option<caption::Action>) {
+        background(ui);
+        let content = self.draw(ui);
+        (content, caption::buttons(ui, self.english()))
+    }
     fn draw(&mut self, ui: &mut Ui) -> Option<Self::Action>;
     fn dispatch(window: &Window<Self>, action: Self::Action);
 }
@@ -44,6 +51,16 @@ pub struct Window<T: Content> {
 }
 const WIDTH: f32 = 824.;
 const HEIGHT: f32 = 574.;
+fn size_for(work: overlay::Rect, dpi: u32) -> (i32, i32) {
+    let scale = (overlay::normalize_dpi(dpi) as f32 / 96.)
+        .min((work.width() - 16).max(1) as f32 / WIDTH)
+        .min((work.height() - 16).max(1) as f32 / HEIGHT);
+    (
+        (WIDTH * scale).round().max(1.) as i32,
+        (HEIGHT * scale).round().max(1.) as i32,
+    )
+}
+
 impl<T: Content> Window<T> {
     pub fn build(
         tray_hwnd: HWND,
@@ -62,9 +79,7 @@ impl<T: Content> Window<T> {
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
                 ..Default::default()
             });
-            let scale = GetDpiForSystem() as f32 / 96.;
-            let w = ((WIDTH * scale) as i32).min(work.width() - 16);
-            let h = (((HEIGHT + 36.) * scale) as i32).min(work.height() - 16);
+            let (w, h) = size_for(work, GetDpiForSystem());
             let hwnd = CreateWindowExW(
                 WS_EX_APPWINDOW,
                 class.as_ptr(),
@@ -82,6 +97,33 @@ impl<T: Content> Window<T> {
             if hwnd.is_null() {
                 return None;
             }
+            // After a primary monitor change the system DPI can be stale.
+            let dpi = GetDpiForWindow(hwnd);
+            let (cw, ch) = size_for(work, dpi);
+            if (cw, ch) != (w, h) {
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    work.left + (work.width() - cw) / 2,
+                    work.top + (work.height() - ch) / 2,
+                    cw,
+                    ch,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let scale = (dpi as f32 / 96.)
+                .min(cw as f32 / WIDTH)
+                .min(ch as f32 / HEIGHT);
+            use windows_sys::Win32::Graphics::Dwm::{
+                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+            };
+            // On earlier Windows versions the frame keeps its default corners.
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&DWMWCP_ROUND as *const i32).cast(),
+                size_of::<i32>() as u32,
+            );
             // Borrow the static brand icon, never the changing quota icon.
             // The tray owns it until both independent windows have been destroyed.
             if !tray_hwnd.is_null() {
@@ -171,15 +213,12 @@ impl<T: Content> Window<T> {
                 .min(h as f32 / HEIGHT);
             self.scale.set(scale);
             let hc = glass::contrast();
-            let mut action = None;
+            let (mut action, mut command) = (None, None);
             let (delay, copy) = {
                 let mut slot = self.surface.borrow_mut();
                 let surface = slot.get_or_insert_with(Surface::default);
                 let out = surface.frame(w as usize, h as usize, scale, |ui| {
-                    background(ui);
-                    if let Some(a) = self.state.borrow_mut().draw(ui) {
-                        action = Some(a)
-                    }
+                    (action, command) = self.state.borrow_mut().frame(ui);
                 });
                 if hc {
                     glass::high_contrast(surface.pixels.as_flattened_mut())
@@ -221,7 +260,16 @@ impl<T: Content> Window<T> {
             if self.state.borrow().title() != *self.title.borrow() {
                 self.redraw();
             }
-            if let Some(a) = action {
+            // Post after EndPaint and all surface/state borrows. WM_CLOSE
+            // runs the same pending-save guard and cleanup as Alt+F4.
+            if let Some(command) = command {
+                match command {
+                    caption::Action::Minimize => {
+                        PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0)
+                    }
+                    caption::Action::Close => PostMessageW(hwnd, WM_CLOSE, 0, 0),
+                };
+            } else if let Some(a) = action {
                 T::dispatch(self, a);
                 self.redraw();
             }
@@ -298,6 +346,13 @@ unsafe extern "system" fn proc<T: Content>(
     lp: LPARAM,
 ) -> LRESULT {
     unsafe {
+        // WM_NCCALCSIZE already arrives during CreateWindowEx. Keep WS_CAPTION
+        // for shell semantics, but let the client cover the entire window.
+        match msg {
+            WM_NCCALCSIZE | WM_NCPAINT => return 0,
+            WM_NCACTIVATE => return DefWindowProcW(hwnd, msg, wp, -1),
+            _ => {}
+        }
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Window<T>;
         if ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wp, lp);
@@ -319,6 +374,23 @@ unsafe extern "system" fn proc<T: Content>(
         };
         let mut events = vec![];
         match msg {
+            WM_NCHITTEST => {
+                let mut pt = POINT {
+                    x: lp as i16 as i32,
+                    y: (lp >> 16) as i16 as i32,
+                };
+                let mut client = RECT::default();
+                ScreenToClient(hwnd, &mut pt);
+                GetClientRect(hwnd, &mut client);
+                let scale = win.scale.get();
+                if caption::can_drag(
+                    client.right as f32 / scale,
+                    pos2(pt.x as f32, pt.y as f32) / scale,
+                ) {
+                    return HTCAPTION as LRESULT;
+                }
+                return HTCLIENT as LRESULT;
+            }
             WM_PAINT => {
                 win.paint();
                 return 0;
@@ -355,15 +427,31 @@ unsafe extern "system" fn proc<T: Content>(
             WM_TIMER if wp == 1 => {
                 KillTimer(hwnd, 1);
             }
-            WM_DPICHANGED => {
+            WM_DPICHANGED if lp != 0 => {
                 let r = &*(lp as *const RECT);
+                let mut mi = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let mut bounds = *r;
+                if GetMonitorInfoW(MonitorFromRect(r, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
+                    let a = mi.rcWork;
+                    let (w, h) = size_for(
+                        overlay::Rect::new(a.left, a.top, a.right, a.bottom),
+                        wp as u16 as u32,
+                    );
+                    bounds.left = r.left.clamp(a.left, (a.right - w).max(a.left));
+                    bounds.top = r.top.clamp(a.top, (a.bottom - h).max(a.top));
+                    bounds.right = bounds.left + w;
+                    bounds.bottom = bounds.top + h;
+                }
                 SetWindowPos(
                     hwnd,
                     null_mut(),
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
+                    bounds.left,
+                    bounds.top,
+                    bounds.right - bounds.left,
+                    bounds.bottom - bounds.top,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }

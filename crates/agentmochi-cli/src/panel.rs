@@ -13,8 +13,8 @@ use agentmochi_core::{
     model::{Account, Provider},
     settings::{Language, Settings, SettingsStore, localized},
     summary::{
-        AccountObservation, CarouselClock, DataState, MAX_SLOTS, Preferences, Summary,
-        SummaryInput, SummaryMode, URGENT_MARK, summarize, summarize_with_risk_at_page_lang,
+        AccountObservation, DataState, MAX_SLOTS, Preferences, Summary, SummaryInput, URGENT_MARK,
+        summarize,
     },
 };
 use agentmochi_windows::{Detail, Panel, RingStyle};
@@ -45,50 +45,18 @@ pub fn build_panel_with_settings(
     notice: &str,
     settings: &Settings,
 ) -> Panel {
-    build_panel_internal(root, now_unix, notice, settings, None, None, None).0
+    build_panel_internal(root, now_unix, notice, settings, None)
 }
 
-/// 指定轮播页生成面板；用于测试和可注入时间验证。
-pub fn build_panel_with_settings_and_page(
+/// 常驻线程复用预测历史，选择账号和额度仍随每次读取更新。
+pub(crate) fn build_panel_with_cache(
     root: &Path,
     now_unix: i64,
     notice: &str,
     settings: &Settings,
-    carousel_page: Option<usize>,
-) -> Panel {
-    build_panel_internal(root, now_unix, notice, settings, carousel_page, None, None).0
-}
-
-/// 托盘后台使用轮播时钟生成面板：悬停暂停，移开后重新计满间隔。
-pub fn build_panel_with_clock(
-    root: &Path,
-    now_unix: i64,
-    notice: &str,
-    settings: &Settings,
-    clock: &mut CarouselClock,
-) -> Panel {
-    build_panel_internal(root, now_unix, notice, settings, None, Some(clock), None).0
-}
-
-/// 仅供常驻摘要线程复用历史。轮播、到期判断、风险和面板每次重新计算。
-pub(crate) fn build_panel_with_clock_and_cache(
-    root: &Path,
-    now_unix: i64,
-    notice: &str,
-    settings: &Settings,
-    clock: &mut CarouselClock,
     cache: &mut risk::ForecastCache,
 ) -> Panel {
-    build_panel_internal(
-        root,
-        now_unix,
-        notice,
-        settings,
-        None,
-        Some(clock),
-        Some(cache),
-    )
-    .0
+    build_panel_internal(root, now_unix, notice, settings, Some(cache))
 }
 
 fn ring_style(local: &LocalAccount, settings: &Settings, now: i64) -> RingStyle {
@@ -171,10 +139,8 @@ fn build_panel_internal(
     now_unix: i64,
     notice: &str,
     settings: &Settings,
-    explicit_page: Option<usize>,
-    clock: Option<&mut CarouselClock>,
     forecast_cache: Option<&mut risk::ForecastCache>,
-) -> (Panel, usize) {
+) -> Panel {
     let preferences = load_preferences(root);
     let store = ConfigStore::new(root);
     let config = store.load().ok();
@@ -206,8 +172,8 @@ fn build_panel_internal(
         }
         Default::default()
     };
-    let mut ball_account = None;
-    let (mut summary, pages) = if preferences.visible {
+    let mut indicators = Vec::new();
+    let mut summary = if preferences.visible {
         let overrides = risk::summary_overrides(&risks);
         let labels: std::collections::BTreeMap<u64, String> = locals
             .iter()
@@ -223,71 +189,58 @@ fn build_panel_internal(
             })
             .collect();
         let input = summary_input_from_locals_with_active(&locals, active);
-        let (mut summary, pages, selected) = agentmochi_core::summary::summarize_for_panel(
+        let (mut summary, _, selected) = agentmochi_core::summary::summarize_for_panel(
             &input,
             &preferences,
             &settings.default_map(),
             &labels,
             &overrides,
             now_unix,
-            explicit_page,
+            None,
             settings.language,
         );
-        ball_account = selected;
-        // Keep the CLI and multi-cell progress palette separate from ring risk.
-        if preferences.mode == SummaryMode::Ball
-            && let Some(cell) = summary.cells.first_mut()
-        {
+        for (cell, account_id) in summary.cells.iter_mut().zip(selected) {
             use agentmochi_core::{risk::RiskLevel, summary::Tone};
+            let mut amount_label = None;
             if cell.tone == Tone::Gray {
                 cell.percent = None;
-            } else if let Some(risk) = selected.and_then(|id| overrides.get(&id)) {
+            } else if let Some(risk) = overrides.get(&account_id) {
+                if !settings.privacy
+                    && preferences.indicator_style != agentmochi_core::summary::IndicatorStyle::Ring
+                    && let Some(agentmochi_core::summary::Value::Amount { currency, amount }) =
+                        &risk.primary_value
+                {
+                    amount_label = Some(compact_balance(currency, *amount));
+                }
                 cell.tone = match risk.level {
                     RiskLevel::Normal => Tone::Green,
                     RiskLevel::Warning => Tone::Yellow,
                     RiskLevel::Emergency | RiskLevel::Exhausted => Tone::Red,
                 };
             }
+            indicators.push(agentmochi_windows::Indicator {
+                account_id,
+                ring_style: locals
+                    .iter()
+                    .find(|l| l.account.id == account_id)
+                    .map_or(RingStyle::Standard, |l| ring_style(l, settings, now_unix)),
+                amount: amount_label,
+            });
         }
-        if explicit_page.is_none()
-            && let Some(clock) = clock
-        {
-            if preferences.mode == SummaryMode::Carousel && pages > 1 {
-                let page = clock.page(now_unix, preferences.carousel_seconds, pages);
-                summary = summarize_with_risk_at_page_lang(
-                    &input,
-                    &preferences,
-                    &settings.default_map(),
-                    &labels,
-                    &overrides,
-                    now_unix,
-                    Some(page),
-                    settings.language,
-                )
-                .0;
-            } else if preferences.mode != SummaryMode::Carousel || pages <= 1 {
-                clock.reset();
-            }
-        }
-        (summary, pages)
+        summary
     } else {
-        if let Some(clock) = clock {
-            clock.reset();
+        Summary {
+            visible: false,
+            ..Summary::default()
         }
-        (
-            Summary {
-                visible: false,
-                ..Summary::default()
-            },
-            1,
-        )
     };
     if settings.privacy {
         for cell in &mut summary.cells {
-            cell.text = cell
-                .percent
-                .map(|p| format!("{p}%"))
-                .unwrap_or_else(|| "•••".into());
+            cell.text = match cell.percent {
+                Some(1) if cell.text.trim_start_matches(URGENT_MARK) == "<1%" => "<1%".into(),
+                Some(p) => format!("{p}%"),
+                None => "•••".into(),
+            };
         }
     }
     let rows = locals
@@ -302,22 +255,15 @@ fn build_panel_internal(
             )
         })
         .collect();
-    (
-        Panel {
-            sprite_links,
-            ring_style: locals
-                .iter()
-                .find(|l| Some(l.account.id) == ball_account)
-                .map_or(RingStyle::Standard, |l| ring_style(l, settings, now_unix)),
-            ball_account,
-            summary,
-            preferences,
-            rows,
-            notice: notice.to_owned(),
-            language: settings.language,
-        },
-        pages,
-    )
+    Panel {
+        sprite_links,
+        indicators,
+        summary,
+        preferences,
+        rows,
+        notice: notice.to_owned(),
+        language: settings.language,
+    }
 }
 
 /// 复用 core 的单账号告急判断：只看该账号自己的观测与告急标记。
@@ -511,6 +457,22 @@ fn state_label(state: DataState, language: Language) -> String {
 
 fn exact(value: Decimal) -> String {
     value.normalize().to_string()
+}
+
+// Keep cents on the taskbar. Do not round a real non-zero balance to zero.
+// The hover still uses the original precision.
+fn compact_balance(currency: &str, amount: Decimal) -> String {
+    let rounded = amount.round_dp(2);
+    if (rounded.is_zero() && !amount.is_zero()) || rounded.abs() >= Decimal::from(100_000) {
+        return agentmochi_core::summary::format_amount(currency, amount);
+    }
+    let mut value = money(currency, rounded);
+    if !value.contains('.') {
+        value.push_str(".00");
+    } else if value.split_once('.').is_some_and(|(_, f)| f.len() == 1) {
+        value.push('0');
+    }
+    value
 }
 
 fn money(currency: &str, amount: Decimal) -> String {

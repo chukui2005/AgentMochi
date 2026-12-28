@@ -36,14 +36,14 @@ use windows_sys::Win32::{
         HiDpi::GetDpiForSystem,
         WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-            DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, KillTimer,
-            MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassExW, SW_HIDE,
-            SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SetForegroundWindow, SetTimer,
-            SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD,
-            TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx, ULW_ALPHA, UpdateLayeredWindow,
-            WM_CLOSE, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NULL, WM_RBUTTONUP, WM_TIMER,
-            WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-            WS_POPUP,
+            DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST,
+            IsWindowVisible, KillTimer, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, PostMessageW,
+            RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+            SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+            TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx,
+            ULW_ALPHA, UpdateLayeredWindow, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+            WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
         },
     },
 };
@@ -70,7 +70,7 @@ pub enum PlaybackAction {
 }
 
 const STEP_MS: usize = 25;
-const DURATION_MS: usize = 5000;
+pub(crate) const DURATION_MS: usize = 5000;
 const STEPS: usize = DURATION_MS / STEP_MS;
 
 // Sequences already contain their own motion. Only animate the legacy pose set.
@@ -287,15 +287,24 @@ fn in_rounded_rect(
     dx * dx + dy * dy <= r * r
 }
 
-pub(crate) fn present_orb(hwnd: HWND, side: i32, pixels: &[u8]) -> bool {
-    if !(1..=512).contains(&side) || pixels.len() != 4 * (side * side) as usize {
+pub(crate) fn present_indicator(
+    hwnd: HWND,
+    origin: Option<POINT>,
+    width: i32,
+    height: i32,
+    pixels: &[u8],
+) -> bool {
+    if !(1..=crate::ring::strip::MAX_WIDTH).contains(&width)
+        || !(1..=512).contains(&height)
+        || pixels.len() != 4 * (width * height) as usize
+    {
         return false;
     }
-    let Some(mut s) = Surface::create(side, side) else {
+    let Some(mut s) = Surface::create(width, height) else {
         return false;
     };
     s.pixels_mut(pixels.len()).copy_from_slice(pixels);
-    present_surface(hwnd, &s, side, side)
+    present_surface_at(hwnd, &s, width, height, origin)
 }
 
 /// Draw into a top-down DIB and finish its premultiplied BGRA before publishing.
@@ -326,6 +335,16 @@ pub(crate) fn present_gdi(
 }
 
 fn present_surface(hwnd: HWND, s: &Surface, width: i32, height: i32) -> bool {
+    present_surface_at(hwnd, s, width, height, None)
+}
+
+fn present_surface_at(
+    hwnd: HWND,
+    s: &Surface,
+    width: i32,
+    height: i32,
+    origin: Option<POINT>,
+) -> bool {
     let size = windows_sys::Win32::Foundation::SIZE {
         cx: width,
         cy: height,
@@ -340,7 +359,7 @@ fn present_surface(hwnd: HWND, s: &Surface, width: i32, height: i32) -> bool {
         UpdateLayeredWindow(
             hwnd,
             null_mut(),
-            null(),
+            origin.as_ref().map_or(null(), std::ptr::from_ref),
             &size,
             s.hdc,
             &POINT { x: 0, y: 0 },
@@ -571,15 +590,26 @@ impl CharacterWindow {
         Some(window)
     }
 
-    /// 播放一次提醒事件；完成后完全隐藏并释放资源（新版 5.5 不保留静帧）。
-    pub fn play(&self, event: UiEvent) {
+    pub(crate) fn playing(&self) -> bool {
+        self.shared.state.borrow().event.is_some() && unsafe { IsWindowVisible(self.hwnd) != 0 }
+    }
+
+    /// True only when this account is covered by a visible alert. A duplicate
+    /// must neither restart the timer nor fall through to a Windows banner.
+    pub fn play(&self, event: UiEvent) -> bool {
         if event.kind == EventKind::Recovered {
             self.dismiss_account(event.provider, event.account_id);
-            return;
+            return false;
         }
         self.expire();
         if !may_interrupt(self.shared.state.borrow().event.as_deref(), &event) {
-            return;
+            return crate::event_shows_character(event.kind)
+                && self.playing()
+                && self
+                    .shared
+                    .state
+                    .borrow()
+                    .showing(event.provider, event.account_id);
         }
 
         self.present(
@@ -589,7 +619,7 @@ impl CharacterWindow {
                 title: event.title.clone(),
                 alert: Some(event),
             },
-        );
+        )
     }
 
     pub fn preview(&self, source: SpriteSource, kind: EventKind, title: String) -> bool {
@@ -675,6 +705,13 @@ impl CharacterWindow {
                 0,
                 SWP_NOACTIVATE | SWP_NOOWNERZORDER | 0x0001 | 0x0002, // NOSIZE | NOMOVE
             );
+        }
+        if !self.shared.state.borrow().is_current(&event) {
+            return false;
+        }
+        if !self.playing() {
+            self.hide();
+            return false;
         }
         true
     }
@@ -1248,14 +1285,27 @@ mod tests {
             TEST_SUPPRESSION.set(Some(false));
         }
         let hd = std::env::var_os("MOCHI_HD_PROOF").is_some();
+        let settings = agentmochi_core::settings::Settings::default();
+        let mut notices = crate::tray::alerts::Notices::default();
         for kind in [EventKind::Sleepy, EventKind::Wilted, EventKind::Panic] {
             event.kind = kind;
             let start = std::time::Instant::now();
-            window.play(event.clone());
+            notices.route(
+                &settings,
+                vec![event.clone()],
+                start,
+                |_| panic!(),
+                |e| window.play(e),
+            );
+            assert!(
+                notices.is_empty(),
+                "visible sprite also requested a Windows notification"
+            );
+            assert!(window.playing());
             let started = window.shared.state.borrow().started;
-            window.play(event.clone());
+            assert!(window.play(event.clone()));
             if kind == EventKind::Wilted {
-                window.play(sample(2, EventKind::Sleepy));
+                assert!(!window.play(sample(2, EventKind::Sleepy)));
             }
             assert_eq!(window.shared.state.borrow().started, started);
             assert!(!window.preview(SpriteSource::Gemini, kind, "Preview".into()));
@@ -1307,6 +1357,8 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(3));
             }
             assert!((5000..5200).contains(&started.elapsed().as_millis()));
+            assert!(!window.playing());
+            assert!(notices.is_empty());
             eprintln!("{kind:?} playback {:?}", started.elapsed());
             assert_eq!(unsafe { KillTimer(window.hwnd, TIMER_ID) }, 0);
             let st = window.shared.state.borrow();

@@ -42,6 +42,16 @@ pub struct ExportSummary {
     pub urgent_first: bool,
     #[serde(default)]
     pub mode: SummaryMode,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::summary::IndicatorStyle::is_ring"
+    )]
+    pub indicator_style: crate::summary::IndicatorStyle,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::summary::ProviderLayout::is_default"
+    )]
+    pub provider_layout: crate::summary::ProviderLayout,
     #[serde(default, alias = "fixed_services")]
     pub fixed: Vec<Provider>,
     #[serde(default, alias = "carousel_include_all")]
@@ -109,7 +119,9 @@ impl ExportBundle {
                 slots: preferences.slots,
                 pins: preferences.pins.clone(),
                 urgent_first: preferences.urgent_first,
-                mode: preferences.mode,
+                indicator_style: preferences.indicator_style,
+                provider_layout: preferences.provider_layout.clone(),
+                mode: SummaryMode::Ball,
                 fixed: preferences.fixed.clone(),
                 carousel_all: preferences.carousel_all,
                 carousel_seconds: preferences.carousel_seconds,
@@ -220,7 +232,9 @@ fn validate_bundle(bundle: ExportBundle) -> Result<ImportPlan, ImportError> {
         slots: bundle.summary.slots,
         pins: bundle.summary.pins.clone(),
         urgent_first: bundle.summary.urgent_first,
-        mode: bundle.summary.mode,
+        indicator_style: bundle.summary.indicator_style,
+        provider_layout: bundle.summary.provider_layout.clone(),
+        mode: SummaryMode::Ball,
         fixed: bundle.summary.fixed.clone(),
         carousel_all: bundle.summary.carousel_all,
         carousel_seconds: bundle.summary.carousel_seconds,
@@ -280,6 +294,54 @@ mod tests {
                 enabled: true,
             }],
         }
+    }
+
+    #[test]
+    fn indicator_round_trips_but_legacy_bundles_use_ring() {
+        use crate::summary::IndicatorStyle;
+        let preferences = Preferences {
+            visible: false,
+            pins: vec![Provider::Kimi],
+            mode: SummaryMode::Fixed,
+            indicator_style: IndicatorStyle::Progress,
+            provider_layout: crate::summary::ProviderLayout {
+                mode: crate::summary::ProviderMode::Parallel,
+                providers: vec![Provider::Deepseek, Provider::Codex],
+            },
+            ..Default::default()
+        };
+        let bundle = ExportBundle::from_parts(&Settings::default(), &preferences, &config());
+        let imported = parse_import(bundle.to_json().unwrap().as_bytes())
+            .unwrap()
+            .preferences;
+        assert_eq!(imported.indicator_style, IndicatorStyle::Progress);
+        assert_eq!(imported.provider_layout, preferences.provider_layout);
+        assert_eq!(imported.mode, SummaryMode::Ball);
+        assert_eq!(imported.pins, preferences.pins);
+        assert!(!imported.visible);
+        let mut legacy = serde_json::to_value(bundle).unwrap();
+        legacy["summary"]
+            .as_object_mut()
+            .unwrap()
+            .remove("provider_layout");
+        assert!(
+            parse_import(&serde_json::to_vec(&legacy).unwrap())
+                .unwrap()
+                .preferences
+                .provider_layout
+                .is_default()
+        );
+        legacy["summary"]
+            .as_object_mut()
+            .unwrap()
+            .remove("indicator_style");
+        assert_eq!(
+            parse_import(&serde_json::to_vec(&legacy).unwrap())
+                .unwrap()
+                .preferences
+                .indicator_style,
+            IndicatorStyle::Ring
+        );
     }
 
     #[test]

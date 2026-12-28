@@ -10,9 +10,8 @@ use agentmochi_core::{
     model::{Account, Provider},
     settings::{Settings, SettingsStore},
     summary::{
-        AccountObservation, DataState, MAX_CAROUSEL_SECONDS, MAX_FIXED_SERVICES, MAX_PINS,
-        MIN_CAROUSEL_SECONDS, MIN_FIXED_SERVICES, Preferences, Summary, SummaryInput, SummaryMode,
-        Value, parse_provider_name, summarize_with_context,
+        AccountObservation, DataState, IndicatorStyle, MAX_PINS, Preferences, Summary,
+        SummaryInput, SummaryMode, Value, parse_provider_name, summarize_with_context,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -31,23 +30,34 @@ use crate::{
 
 const PREFERENCES_SCHEMA_VERSION: u32 = 1;
 const PREFERENCES_FILE: &str = "summary.json";
+// v0.1.0 rejects extra fields in summary.json and hides the entire entry.
+// Keep the appearance separate so either executable can still start at login.
+pub(crate) const INDICATOR_FILE: &str = "indicator-style.json";
 const MAX_PREFERENCES_BYTES: usize = 16 * 1024;
 
-pub const SUMMARY_USAGE: &str = "用法：agentmochi summary show | hide | slots <2|3> | pins [服务名...最多 2 个] | urgent <on|off> | mode <ball|smart|quiet|fixed|dots|carousel|active> | fixed [服务名...2–4 个] | carousel <pinned|all|interval 3–60> | active-window <秒> | activity authorize <服务名> <绝对路径> | activity revoke <服务名> | activity status [--json]";
+use agentmochi_core::summary::ProviderLayout;
+
+// Keep the original string for default layouts. The expanded form shares
+// the existing settings transaction and its rollback with the visual style.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum IndicatorFile {
+    Style(IndicatorStyle),
+    Custom {
+        style: IndicatorStyle,
+        layout: ProviderLayout,
+    },
+}
+
+pub const SUMMARY_USAGE: &str = "用法：agentmochi summary show | hide | pins [服务名...最多 2 个] | urgent <on|off> | active-window <秒> | activity authorize <服务名> <绝对路径> | activity revoke <服务名> | activity status [--json]";
 
 /// 摘要命令错误，只包含固定中文提示，不回显任意输入。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SummaryError {
     Usage,
-    Slots,
     TooManyPins,
     DuplicatePin,
     UnknownService,
-    Mode,
-    FixedCount,
-    DuplicateFixed,
-    CarouselScope,
-    CarouselInterval,
     ActiveWindow,
     Activity,
     Io,
@@ -57,20 +67,11 @@ impl fmt::Display for SummaryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage => write!(f, "{SUMMARY_USAGE}"),
-            Self::Slots => write!(f, "格数只能是 2 或 3"),
             Self::TooManyPins => write!(f, "最多置顶两家服务"),
             Self::DuplicatePin => write!(f, "置顶服务不能重复"),
             Self::UnknownService => {
                 write!(f, "未知服务名；运行 agentmochi providers 查看可用名称")
             }
-            Self::Mode => write!(
-                f,
-                "显示模式只能是 smart、quiet、fixed、dots（dot_matrix）、carousel 或 active"
-            ),
-            Self::FixedCount => write!(f, "固定模式需要选择 2–4 家服务，留空可清空选择"),
-            Self::DuplicateFixed => write!(f, "固定模式服务不能重复"),
-            Self::CarouselScope => write!(f, "轮播范围只能是 pinned 或 all"),
-            Self::CarouselInterval => write!(f, "轮播间隔只能是 3–60 秒"),
             Self::ActiveWindow => write!(f, "活跃过期窗口只能是 1–86400 秒"),
             Self::Activity => write!(f, "活跃检测命令无效；请查看 agentmochi summary 帮助"),
             Self::Io => write!(f, "无法写入本地偏好"),
@@ -127,7 +128,10 @@ impl PreferencesFile {
             slots: self.slots,
             pins: self.pins.clone(),
             urgent_first: self.urgent_first,
-            mode: self.mode,
+            indicator_style: IndicatorStyle::Ring,
+            provider_layout: ProviderLayout::default(),
+            // Decode old names strictly but never reinstate a retired layout.
+            mode: SummaryMode::Ball,
             fixed: self.fixed.clone(),
             carousel_all: self.carousel_all,
             carousel_seconds: self.carousel_seconds,
@@ -168,38 +172,102 @@ pub fn load_preferences(root: &Path) -> Preferences {
     if !stored.valid() {
         return hidden_default();
     }
-    stored.to_preferences()
+    let mut prefs = stored.to_preferences();
+    if let Ok(Some(bytes)) = read_indicator(root) {
+        match serde_json::from_slice::<IndicatorFile>(&bytes) {
+            Ok(IndicatorFile::Style(style)) => prefs.indicator_style = style,
+            Ok(IndicatorFile::Custom { style, layout }) if layout.validate() => {
+                prefs.indicator_style = style;
+                prefs.provider_layout = layout;
+            }
+            _ => {}
+        }
+    }
+    prefs
+}
+
+pub(crate) fn read_indicator(root: &Path) -> io::Result<Option<Vec<u8>>> {
+    let file = match fs::File::open(root.join(INDICATOR_FILE)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_PREFERENCES_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_PREFERENCES_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "indicator style",
+        ));
+    }
+    Ok(Some(bytes))
 }
 
 fn hidden_default() -> Preferences {
     Preferences {
         visible: false,
+        mode: SummaryMode::Ball,
         ..Preferences::default()
     }
 }
 
 use agentmochi_core::config::atomic_write;
 
-/// 原子写入独立偏好文件，与 `config.json` 互不影响。
-pub fn save_preferences(root: &Path, preferences: &Preferences) -> io::Result<()> {
+fn encode_selection(preferences: &Preferences) -> io::Result<Vec<u8>> {
     let stored = PreferencesFile {
         schema_version: PREFERENCES_SCHEMA_VERSION,
         visible: preferences.visible,
         slots: preferences.slots,
         pins: preferences.pins.clone(),
         urgent_first: preferences.urgent_first,
-        mode: preferences.mode,
+        mode: SummaryMode::Ball,
         fixed: preferences.fixed.clone(),
         carousel_all: preferences.carousel_all,
         carousel_seconds: preferences.carousel_seconds,
         active_window_seconds: preferences.active_window_seconds,
     };
-    if !stored.valid() {
+    if !stored.valid() || !preferences.provider_layout.validate() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "preferences"));
     }
-    let bytes = serde_json::to_vec_pretty(&stored)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "preferences"))?;
-    atomic_write(&preferences_path(root), &bytes)
+    serde_json::to_vec_pretty(&stored)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "preferences"))
+}
+
+// Visibility and pin commands must still work when the style file is locked.
+pub(crate) fn save_selection(root: &Path, preferences: &Preferences) -> io::Result<()> {
+    atomic_write(&preferences_path(root), &encode_selection(preferences)?)
+}
+
+pub fn save_preferences(root: &Path, preferences: &Preferences) -> io::Result<()> {
+    let bytes = encode_selection(preferences)?;
+    let previous = read_indicator(root)?;
+    let layout = &preferences.provider_layout;
+    let style = serde_json::to_vec(&if layout.is_default() {
+        IndicatorFile::Style(preferences.indicator_style)
+    } else {
+        IndicatorFile::Custom {
+            style: preferences.indicator_style,
+            layout: layout.clone(),
+        }
+    })?;
+    let changed = match &previous {
+        None => !layout.is_default() || preferences.indicator_style != IndicatorStyle::Ring,
+        Some(b) => *b != style,
+    };
+    let path = root.join(INDICATOR_FILE);
+    if changed {
+        atomic_write(&path, &style)?;
+    }
+    // Commit visibility and ordering last. Undo the style if this write fails.
+    let result = atomic_write(&preferences_path(root), &bytes);
+    if changed && result.is_err() {
+        match previous {
+            Some(data) => atomic_write(&path, &data)?,
+            None => fs::remove_file(path)?,
+        }
+    }
+    result
 }
 
 /// 解析 `providers` 列出的服务名。
@@ -214,20 +282,11 @@ pub fn run_command(root: &Path, args: &[&str]) -> Result<String, SummaryError> {
     let message = match args {
         ["show"] => {
             preferences.visible = true;
-            "任务栏摘要已显示".to_owned()
+            "任务栏用量已显示".to_owned()
         }
         ["hide"] => {
             preferences.visible = false;
-            "任务栏摘要已隐藏".to_owned()
-        }
-        ["slots", value] => {
-            let slots = match *value {
-                "2" => 2u8,
-                "3" => 3u8,
-                _ => return Err(SummaryError::Slots),
-            };
-            preferences.slots = slots;
-            format!("任务栏摘要格数已设为 {slots}")
+            "任务栏用量已隐藏".to_owned()
         }
         ["pins", names @ ..] => {
             if names.len() > MAX_PINS {
@@ -260,53 +319,6 @@ pub fn run_command(root: &Path, args: &[&str]) -> Result<String, SummaryError> {
         ["urgent", "off"] => {
             preferences.urgent_first = false;
             "告急优先已关闭".to_owned()
-        }
-        ["mode", value] => {
-            let mode = SummaryMode::parse(value).ok_or(SummaryError::Mode)?;
-            preferences.mode = mode;
-            format!("任务栏显示模式已设为 {}", mode.code())
-        }
-        ["fixed", names @ ..] => {
-            if names.is_empty() {
-                preferences.fixed.clear();
-                "已清空固定模式选择".to_owned()
-            } else {
-                if !(MIN_FIXED_SERVICES..=MAX_FIXED_SERVICES).contains(&names.len()) {
-                    return Err(SummaryError::FixedCount);
-                }
-                let mut fixed: Vec<Provider> = Vec::new();
-                for name in names {
-                    let provider = parse_service(name).ok_or(SummaryError::UnknownService)?;
-                    if fixed.contains(&provider) {
-                        return Err(SummaryError::DuplicateFixed);
-                    }
-                    fixed.push(provider);
-                }
-                let order: Vec<&str> = fixed
-                    .iter()
-                    .map(|provider| provider_segment(*provider))
-                    .collect();
-                preferences.fixed = fixed;
-                format!("固定模式顺序：{}", order.join("、"))
-            }
-        }
-        ["carousel", "pinned"] | ["carousel-scope", "pinned"] => {
-            preferences.carousel_all = false;
-            "轮播范围已设为仅置顶".to_owned()
-        }
-        ["carousel", "all"] | ["carousel-scope", "all"] => {
-            preferences.carousel_all = true;
-            "轮播范围已设为全部正常服务".to_owned()
-        }
-        ["carousel", "interval", value] | ["carousel-interval", value] => {
-            let seconds = value
-                .parse::<u32>()
-                .map_err(|_| SummaryError::CarouselInterval)?;
-            if !(MIN_CAROUSEL_SECONDS..=MAX_CAROUSEL_SECONDS).contains(&seconds) {
-                return Err(SummaryError::CarouselInterval);
-            }
-            preferences.carousel_seconds = seconds;
-            format!("轮播间隔已设为 {seconds} 秒")
         }
         ["active-window", value] => {
             let seconds = value
@@ -351,7 +363,7 @@ pub fn run_command(root: &Path, args: &[&str]) -> Result<String, SummaryError> {
         _ => return Err(SummaryError::Usage),
     };
     if save {
-        save_preferences(root, &preferences).map_err(|_| SummaryError::Io)?;
+        save_selection(root, &preferences).map_err(|_| SummaryError::Io)?;
     }
     Ok(message)
 }

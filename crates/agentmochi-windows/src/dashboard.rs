@@ -90,6 +90,21 @@ pub(super) fn first_preferences(tray: HWND, account: Option<u64>, en: bool) {
     }
 }
 
+pub(super) fn switch_from_taskbar(tray: HWND, id: u64) -> bool {
+    let hwnd = STATE.with(|s| {
+        let mut state = s.try_borrow_mut().ok()?;
+        let p = state.as_mut()?;
+        (p.tray == tray && p.view.switch_from_taskbar(id)).then_some(p.hwnd)
+    });
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            InvalidateRect(hwnd, null_mut(), 0);
+        }
+        return true;
+    }
+    false
+}
+
 pub fn show(
     tray: HWND,
     requests: Rc<RefCell<Vec<Request>>>,

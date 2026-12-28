@@ -1,5 +1,6 @@
 //! Settings drafts and independent account onboarding.
 mod connections;
+mod indicator;
 mod onboarding;
 mod portraits;
 mod relays;
@@ -38,14 +39,14 @@ const PAGES: [(&str, &str, &str, &str); 10] = [
     (
         "通用",
         "General",
-        "设置语言、开机启动、隐私和数据刷新频率。",
-        "Manage language, startup, privacy and data refresh.",
+        "管理启动方式、语言与数据偏好。",
+        "Manage startup, language and data preferences.",
     ),
     (
         "任务栏",
         "Taskbar",
-        "单击任务栏图标查看用量，右键可切换模式。",
-        "Click the taskbar icon for usage. Right-click to switch modes.",
+        "悬停查看剩余用量和重置时间，单击打开仪表盘。",
+        "Hover for remaining usage and reset times. Click to open the dashboard.",
     ),
     (
         "提醒",
@@ -104,7 +105,6 @@ pub struct Labels {
 
     pub autostart: &'static str,
     pub visible: &'static str,
-    pub slots3: &'static str,
     pub urgent: &'static str,
     pub toast: &'static str,
     pub character: &'static str,
@@ -116,11 +116,6 @@ pub struct Labels {
     pub retention: &'static str,
     pub quiet_start: &'static str,
     pub quiet_end: &'static str,
-    pub mode: &'static str,
-    pub fixed: &'static str,
-    pub carousel_all: &'static str,
-    pub carousel_interval: &'static str,
-    pub active_window: &'static str,
     pub skin_note: &'static str,
     pub save: &'static str,
     pub close: &'static str,
@@ -134,10 +129,9 @@ pub fn labels(language: Language) -> Labels {
             title: WINDOW_TITLE_EN,
 
             autostart: "Start when I sign in",
-            visible: "Show taskbar summary",
-            slots3: "Three smart slots (off = two)",
-            urgent: "Urgent services take priority",
-            toast: "Windows notifications",
+            visible: "Show usage on the taskbar",
+            urgent: "Prioritize low usage limits in Auto",
+            toast: "Windows notifications when no sprite is shown",
             character: "Show sprites on alerts",
             quiet_enabled: "Enable custom quiet hours",
             refresh: "Refresh interval (seconds)",
@@ -147,11 +141,6 @@ pub fn labels(language: Language) -> Labels {
             retention: "History retention (days)",
             quiet_start: "Quiet start (HH:MM)",
             quiet_end: "Quiet end (HH:MM)",
-            mode: "Taskbar display mode",
-            fixed: "Choose 2–4 services in display order.",
-            carousel_all: "Rotate normal services (off = pinned only)",
-            carousel_interval: "Carousel interval (3–60 s)",
-            active_window: "Activity expiry (s)",
             skin_note: "Local skins…",
             save: "Save",
             close: "Close",
@@ -163,10 +152,9 @@ pub fn labels(language: Language) -> Labels {
             title: WINDOW_TITLE_ZH,
 
             autostart: "登录 Windows 时启动",
-            visible: "显示任务栏摘要",
-            slots3: "显示三格（关闭时显示两格）",
-            urgent: "优先显示告急服务",
-            toast: "Windows 通知",
+            visible: "在任务栏显示用量",
+            urgent: "自动模式下告急优先",
+            toast: "Windows 通知（未显示精灵时）",
             character: "预警时显示精灵",
             quiet_enabled: "启用自定义免打扰时段",
             refresh: "刷新间隔 · 秒",
@@ -176,36 +164,12 @@ pub fn labels(language: Language) -> Labels {
             retention: "历史保留期 · 天",
             quiet_start: "免打扰开始 · HH:MM",
             quiet_end: "免打扰结束 · HH:MM",
-            mode: "任务栏显示模式",
-            fixed: "按显示顺序选择 2–4 家服务。",
-            carousel_all: "轮播全部正常服务 · 关闭时仅轮播置顶",
-            carousel_interval: "轮播间隔 · 3–60 秒",
-            active_window: "活跃过期窗口 · 秒",
             skin_note: "本地皮肤…",
             save: "保存",
             close: "关闭",
             invalid: "设置无效（请检查阈值倒置、范围或 HH:MM），未保存任何更改。",
             submitted: "已提交保存，更改在后台写入。",
         }
-    }
-}
-
-fn mode_label(language: Language, mode: SummaryMode) -> &'static str {
-    match (language.is_en(), mode) {
-        (false, SummaryMode::Ball) => "用量环",
-        (true, SummaryMode::Ball) => "Quota ring",
-        (false, SummaryMode::Smart) => "智能",
-        (false, SummaryMode::Quiet) => "安静",
-        (false, SummaryMode::Fixed) => "固定",
-        (false, SummaryMode::DotMatrix) => "点阵",
-        (false, SummaryMode::Carousel) => "轮播",
-        (false, SummaryMode::Active) => "活跃",
-        (true, SummaryMode::Smart) => "Smart",
-        (true, SummaryMode::Quiet) => "Quiet",
-        (true, SummaryMode::Fixed) => "Fixed",
-        (true, SummaryMode::DotMatrix) => "Dot matrix",
-        (true, SummaryMode::Carousel) => "Carousel",
-        (true, SummaryMode::Active) => "Active",
     }
 }
 
@@ -220,104 +184,9 @@ fn parse_minutes(raw: &str) -> Option<u16> {
     (hour < 24 && minute < 60).then_some(hour * 60 + minute)
 }
 
-fn mode_hint(mode: SummaryMode, en: bool) -> &'static str {
-    let (zh, eng) = match mode {
-        SummaryMode::Ball => (
-            "中心图标代表当前服务。将鼠标放在用量环上，可查看剩余值和重置时间。",
-            "The icon identifies the service. Hover for remaining usage and reset times.",
-        ),
-        SummaryMode::Smart => (
-            "根据置顶顺序和近期使用情况选择服务。",
-            "Show pinned and recently used services first.",
-        ),
-        SummaryMode::Quiet => (
-            "平时只显示一个圆点，可选择在告急时显示读数。",
-            "Show a single dot between urgent alerts.",
-        ),
-        SummaryMode::Fixed => (
-            "按你指定的顺序显示服务，只有已启用的账号参与。",
-            "Show services in your preferred order. Only enabled accounts appear.",
-        ),
-        SummaryMode::DotMatrix => (
-            "每家服务显示一个小环，悬停查看详细读数。",
-            "Show a small ring for each service. Hover for details.",
-        ),
-        SummaryMode::Carousel => (
-            "每次显示最多两家服务，鼠标悬停时暂停轮播。",
-            "Rotate up to two services at a time. Hover to pause.",
-        ),
-        SummaryMode::Active => (
-            "只读取已授权文件的修改时间。没有近期活动时，按智能模式排序。",
-            "Use authorized file timestamps. Without recent activity, use smart ordering.",
-        ),
-    };
-    if en { eng } else { zh }
-}
-
-fn fixed_selectors(u: &mut Ui, selected: &mut Vec<Provider>, en: bool) {
-    let count = (selected.len() + 1).clamp(2, 4);
-    for index in 0..count {
-        u.horizontal(|u| {
-            u.set_height(ROW);
-            u.label(format!(
-                "{} {}",
-                if en { "Service" } else { "服务" },
-                index + 1
-            ));
-            u.with_layout(Layout::right_to_left(Align::Center), |u| {
-                let empty = if en { "Not selected" } else { "未选择" };
-                let current = selected.get(index).copied();
-                u.add_enabled_ui(index <= selected.len(), |u| {
-                    service_picker(
-                        u,
-                        picker(("fixed", index), 176., 240.),
-                        current,
-                        empty,
-                        |u| {
-                            // egui remembers the popup size on the click frame. Lay out
-                            // every row before applying a change, including a removal.
-                            let clear = nav(u, empty, current.is_none(), None);
-                            let mut picked = None;
-                            for (provider, name) in onboarding::SERVICES {
-                                if index == selected.len() && selected.contains(&provider) {
-                                    continue;
-                                }
-                                if nav(
-                                    u,
-                                    name,
-                                    current == Some(provider),
-                                    Some(Symbol::Service(agentmochi_core::summary::provider_mark(
-                                        provider,
-                                    ))),
-                                ) {
-                                    picked = Some(provider);
-                                }
-                            }
-                            if clear {
-                                if current.is_some() {
-                                    selected.remove(index);
-                                }
-                                u.close();
-                            } else if let Some(provider) = picked {
-                                if let Some(other) = selected.iter().position(|p| *p == provider) {
-                                    selected.swap(index, other);
-                                } else if index == selected.len() {
-                                    selected.push(provider);
-                                } else {
-                                    selected[index] = provider;
-                                }
-                                u.close();
-                            }
-                        },
-                    );
-                });
-            });
-        });
-    }
-}
-
 pub type SettingsWindow = Window<Draft>;
 pub struct Draft {
+    providers: Vec<Provider>,
     account: onboarding::Form,
     saved_privacy: bool,
     connections: connections::Form,
@@ -336,9 +205,6 @@ pub struct Draft {
     cooldown: String,
     start: String,
     end: String,
-    fixed: Vec<Provider>,
-    carousel: String,
-    active: String,
     pub(crate) page: usize,
     notice: String,
     last_notice: String,
@@ -348,9 +214,6 @@ pub struct Draft {
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Repair {
-    Fixed,
-    Carousel,
-    Active,
     QuietStart,
     QuietEnd,
     Refresh,
@@ -422,8 +285,10 @@ impl Draft {
         }
     }
 
-    fn new(f: SettingsForm, notice: &str) -> Self {
+    fn new(mut f: SettingsForm, notice: &str) -> Self {
+        f.summary_mode = SummaryMode::Ball;
         Self {
+            providers: Vec::new(),
             account: Default::default(),
             saved_privacy: f.privacy,
             connections: Default::default(),
@@ -441,9 +306,6 @@ impl Draft {
             cooldown: f.cooldown_minutes.to_string(),
             start: minutes_text(f.quiet_start_minute),
             end: minutes_text(f.quiet_end_minute),
-            fixed: f.fixed_services.clone(),
-            carousel: f.carousel_seconds.to_string(),
-            active: f.active_window_seconds.to_string(),
             form: f,
             page: 0,
             notice: notice.into(),
@@ -454,7 +316,7 @@ impl Draft {
         }
     }
     fn validated(&self) -> Result<SettingsForm, (usize, &'static str, Repair)> {
-        use agentmochi_core::{history::*, settings::*, summary::*};
+        use agentmochi_core::{history::*, settings::*};
         let mut f = self.form.clone();
         let tr = |zh, eng| if f.language.is_en() { eng } else { zh };
         let number = |raw: &str, min, max| {
@@ -516,46 +378,6 @@ impl Draft {
         f.quiet_end_minute = parse_minutes(&self.end)
             .filter(|m| *m != f.quiet_start_minute)
             .ok_or(hours(Repair::QuietEnd))?;
-        if (f.summary_mode == SummaryMode::Fixed || !self.fixed.is_empty())
-            && (!(MIN_FIXED_SERVICES..=MAX_FIXED_SERVICES).contains(&self.fixed.len())
-                || self
-                    .fixed
-                    .iter()
-                    .enumerate()
-                    .any(|(i, p)| self.fixed[..i].contains(p)))
-        {
-            return Err((
-                1,
-                tr(
-                    "固定模式需选择 2–4 家不同服务。",
-                    "Select 2–4 different services for Fixed mode.",
-                ),
-                Repair::Fixed,
-            ));
-        }
-        f.fixed_services.clone_from(&self.fixed);
-        f.carousel_seconds = number(&self.carousel, MIN_CAROUSEL_SECONDS, MAX_CAROUSEL_SECONDS)
-            .ok_or((
-                1,
-                tr(
-                    "轮播间隔需为 3–60 秒。",
-                    "Carousel interval must be 3–60 seconds.",
-                ),
-                Repair::Carousel,
-            ))?;
-        f.active_window_seconds = number(
-            &self.active,
-            MIN_ACTIVE_WINDOW_SECONDS,
-            MAX_ACTIVE_WINDOW_SECONDS,
-        )
-        .ok_or((
-            1,
-            tr(
-                "活跃过期窗口需为 1–86400 秒。",
-                "Activity expiry must be 1–86400 seconds.",
-            ),
-            Repair::Active,
-        ))?;
         if !f.validate() {
             return Err((self.page, labels(f.language).invalid, Repair::Other));
         }
@@ -632,6 +454,10 @@ impl SettingsWindow {
     #[cfg(test)]
     pub fn update(&self, panel: &crate::Panel, _settings: &Settings) {
         self.update_notice(&panel.notice);
+    }
+    pub fn update_providers(&self, providers: Vec<Provider>) {
+        self.state.borrow_mut().providers = providers;
+        self.redraw();
     }
     pub fn update_links(&self, links: agentmochi_core::sprites::Links) {
         self.state.borrow_mut().sprites.update_links(links);
@@ -737,6 +563,9 @@ impl Content for Draft {
         self.clear_secrets();
     }
     const CLASS: &'static str = "AgentMochiSettings";
+    fn english(&self) -> bool {
+        self.form.language.is_en()
+    }
     fn title(&self) -> String {
         labels(self.form.language).title.into()
     }
@@ -912,8 +741,9 @@ impl Content for Draft {
                                 choice(u, &mut f.language, Language::ZhCn, "简体中文");
                             });
                         });
+                        row_rule(u);
                         toggle(u, t.autostart, &mut f.autostart);
-                        toggle(u, t.visible, &mut f.summary_visible);
+                        row_rule(u);
                         toggle(u, if en { "Privacy mode" } else { "隐私模式" }, &mut f.privacy);
                         u.label(
                             RichText::new(if en {
@@ -927,55 +757,22 @@ impl Content for Draft {
                     });
                     group(u, |u| {
                         number(u, t.refresh, &mut self.refresh, Repair::Refresh);
+                        row_rule(u);
                         number(u, t.retention, &mut self.retention, Repair::Retention);
                     });
                 }
                 1 => {
                     group(u, |u| {
-                        u.horizontal(|u| {
-                            u.set_height(ROW);
-                            u.label(t.mode);
-                            u.with_layout(Layout::right_to_left(Align::Center), |u| {
-                                picker("taskbar_mode", 176., 300.).selected_text(mode_label(f.language, f.summary_mode)).show_ui(u, |u| {
-                                    for m in SummaryMode::ALL {
-                                        if nav(u, mode_label(f.language, m), m == f.summary_mode, None) {
-                                            f.summary_mode = m;
-                                            u.close();
-                                        }
-                                    }
-                                });
-                            });
+                        toggle(u, t.visible, &mut f.summary_visible);
+                        row_rule(u);
+                        u.add_enabled_ui(f.summary_visible && f.provider_layout.mode == agentmochi_core::summary::ProviderMode::Auto, |u| {
+                            toggle(u, t.urgent, &mut f.urgent_first);
                         });
-                        toggle(u, t.urgent, &mut f.urgent_first);
-                        if f.summary_mode == SummaryMode::Smart {
-                            let mut three = f.summary_slots == 3;
-                            toggle(u, t.slots3, &mut three);
-                            f.summary_slots = if three { 3 } else { 2 };
-                        }
+                        row_rule(u);
+                        indicator::layout(u, en, &mut f.provider_layout, &self.providers);
                     });
-                    u.label(RichText::new(mode_hint(f.summary_mode, en)).size(13.).color(SUB));
                     u.add_space(8.);
-                    if f.summary_mode == SummaryMode::Ball {
-                        ring_legend(u, en);
-                    }
-                    // Retain all drafts. If a hidden edit is invalid, expose it for repair.
-                    if f.summary_mode == SummaryMode::Fixed || self.repair == Some(Repair::Fixed) {
-                        group(u, |u| {
-                            u.label(t.fixed);
-                            fixed_selectors(u, &mut self.fixed, en);
-                        });
-                    }
-                    if f.summary_mode == SummaryMode::Carousel || self.repair == Some(Repair::Carousel) {
-                        group(u, |u| {
-                            toggle(u, t.carousel_all, &mut f.carousel_all);
-                            number(u, t.carousel_interval, &mut self.carousel, Repair::Carousel);
-                        });
-                    }
-                    if f.summary_mode == SummaryMode::Active || self.repair == Some(Repair::Active) {
-                        group(u, |u| {
-                            number(u, t.active_window, &mut self.active, Repair::Active);
-                        });
-                    }
+                    indicator::picker(u, en, &mut f.indicator_style);
                 }
                 2 => {
                     group(u, |u| {
@@ -1103,7 +900,7 @@ impl Content for Draft {
     }
 }
 #[cfg(test)]
-fn save_settings_frame(
+pub(crate) fn save_settings_frame(
     surface: &agentmochi_ui::surface::Surface,
     name: &str,
     width: usize,
@@ -1149,15 +946,14 @@ mod tests {
             (0, 90., 149., 0, 183),    // sidebar
             (0, 660., 542., 620, 710), // Close next to Save
             (0, 750., 542., 710, 810),
-            (1, 700., 119., 600, 788), // mode picker
+            (1, 766., 119., 724, 788), // ring switch
         ] {
             draft.page = page;
             let mut draw = |event| {
                 surface.input.events.push(event);
                 for _ in 0..2 {
                     surface.frame(824, 574, 1., |ui| {
-                        background(ui);
-                        assert!(draft.draw(ui).is_none());
+                        assert!(draft.frame(ui).0.is_none());
                     });
                 }
                 surface.pixels.clone()
@@ -1177,87 +973,25 @@ mod tests {
         }
     }
     #[test]
-    fn fixed_menu_still_reaches_later_options_after_picking_the_first() {
-        use agentmochi_ui::{
-            egui::{Event, PointerButton, pos2},
-            surface::Surface,
-        };
-        let mut form = SettingsForm::from_parts(&Settings::default(), &Preferences::default(), 300);
-        form.summary_mode = SummaryMode::Fixed;
-        form.fixed_services = vec![Provider::Glm, Provider::Kimi];
-        let mut draft = Draft::new(form, "");
-        draft.page = 1;
-        let mut surface = Surface::default();
-        let mut click = |y, draft: &mut Draft| {
-            let pos = pos2(665., y);
-            surface.input.events.push(Event::PointerMoved(pos));
-            for pressed in [None, Some(true), Some(false), None, None] {
-                if let Some(pressed) = pressed {
-                    surface.input.events.push(Event::PointerButton {
-                        pos,
-                        button: PointerButton::Primary,
-                        pressed,
-                        modifiers: Default::default(),
-                    });
-                }
-                surface.frame(824, 574, 1., |ui| {
-                    background(ui);
-                    assert!(draft.draw(ui).is_none());
-                });
-            }
-        };
-        click(300., &mut draft);
-        click(379., &mut draft);
-        assert_eq!(draft.fixed, [Provider::Deepseek, Provider::Kimi]);
-        click(300., &mut draft);
-        click(417., &mut draft);
-        let saved = draft.validated().unwrap();
-        assert_eq!(saved.fixed_services, [Provider::Kimi, Provider::Deepseek]);
-    }
-
-    #[test]
-    fn settings_roundtrip() {
-        for m in SummaryMode::ALL {
-            let mut form =
+    fn old_drafts_save_as_ring_without_changing_other_preferences() {
+        for mode in SummaryMode::ALL {
+            let mut f =
                 SettingsForm::from_parts(&Settings::default(), &Preferences::default(), 300);
-            form.summary_mode = m;
-            form.fixed_services = vec![Provider::Deepseek, Provider::Kimi];
-            let mut draft = Draft::new(form.clone(), "");
-            assert_eq!(draft.validated(), Ok(form));
-            draft.warning = "0".into();
-            assert!(draft.validated().is_err());
+            f.summary_mode = mode;
+            f.fixed_services = vec![Provider::Kimi, Provider::Deepseek];
+            f.summary_visible = false;
+            f.urgent_first = false;
+            let mut draft = Draft::new(f.clone(), "");
+            f.summary_mode = SummaryMode::Ball;
+            assert_eq!(draft.validated(), Ok(f));
+            draft.warning = "101".into();
+            assert_eq!(draft.validated().unwrap_err().2, Repair::Warning);
             draft.warning = "40".into();
-            draft.carousel = "2".into();
-            assert!(draft.validated().is_err());
-            draft.carousel = "3".into();
             draft.start = "24:00".into();
-            assert!(draft.validated().is_err());
-            draft.start = "09:00".into();
-            draft.fixed = vec![Provider::Kimi, Provider::Kimi];
-            assert!(draft.validated().is_err());
+            assert_eq!(draft.validated().unwrap_err().2, Repair::QuietStart);
+            draft.start = draft.end.clone();
+            assert_eq!(draft.validated().unwrap_err().2, Repair::QuietEnd);
         }
-    }
-
-    #[test]
-    fn errors_identify_hidden_editors_without_changing_the_draft() {
-        let f = SettingsForm::from_parts(&Settings::default(), &Preferences::default(), 300);
-        let mut draft = Draft::new(f, "");
-        draft.form.summary_mode = SummaryMode::Ball;
-        draft.carousel = "61".into();
-        let (page, _, repair) = draft.validated().unwrap_err();
-        assert_eq!((page, repair), (1, Repair::Carousel));
-        draft.carousel = "40".into();
-        draft.start = draft.end.clone();
-        let (page, _, repair) = draft.validated().unwrap_err();
-        assert_eq!((page, repair), (2, Repair::QuietEnd));
-        draft.start = "16:47".into();
-        draft.fixed = vec![Provider::Kimi];
-        assert_eq!(draft.validated().unwrap_err().2, Repair::Fixed);
-        draft.fixed.push(Provider::Codex);
-        let saved = draft.validated().unwrap();
-        assert_eq!(saved.summary_mode, SummaryMode::Ball);
-        assert_eq!(saved.fixed_services, draft.fixed);
-        assert_eq!(saved.carousel_seconds, 40);
     }
 
     #[test]
@@ -1272,16 +1006,19 @@ mod tests {
             } else {
                 Language::EnUs
             };
+            f.summary_mode = SummaryMode::Ball;
             let mut draft = Draft::new(f.clone(), "");
             let w = (824. * scale) as usize;
             let h = (574. * scale) as usize;
             for page in 0..PAGES.len() {
                 draft.page = page;
                 surface.frame(w, h, scale, |ui| {
-                    background(ui);
-                    assert!(draft.draw(ui).is_none());
+                    assert!(draft.frame(ui).0.is_none());
                 });
                 assert_eq!(draft.validated(), Ok(f.clone()));
+                if page < 2 {
+                    save_settings_frame(&surface, &format!("page-{page}-{w}"), w, h);
+                }
                 assert_eq!(surface.pixels[w * 10 + 10], [248, 247, 247, 255]);
                 assert!(surface.pixels.contains(&[235, 99, 37, 255]));
             }

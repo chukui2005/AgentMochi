@@ -407,6 +407,29 @@ fn no_fake_curve_on_error_or_single_sample() {
 }
 
 #[test]
+fn taskbar_retargets_the_open_dashboard_and_discards_old_actions() {
+    let mut board = quotas(2);
+    board.entries.push(Entry {
+        id: 7,
+        provider: "DeepSeek",
+        mark: "DS",
+        ..Default::default()
+    });
+    let mut v = View::new(Some(42), false);
+    frame(&mut v, &board);
+    v.pending = Some(Hit::Tab(42));
+    v.page = Some(0);
+    assert!(v.switch_from_taskbar(7));
+    frame(&mut v, &board);
+    assert_eq!((v.account, v.metric, v.page), (Some(7), 0, None));
+    assert!(!v.first_preferences(Some(42), false));
+    assert!(!v.switch_from_taskbar(7));
+    assert!(v.switch_from_taskbar(42));
+    frame(&mut v, &board);
+    assert_eq!(v.account, Some(42));
+}
+
+#[test]
 fn cold_start_adopts_language_and_account_without_discarding_input() {
     let mut board = quotas(2);
     board.entries.push(Entry {

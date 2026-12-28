@@ -28,7 +28,8 @@ impl Default for Surface {
             v.window_stroke = Stroke::new(1_f32, pal::LINE);
             v.menu_corner_radius = pal::CARD_RADIUS.into();
             v.faint_bg_color = pal::BASE;
-            v.weak_text_color = Some(pal::FAINT);
+            // TextEdit uses the weak color for the search prompt and field hints.
+            v.weak_text_color = Some(pal::SUB);
             v.selection.bg_fill = pal::LINE;
             v.selection.stroke = Stroke::new(1.5_f32, pal::FOCUS);
             v.text_cursor.stroke = v.selection.stroke;

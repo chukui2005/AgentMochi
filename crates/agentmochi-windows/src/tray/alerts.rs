@@ -1,0 +1,232 @@
+//! One presentation per alert. Never queue the Windows copy of a shown sprite.
+use super::{Panel, SUMMARY_POLL_MS, UiEvent, character_window};
+use agentmochi_core::{model::Provider, settings::Settings};
+use std::time::{Duration, Instant};
+
+// Allow one animation and polling jitter, never a backlog after suspend.
+const MAX_WAIT: Duration =
+    Duration::from_millis(character_window::DURATION_MS as u64 + 2 * SUMMARY_POLL_MS as u64);
+const MAX_PENDING: usize = 256;
+
+#[derive(Default)]
+pub(crate) struct Notices(Vec<(Instant, UiEvent)>);
+
+impl Notices {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn dismiss(&mut self, provider: Provider, id: u64) {
+        self.0
+            .retain(|(_, e)| (e.provider, e.account_id) != (provider, id));
+    }
+
+    pub fn retain_enabled(&mut self, panel: &Panel) {
+        self.0.retain(|(_, e)| {
+            panel.rows.iter().any(|row| {
+                let account = &row.account;
+                account.enabled && (account.provider, account.id) == (e.provider, e.account_id)
+            })
+        });
+    }
+
+    pub fn route(
+        &mut self,
+        settings: &Settings,
+        events: Vec<UiEvent>,
+        now: Instant,
+        mut dismiss: impl FnMut(&UiEvent),
+        mut play: impl FnMut(UiEvent) -> bool,
+    ) {
+        let redact = |event: &mut UiEvent| {
+            if settings.privacy {
+                event.redact(
+                    crate::settings_window::service_name(event.provider),
+                    settings.language,
+                );
+            }
+        };
+        self.0.retain_mut(|(created, e)| {
+            redact(e);
+            settings.alerts.toast_enabled && now.saturating_duration_since(*created) < MAX_WAIT
+        });
+
+        let mut next: Vec<UiEvent> = Vec::with_capacity(events.len());
+        let mut selected: Option<usize> = None;
+        let mut events = events.into_iter();
+        while let Some(mut event) = events.next() {
+            if events
+                .as_slice()
+                .iter()
+                .any(|e| (e.provider, e.account_id) == (event.provider, event.account_id))
+            {
+                continue;
+            }
+            self.dismiss(event.provider, event.account_id);
+            redact(&mut event);
+            if !crate::event_shows_character(event.kind) {
+                dismiss(&event);
+            } else if settings.alerts.character_enabled
+                && selected.is_none_or(|i| {
+                    character_window::alert_priority(event.kind)
+                        > character_window::alert_priority(next[i].kind)
+                })
+            {
+                selected = Some(next.len());
+            }
+            next.push(event);
+        }
+
+        if let Some(i) = selected
+            && play(next[i].clone())
+        {
+            next.remove(i);
+        }
+        if settings.alerts.toast_enabled {
+            self.0.extend(next.into_iter().map(|e| (now, e)));
+            self.0.drain(..self.0.len().saturating_sub(MAX_PENDING));
+        }
+    }
+
+    pub fn into_events(self) -> impl Iterator<Item = UiEvent> {
+        self.0.into_iter().map(|(_, e)| e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentmochi_core::{
+        alerts::EventKind::{self, *},
+        settings::Language,
+    };
+
+    fn item(account_id: u64, kind: EventKind) -> UiEvent {
+        UiEvent {
+            provider: Provider::Deepseek,
+            account_id,
+            kind,
+            title: "private alias".into(),
+            body: "private amount".into(),
+            language: Language::ZhCn,
+        }
+    }
+
+    #[test]
+    fn successful_sprite_consumes_the_notice_even_after_it_ends() {
+        for kind in [Sleepy, Wilted, Panic] {
+            let mut notices = Notices::default();
+            let mut s = Settings::default();
+            let now = Instant::now();
+            let mut plays = 0;
+            notices.route(
+                &s,
+                vec![item(1, kind)],
+                now,
+                |_| panic!(),
+                |e| {
+                    plays += 1;
+                    assert_eq!(e.kind, kind);
+                    true
+                },
+            );
+            assert_eq!(plays, 1);
+            assert!(notices.is_empty());
+            notices.route(
+                &s,
+                vec![],
+                now + Duration::from_secs(5),
+                |_| panic!(),
+                |_| panic!(),
+            );
+            assert!(notices.is_empty());
+            notices.route(&s, vec![item(1, kind)], now, |_| panic!(), |_| false);
+            assert_eq!(notices.into_events().collect::<Vec<_>>(), [item(1, kind)]);
+
+            let mut notices = Notices::default();
+            s.alerts.character_enabled = false;
+            notices.route(&s, vec![item(1, kind)], now, |_| panic!(), |_| panic!());
+            assert_eq!(notices.into_events().count(), 1);
+            s.alerts.character_enabled = true;
+            s.alerts.toast_enabled = false;
+            let mut notices = Notices::default();
+            notices.route(&s, vec![item(1, kind)], now, |_| panic!(), |_| false);
+            assert!(notices.is_empty());
+        }
+    }
+
+    #[test]
+    fn latest_state_priority_privacy_and_independent_text_fallback() {
+        let s = Settings {
+            privacy: true,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let mut notices = Notices::default();
+        let mut dismissed = vec![];
+        notices.route(
+            &s,
+            vec![
+                item(1, Sleepy),
+                item(2, Wilted),
+                item(3, Panic),
+                item(4, Error),
+                item(5, Wilted),
+                item(5, Recovered),
+            ],
+            now,
+            |e| dismissed.push(e.account_id),
+            |e| {
+                assert_eq!((e.account_id, e.kind), (2, Wilted));
+                assert!(!e.title.contains("private") && !e.body.contains("private"));
+                true
+            },
+        );
+        assert_eq!(dismissed, [4, 5]);
+        let waiting: Vec<_> = notices.into_events().collect();
+        assert!(
+            waiting
+                .iter()
+                .all(|e| !e.title.contains("private") && !e.body.contains("private"))
+        );
+        assert_eq!(
+            waiting.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            [Sleepy, Panic, Error, Recovered]
+        );
+    }
+
+    #[test]
+    fn waiting_text_honors_replacement_mute_expiry_and_late_privacy() {
+        let mut s = Settings::default();
+        let mut notices = Notices::default();
+        let now = Instant::now();
+        notices.route(
+            &s,
+            vec![
+                item(1, Sleepy),
+                item(2, Panic),
+                item(3, Wilted),
+                item(4, Error),
+            ],
+            now,
+            |_| {},
+            |_| true,
+        );
+        notices.dismiss(Provider::Deepseek, 2);
+        s.privacy = true;
+        notices.route(
+            &s,
+            vec![item(1, Recovered)],
+            now + Duration::from_secs(2),
+            |e| assert_eq!(e.account_id, 1),
+            |_| panic!(),
+        );
+        assert_eq!(notices.0.len(), 2);
+        assert!(notices.0.iter().all(|(_, e)| !e.body.contains("private")));
+        notices.route(&s, vec![], now + MAX_WAIT, |_| panic!(), |_| panic!());
+        assert_eq!(notices.0.len(), 1);
+        assert_eq!(notices.0[0].1.kind, Recovered);
+        notices.retain_enabled(&Panel::default());
+        assert!(notices.is_empty());
+    }
+}

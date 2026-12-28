@@ -461,10 +461,14 @@ fn account_lifecycle_default_summary_and_delete_isolate_other_accounts() {
         now,
     );
     let ball = agentmochi_cli::panel::build_panel(&root, now, "");
-    assert_eq!(ball.ball_account, Some(a.id));
+    assert_eq!(ball.account_at(0), Some(a.id));
     assert_eq!(ball.summary.cells[0].percent, Some(3));
-    agentmochi_cli::summary::run_command(&root, &["mode", "smart"]).unwrap();
-    let summary = agentmochi_cli::summary::build_summary(&root, now);
+    let summary = agentmochi_cli::summary::build_summary_with_settings(
+        &root,
+        now,
+        &Preferences::default(),
+        &Settings::default(),
+    );
     assert_eq!(summary.cells[0].text, "!工作号 3%");
     assert_eq!(summary.cells[0].mark, "OR");
     assert_eq!(summary.cells[0].tone, agentmochi_core::summary::Tone::Red);
@@ -727,6 +731,9 @@ fn settings_form_rejects_inverted_thresholds_without_changing_files() {
     form.language = Language::EnUs;
     form.refresh_seconds = 300;
     form.summary_slots = 2;
+    form.indicator_style = agentmochi_core::summary::IndicatorStyle::Inline;
+    form.provider_layout.mode = agentmochi_core::summary::ProviderMode::Rotate;
+    form.provider_layout.providers = vec![Provider::Codex, Provider::Kimi];
     form.summary_visible = false;
     form.history_retention_days = 9;
     let saved = apply_settings_form(&root, &form, 1_000).unwrap();
@@ -734,6 +741,8 @@ fn settings_form_rejects_inverted_thresholds_without_changing_files() {
     assert_eq!(store.load().unwrap().refresh_seconds, 300);
     let prefs = agentmochi_cli::summary::load_preferences(&root);
     assert_eq!(prefs.slots, 2);
+    assert_eq!(prefs.indicator_style, form.indicator_style);
+    assert_eq!(prefs.provider_layout, form.provider_layout);
     assert!(!prefs.visible);
     assert_eq!(saved.history_retention_days, 9);
     // 面板按保存的语言生成英文标签。

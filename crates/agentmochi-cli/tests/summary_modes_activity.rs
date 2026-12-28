@@ -1,4 +1,4 @@
-//! v0.0.13 任务栏六模式、活跃检测、旧配置迁移与导出隐私的离线集成测试。
+//! 任务栏用量环、活跃检测、旧配置迁移与导出隐私的离线集成测试。
 //! 全部使用临时目录、虚构账号与虚构数值。
 
 use agentmochi_cli::{
@@ -11,7 +11,7 @@ use agentmochi_core::{
     config::ConfigStore,
     model::{Account, Provider},
     settings::Settings,
-    summary::{GUIDE_MARK, QUIET_DOT_MARK, SummaryMode},
+    summary::SummaryMode,
 };
 use std::{
     fs,
@@ -76,7 +76,7 @@ fn set_mtime(path: &Path, unix_seconds: u64) {
 }
 
 #[test]
-fn old_summary_config_keeps_old_fields_and_defaults_to_smart() {
+fn old_summary_config_keeps_old_fields_and_defaults_to_ring() {
     let tmp = tempfile::tempdir().unwrap();
     let (_, root) = store_with(tmp.path(), Vec::new(), 180);
     fs::write(
@@ -89,17 +89,21 @@ fn old_summary_config_keeps_old_fields_and_defaults_to_smart() {
     assert_eq!(prefs.slots, 2);
     assert_eq!(prefs.pins, vec![Provider::Kimi, Provider::Deepseek]);
     assert!(!prefs.urgent_first);
-    assert_eq!(prefs.mode, SummaryMode::Smart);
+    assert_eq!(prefs.mode, SummaryMode::Ball);
+    assert_eq!(
+        prefs.indicator_style,
+        agentmochi_core::summary::IndicatorStyle::Ring
+    );
     assert!(prefs.fixed.is_empty());
     assert!(!prefs.carousel_all);
     assert_eq!(prefs.carousel_seconds, 10);
     assert_eq!(prefs.active_window_seconds, 180);
 
     // 写入一次后保留旧设置并写出新字段。
-    run_command(&root, &["mode", "quiet"]).unwrap();
+    run_command(&root, &["show"]).unwrap();
     let stored: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("summary.json")).unwrap()).unwrap();
-    assert_eq!(stored["mode"], "quiet");
+    assert_eq!(stored["mode"], "ball");
     assert_eq!(stored["slots"], 2);
     assert_eq!(stored["pins"][0], "kimi");
     assert_eq!(stored["urgent_first"], false);
@@ -107,73 +111,34 @@ fn old_summary_config_keeps_old_fields_and_defaults_to_smart() {
 }
 
 #[test]
-fn cli_modes_fixed_carousel_and_active_window_validate_and_persist() {
+fn retired_layout_commands_cannot_change_ring_preferences() {
     let tmp = tempfile::tempdir().unwrap();
     let (_, root) = store_with(tmp.path(), Vec::new(), 180);
-    run_command(&root, &["pins", "deepseek", "kimi"]).unwrap();
-
-    run_command(&root, &["mode", "fixed"]).unwrap();
-    assert_eq!(load_preferences(&root).mode, SummaryMode::Fixed);
-    assert_eq!(
-        load_preferences(&root).pins,
-        vec![Provider::Deepseek, Provider::Kimi]
-    );
-    run_command(&root, &["fixed", "deepseek", "kimi", "glm", "openrouter"]).unwrap();
-    assert_eq!(
-        load_preferences(&root).fixed,
-        vec![
-            Provider::Deepseek,
-            Provider::Kimi,
-            Provider::Glm,
-            Provider::Openrouter
-        ]
-    );
-    for bad in [
-        vec!["fixed", "deepseek"],
-        vec!["fixed", "deepseek", "kimi", "glm", "openrouter", "codex"],
-        vec!["fixed", "deepseek", "deepseek"],
-        vec!["fixed", "unknown", "kimi"],
-        vec!["mode", "unknown"],
+    run_command(&root, &["pins", "kimi"]).unwrap();
+    let file = root.join("summary.json");
+    let before = fs::read(&file).unwrap();
+    for args in [
+        &["slots", "2"][..],
+        &["mode", "quiet"],
+        &["mode", "smart"],
+        &["mode", "active"],
+        &["fixed", "kimi", "deepseek"],
+        &["carousel", "all"],
+        &["carousel", "interval", "15"],
     ] {
-        assert!(run_command(&root, &bad).is_err(), "{bad:?}");
+        assert!(run_command(&root, args).is_err(), "{args:?}");
+        assert_eq!(fs::read(&file).unwrap(), before);
     }
-    run_command(&root, &["fixed"]).unwrap();
-    assert!(load_preferences(&root).fixed.is_empty());
-
-    run_command(&root, &["mode", "carousel"]).unwrap();
-    run_command(&root, &["carousel", "all"]).unwrap();
-    assert!(load_preferences(&root).carousel_all);
-    run_command(&root, &["carousel", "pinned"]).unwrap();
-    assert!(!load_preferences(&root).carousel_all);
-    for (seconds, ok) in [
-        ("2", false),
-        ("3", true),
-        ("10", true),
-        ("60", true),
-        ("61", false),
-        ("abc", false),
-    ] {
-        let result = run_command(&root, &["carousel", "interval", seconds]);
-        assert_eq!(result.is_ok(), ok, "interval {seconds}: {result:?}");
+    for seconds in ["0", "86401"] {
+        assert!(run_command(&root, &["active-window", seconds]).is_err());
     }
-    assert_eq!(load_preferences(&root).carousel_seconds, 60);
-    run_command(&root, &["carousel-interval", "10"]).unwrap();
-    assert_eq!(load_preferences(&root).carousel_seconds, 10);
-
-    assert!(run_command(&root, &["active-window", "0"]).is_err());
-    assert!(run_command(&root, &["active-window", "86401"]).is_err());
-    run_command(&root, &["active-window", "90"]).unwrap();
-    assert_eq!(load_preferences(&root).active_window_seconds, 90);
-
-    for mode in ["smart", "quiet", "fixed", "dots", "carousel", "active"] {
-        run_command(&root, &["mode", mode]).unwrap();
+    for seconds in ["1", "86400"] {
+        run_command(&root, &["active-window", seconds]).unwrap();
+        assert_eq!(
+            load_preferences(&root).active_window_seconds.to_string(),
+            seconds
+        );
     }
-    assert_eq!(load_preferences(&root).mode, SummaryMode::Active);
-    // 切换模式不清空置顶或固定选择。
-    assert_eq!(
-        load_preferences(&root).pins,
-        vec![Provider::Deepseek, Provider::Kimi]
-    );
 }
 
 #[test]
@@ -194,7 +159,7 @@ fn corrupt_or_out_of_range_new_preferences_are_safely_hidden() {
 }
 
 #[test]
-fn quiet_fixed_dot_carousel_build_from_cli_preferences() {
+fn all_historical_layouts_select_one_ring_and_preserve_pins_without_rewriting_on_read() {
     let tmp = tempfile::tempdir().unwrap();
     let now = 1_000i64;
     let (_, root) = store_with(
@@ -228,55 +193,24 @@ fn quiet_fixed_dot_carousel_build_from_cli_preferences() {
         r#"{"kind":"key_limit","currency":"USD","limit_state":"limited","limit":"100","remaining":"50","used":"50"}"#,
     );
 
-    run_command(&root, &["mode", "quiet"]).unwrap();
-    let quiet = build_summary(&root, now);
-    assert_eq!(quiet.cells.len(), 1);
-    assert_eq!(quiet.cells[0].mark, QUIET_DOT_MARK);
-
-    run_command(&root, &["mode", "fixed"]).unwrap();
-    let guide = build_summary(&root, now);
-    assert_eq!(guide.cells[0].mark, GUIDE_MARK);
-    run_command(&root, &["fixed", "openrouter", "deepseek", "kimi"]).unwrap();
-    let fixed = build_summary(&root, now);
-    assert_eq!(
-        fixed
-            .cells
-            .iter()
-            .map(|cell| cell.mark.as_str())
-            .collect::<Vec<_>>(),
-        vec!["OR", "DS", "KM"]
-    );
-
-    run_command(&root, &["mode", "dot_matrix"]).unwrap();
-    let dots = build_summary(&root, now);
-    assert_eq!(dots.cells.len(), 3);
-    assert_eq!(dots.folded, 0);
-
-    run_command(&root, &["mode", "carousel"]).unwrap();
-    run_command(&root, &["carousel", "pinned"]).unwrap();
-    let pinned_guide = build_summary(&root, now);
-    assert_eq!(pinned_guide.cells[0].mark, GUIDE_MARK);
-    run_command(&root, &["pins", "deepseek", "kimi"]).unwrap();
-    run_command(&root, &["carousel", "all"]).unwrap();
-    run_command(&root, &["carousel-interval", "10"]).unwrap();
-    let first = build_summary(&root, 1_000);
-    assert_eq!(
-        first
-            .cells
-            .iter()
-            .map(|cell| cell.mark.as_str())
-            .collect::<Vec<_>>(),
-        vec!["DS", "KM"]
-    );
-    let second = build_summary(&root, 1_010);
-    assert_eq!(
-        second
-            .cells
-            .iter()
-            .map(|cell| cell.mark.as_str())
-            .collect::<Vec<_>>(),
-        vec!["OR"]
-    );
+    for mode in SummaryMode::ALL {
+        let file = root.join("summary.json");
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "schema_version":1,"visible":true,"slots":3,"pins":["kimi","deepseek"],
+            "urgent_first":false,"mode":mode,"carousel_all":true,"fixed":["openrouter","deepseek"]
+        }))
+        .unwrap();
+        fs::write(&file, &bytes).unwrap();
+        let settings = Settings::default();
+        let panel = build_panel_with_settings(&root, now, "", &settings);
+        assert_eq!(panel.preferences.mode, SummaryMode::Ball);
+        assert_eq!(panel.account_at(0), Some(2));
+        assert_eq!(panel.summary.cells.len(), 1);
+        assert_eq!(panel.summary.cells[0].mark, "KM");
+        assert_eq!(panel.summary.folded, 0);
+        assert_eq!(build_summary(&root, now + 20), panel.summary);
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+    }
 }
 
 #[test]
@@ -304,7 +238,6 @@ fn log_authorization_detects_change_within_ten_seconds_expires_and_revokes() {
         1_000,
         r#"{"kind":"balance","currency":"CNY","available":"70"}"#,
     );
-    run_command(&root, &["mode", "active"]).unwrap();
     run_command(&root, &["pins", "kimi"]).unwrap();
     let settings = Settings::default();
 
@@ -314,7 +247,7 @@ fn log_authorization_detects_change_within_ten_seconds_expires_and_revokes() {
     let path = log.to_string_lossy().to_string();
     run_command(&root, &["activity", "authorize", "deepseek", &path]).unwrap();
 
-    // 首次发现只建基线：活跃模式回落智能排序（置顶 KM 优先）。
+    // 首次发现只建基线：用量环按置顶顺序选择（置顶 KM 优先）。
     let baseline = build_panel_with_settings(&root, 1_001, "", &settings);
     assert_eq!(baseline.summary.cells[0].mark, "KM");
     // 修改时间前进后 1 秒内生效（10 秒内）。
@@ -371,7 +304,6 @@ fn quota_decline_repeated_sampling_currency_and_period_reset_rules() {
         1_000,
         r#"{"kind":"balance","currency":"CNY","available":"10"}"#,
     );
-    run_command(&root, &["mode", "active"]).unwrap();
     run_command(&root, &["pins", "kimi"]).unwrap();
     let settings = Settings::default();
 
@@ -526,7 +458,7 @@ fn activity_corrupt_files_and_export_privacy_are_safe() {
 }
 
 #[test]
-fn settings_cli_exposes_and_imports_new_summary_preferences() {
+fn settings_imports_retired_layouts_as_ring_without_leaking_log_paths() {
     let tmp = tempfile::tempdir().unwrap();
     let (_, root) = store_with(
         tmp.path(),
@@ -538,20 +470,12 @@ fn settings_cli_exposes_and_imports_new_summary_preferences() {
     let path_text = log.to_string_lossy().to_string();
     run_command(&root, &["activity", "authorize", "deepseek", &path_text]).unwrap();
 
-    let output = run_cli(tmp.path(), &["settings", "set", "summary-mode", "carousel"]);
-    assert_eq!(output.status.code(), Some(0));
-    let output = run_cli(tmp.path(), &["settings", "set", "carousel-interval", "15"]);
-    assert_eq!(output.status.code(), Some(0));
-    let output = run_cli(tmp.path(), &["settings", "set", "carousel-scope", "all"]);
-    assert_eq!(output.status.code(), Some(0));
     let output = run_cli(tmp.path(), &["settings", "set", "active-window", "240"]);
     assert_eq!(output.status.code(), Some(0));
-    let output = run_cli(
-        tmp.path(),
-        &["settings", "set", "fixed", "deepseek", "kimi", "glm"],
-    );
-    assert_eq!(output.status.code(), Some(0));
     for bad in [
+        vec!["settings", "set", "summary-mode", "carousel"],
+        vec!["settings", "set", "fixed", "deepseek", "kimi"],
+        vec!["settings", "set", "carousel-interval", "15"],
         vec!["settings", "set", "carousel-interval", "2"],
         vec!["settings", "set", "carousel-interval", "61"],
         vec!["settings", "set", "active-window", "0"],
@@ -562,14 +486,8 @@ fn settings_cli_exposes_and_imports_new_summary_preferences() {
         assert_eq!(output.status.code(), Some(1), "{bad:?}");
     }
     let view = settings_cli::settings_view(&root).unwrap();
-    assert_eq!(view.summary.mode, SummaryMode::Carousel);
-    assert_eq!(view.summary.carousel_seconds, 15);
-    assert!(view.summary.carousel_all);
+    assert_eq!(view.summary.mode, SummaryMode::Ball);
     assert_eq!(view.summary.active_window_seconds, 240);
-    assert_eq!(
-        view.summary.fixed,
-        vec![Provider::Deepseek, Provider::Kimi, Provider::Glm]
-    );
     let json = settings_cli::settings_view_json(&root).unwrap();
     assert!(!json.contains("fictional-settings-private"));
 
@@ -578,18 +496,38 @@ fn settings_cli_exposes_and_imports_new_summary_preferences() {
     settings_cli::export_to_file(&root, &export).unwrap();
     let exported = fs::read_to_string(&export).unwrap();
     assert!(!exported.contains("fictional-settings-private"));
-    assert!(exported.contains("\"mode\": \"carousel\""));
+    assert!(exported.contains("\"mode\": \"ball\""));
     assert!(exported.contains("\"fixed\""));
 
     let import_tmp = tempfile::tempdir().unwrap();
     let (_, import_root) = store_with(import_tmp.path(), Vec::new(), 180);
-    let bytes = fs::read(&export).unwrap();
-    let plan = agentmochi_core::transfer::parse_import(&bytes).unwrap();
+    let mut historical: serde_json::Value = serde_json::from_str(&exported).unwrap();
+    let prefs = &mut historical["summary"];
+    prefs["mode"] = "carousel".into();
+    prefs["carousel_seconds"] = 15.into();
+    prefs["carousel_all"] = true.into();
+    prefs["fixed"] = serde_json::json!(["deepseek", "kimi", "glm"]);
+    let plan =
+        agentmochi_core::transfer::parse_import(&serde_json::to_vec(&historical).unwrap()).unwrap();
+    assert_eq!(plan.preferences.mode, SummaryMode::Ball);
     settings_cli::apply_import(&import_root, plan, 1_000).unwrap();
     let imported = load_preferences(&import_root);
-    assert_eq!(imported.mode, SummaryMode::Carousel);
+    assert_eq!(imported.mode, SummaryMode::Ball);
     assert_eq!(imported.carousel_seconds, 15);
     assert!(imported.carousel_all);
+    let view: serde_json::Value =
+        serde_json::from_str(&settings_cli::settings_view_json(&import_root).unwrap()).unwrap();
+    let summary = &view["summary"];
+    assert_eq!(summary["slots"], imported.slots);
+    assert_eq!(
+        summary["fixed"],
+        serde_json::json!(["deepseek", "kimi", "glm"])
+    );
+    assert_eq!(summary["carousel_all"], true);
+    assert_eq!(summary["carousel_seconds"], 15);
+    assert_eq!(summary["mode"], "ball");
+    assert_eq!(summary["indicator_style"], "ring");
+    assert_eq!(summary["provider_layout"]["mode"], "auto");
     assert_eq!(imported.active_window_seconds, 240);
     assert_eq!(
         imported.fixed,
@@ -597,7 +535,7 @@ fn settings_cli_exposes_and_imports_new_summary_preferences() {
     );
     assert!(!import_root.join("activity_sources.json").exists());
 
-    // 旧版导出缺少新字段时按智能模式与默认值导入。
+    // 旧版导出缺少新字段时按用量环与默认值导入。
     let mut old: serde_json::Value = serde_json::from_str(&exported).unwrap();
     let summary = old["summary"].as_object_mut().unwrap();
     for key in [
@@ -610,7 +548,7 @@ fn settings_cli_exposes_and_imports_new_summary_preferences() {
         summary.remove(key);
     }
     let plan = agentmochi_core::transfer::parse_import(&serde_json::to_vec(&old).unwrap()).unwrap();
-    assert_eq!(plan.preferences.mode, SummaryMode::Smart);
+    assert_eq!(plan.preferences.mode, SummaryMode::Ball);
     assert_eq!(plan.preferences.carousel_seconds, 10);
     assert_eq!(plan.preferences.active_window_seconds, 180);
     assert!(plan.preferences.fixed.is_empty());
@@ -665,7 +603,6 @@ fn disabling_account_stops_detection_and_clears_source_activity_immediately() {
         1_000,
         r#"{"kind":"balance","currency":"CNY","available":"10"}"#,
     );
-    run_command(&root, &["mode", "active"]).unwrap();
     run_command(&root, &["pins", "kimi"]).unwrap();
     let settings = Settings::default();
     let _ = build_panel_with_settings(&root, 1_000, "", &settings);
@@ -698,4 +635,84 @@ fn disabling_account_stops_detection_and_clears_source_activity_immediately() {
             .active
             .is_empty()
     );
+}
+
+#[test]
+fn indicator_choice_survives_restart_and_hiding_without_restoring_old_modes() {
+    use agentmochi_core::summary::IndicatorStyle;
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, root) = store_with(tmp.path(), Vec::new(), 180);
+    let mut prefs = load_preferences(&root);
+    for style in [
+        IndicatorStyle::Inline,
+        IndicatorStyle::Progress,
+        IndicatorStyle::Ring,
+    ] {
+        prefs.indicator_style = style;
+        for visible in [false, true] {
+            prefs.visible = visible;
+            agentmochi_cli::summary::save_preferences(&root, &prefs).unwrap();
+            assert_eq!(load_preferences(&root), prefs);
+            let json = fs::read_to_string(root.join("summary.json")).unwrap();
+            assert!(!json.contains("indicator_style"));
+        }
+    }
+}
+
+#[test]
+fn layout_is_separate_from_legacy_summary_and_survives_visibility_commands() {
+    use agentmochi_core::summary::{IndicatorStyle, ProviderMode};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut prefs = load_preferences(root);
+    prefs.indicator_style = IndicatorStyle::Inline;
+    agentmochi_cli::summary::save_preferences(root, &prefs).unwrap();
+    assert!(load_preferences(root).provider_layout.is_default());
+    let legacy = fs::read(root.join("summary.json")).unwrap();
+    for mode in [
+        ProviderMode::Parallel,
+        ProviderMode::Rotate,
+        ProviderMode::Auto,
+    ] {
+        prefs.provider_layout.mode = mode;
+        prefs.provider_layout.providers = Provider::ALL.to_vec();
+        agentmochi_cli::summary::save_preferences(root, &prefs).unwrap();
+        run_command(root, &["hide"]).unwrap();
+        run_command(root, &["show"]).unwrap();
+        assert_eq!(load_preferences(root), prefs);
+        assert_eq!(fs::read(root.join("summary.json")).unwrap(), legacy);
+        let mut invalid = prefs.clone();
+        invalid.provider_layout.providers = vec![Provider::Codex; 2];
+        assert!(agentmochi_cli::summary::save_preferences(root, &invalid).is_err());
+        assert_eq!(load_preferences(root), prefs);
+    }
+}
+
+#[test]
+fn failed_summary_commit_restores_style_and_invalid_style_keeps_visibility() {
+    use agentmochi_core::summary::IndicatorStyle;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut prefs = load_preferences(root);
+    prefs.indicator_style = IndicatorStyle::Inline;
+    let config = root.join("summary.json");
+    let style = root.join("indicator-style.json");
+    fs::create_dir(&config).unwrap();
+    assert!(agentmochi_cli::summary::save_preferences(root, &prefs).is_err());
+    assert!(!style.exists());
+    fs::write(&style, br#""progress""#).unwrap();
+    assert!(agentmochi_cli::summary::save_preferences(root, &prefs).is_err());
+    assert_eq!(fs::read(&style).unwrap(), br#""progress""#);
+    fs::remove_dir(config).unwrap();
+    agentmochi_cli::summary::save_preferences(root, &prefs).unwrap();
+    for bad in [b"bad".as_slice(), &[0u8; 128]] {
+        fs::write(&style, bad).unwrap();
+        let recovered = load_preferences(root);
+        assert!(recovered.visible);
+        assert_eq!(recovered.indicator_style, IndicatorStyle::Ring);
+    }
+    fs::remove_file(&style).unwrap();
+    fs::create_dir(&style).unwrap();
+    agentmochi_cli::summary::run_command(root, &["hide"]).unwrap();
+    assert!(!load_preferences(root).visible);
 }

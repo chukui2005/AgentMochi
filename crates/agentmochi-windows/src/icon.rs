@@ -105,7 +105,55 @@ fn coverage(x: f32, y: f32, pct: Option<u8>, width: f32, style: RingStyle) -> u3
     }
 }
 
-fn hover_ink(color: u32, light: bool, hovered: bool) -> u32 {
+pub(super) fn foreground(light: bool) -> u32 {
+    if light {
+        palette::TEXT
+    } else {
+        palette::BACKGROUND
+    }
+}
+
+pub(super) fn status_ink(tone: Tone, light: bool) -> u32 {
+    match tone {
+        Tone::Yellow => {
+            if light {
+                0xb15c04
+            } else {
+                0xffbf55
+            }
+        }
+        Tone::Red => {
+            if light {
+                0xd03536
+            } else {
+                0xff6761
+            }
+        }
+        _ => foreground(light),
+    }
+}
+
+pub(super) fn provider_ink(mark: &str, light: bool) -> u32 {
+    match mark {
+        "DS" => {
+            if light {
+                0x315ff0
+            } else {
+                0x82b1ff
+            }
+        }
+        "CL" => {
+            if light {
+                0xbd502a
+            } else {
+                0xff996f
+            }
+        }
+        _ => foreground(light),
+    }
+}
+
+pub(super) fn hover_ink(color: u32, light: bool, hovered: bool) -> u32 {
     if !hovered {
         return color;
     }
@@ -172,45 +220,8 @@ pub(crate) fn styled_for_hover(
     } else {
         (style, cell.percent)
     };
-    let ink = if light {
-        palette::TEXT
-    } else {
-        palette::BACKGROUND
-    };
-    let stroke = |tone| match tone {
-        Tone::Yellow => {
-            if light {
-                0xb15c04
-            } else {
-                0xffbf55
-            }
-        }
-        Tone::Red => {
-            if light {
-                0xd03536
-            } else {
-                0xff6761
-            }
-        }
-        _ => ink,
-    };
-    let center = match mark {
-        "DS" => {
-            if light {
-                0x315ff0
-            } else {
-                0x82b1ff
-            }
-        }
-        "CL" => {
-            if light {
-                0xbd502a
-            } else {
-                0xff996f
-            }
-        }
-        _ => ink,
-    };
+    let ink = foreground(light);
+    let center = provider_ink(mark, light);
     let mut result = vec![0; side * side * 4];
     if mask.is_none()
         && let Ok(p) = crate::native::paint(side as u32, side as u32, side as f32 / 32., |c| {
@@ -237,7 +248,7 @@ pub(crate) fn styled_for_hover(
             RingStyle::Standard if pct.is_none() => Tone::Gray,
             _ => cell.tone,
         };
-        let mut color = hover_ink(stroke(tone), light, hovered);
+        let mut color = hover_ink(status_ink(tone, light), light, hovered);
         let mut track = 0;
         for j in 0..SS * SS {
             let coord =

@@ -66,15 +66,26 @@ pub fn definitions() -> FontDefinitions {
             let mut fonts = FontDefinitions::empty();
             let dir = directory().unwrap_or_else(|| PathBuf::from(r"C:\Windows\Fonts"));
             for alternatives in [
-                &["segoeui.ttf", "arial.ttf"][..],
+                &["SegUIVar.ttf", "segoeui.ttf", "arial.ttf"][..],
                 &["msyh.ttc", "msyh.ttf", "msjh.ttc", "simsun.ttc"][..],
                 &["seguisym.ttf"][..],
             ] {
                 for &name in alternatives {
                     let path = dir.join(name);
-                    if let Some(face) = system_face(&path)
+                    if let Some(mut face) = system_face(&path)
                         .or_else(|| std::fs::read(path).ok().map(FontData::from_owned))
                     {
+                        // The second face in the Windows YaHei collection is
+                        // Microsoft YaHei UI. Single-face installs stay at zero.
+                        if name == "msyh.ttc"
+                            && face.font.starts_with(b"ttcf")
+                            && face
+                                .font
+                                .get(8..12)
+                                .is_some_and(|n| n > 1u32.to_be_bytes().as_slice())
+                        {
+                            face.index = 1;
+                        }
                         fonts.font_data.insert(name.into(), face.into());
                         for family in [FontFamily::Proportional, FontFamily::Monospace] {
                             fonts.families.entry(family).or_default().push(name.into());

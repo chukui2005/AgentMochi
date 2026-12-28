@@ -123,10 +123,6 @@ fn cli_preferences_default_and_commands_are_independent_and_atomic() {
     assert_eq!(hidden.slots, 3);
     assert!(hidden.urgent_first);
 
-    let output = run_cli(tmp.path(), &["summary", "slots", "2"]);
-    assert_eq!(output.status.code(), Some(0));
-    assert_eq!(load_preferences(&root).slots, 2);
-
     let output = run_cli(tmp.path(), &["summary", "pins", "kimi", "deepseek"]);
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(
@@ -146,7 +142,7 @@ fn cli_preferences_default_and_commands_are_independent_and_atomic() {
     assert_eq!(output.status.code(), Some(0));
     let restored = load_preferences(&root);
     assert!(restored.visible);
-    assert_eq!(restored.slots, 2);
+    assert_eq!(restored.slots, 3);
     assert!(!restored.urgent_first);
 
     // 偏好写入独立文件，不改动 config.json。
@@ -158,7 +154,7 @@ fn cli_preferences_default_and_commands_are_independent_and_atomic() {
 fn cli_preferences_reject_invalid_values_without_overwriting() {
     let tmp = tempfile::tempdir().unwrap();
     let (_, root) = store_with(tmp.path(), Vec::new());
-    run_command(&root, &["slots", "2"]).unwrap();
+    run_command(&root, &["urgent", "off"]).unwrap();
     let saved = fs::read(root.join("summary.json")).unwrap();
 
     for args in [
@@ -176,7 +172,7 @@ fn cli_preferences_reject_invalid_values_without_overwriting() {
         assert!(output.stdout.is_empty(), "args: {args:?}");
     }
     assert_eq!(fs::read(root.join("summary.json")).unwrap(), saved);
-    assert_eq!(load_preferences(&root).slots, 2);
+    assert!(!load_preferences(&root).urgent_first);
     assert!(load_preferences(&root).visible);
 }
 
@@ -225,16 +221,16 @@ fn corrupt_or_unreadable_preferences_are_safely_hidden() {
 
     // 损坏文件上的命令保留安全隐藏，不因写入恢复为可见。
     fs::write(root.join("summary.json"), "broken").unwrap();
-    run_command(&root, &["slots", "2"]).unwrap();
+    run_command(&root, &["urgent", "off"]).unwrap();
     let preferences = load_preferences(&root);
     assert!(!preferences.visible);
-    assert_eq!(preferences.slots, 2);
+    assert!(!preferences.urgent_first);
 }
 
 #[test]
 fn summary_command_does_not_require_config_or_create_it() {
     let tmp = tempfile::tempdir().unwrap();
-    let output = run_cli(tmp.path(), &["summary", "slots", "2"]);
+    let output = run_cli(tmp.path(), &["summary", "show"]);
     assert_eq!(output.status.code(), Some(0));
     let root = tmp.path().join("AgentMochi");
     assert!(root.join("summary.json").exists());
@@ -343,8 +339,13 @@ fn snapshot_states_cover_unknown_error_stale_and_auth_failure() {
     );
 
     assert_eq!(build_summary(&root, now).cells.len(), 1);
-    run_command(&root, &["mode", "smart"]).unwrap();
-    let summary = build_summary(&root, now);
+    // The offline aggregate still covers the states of services not selected by the ring.
+    let summary = summary::build_summary_with_settings(
+        &root,
+        now,
+        &Preferences::default(),
+        &Default::default(),
+    );
     assert_eq!(
         summary
             .cells
@@ -474,8 +475,13 @@ fn openrouter_key_limit_uses_checked_positive_denominator() {
     );
 
     assert_eq!(build_summary(&root, now).cells.len(), 1);
-    run_command(&root, &["mode", "smart"]).unwrap();
-    let summary = build_summary(&root, now);
+    // The offline aggregate still covers the states of services not selected by the ring.
+    let summary = summary::build_summary_with_settings(
+        &root,
+        now,
+        &Preferences::default(),
+        &Default::default(),
+    );
     // 同服务多账号去重后仍有极小正值与耗尽两个告急账号，按账号计数合并。
     assert_eq!(
         summary.cells,
@@ -594,7 +600,7 @@ fn openrouter_key_limit_uses_checked_positive_denominator() {
 }
 
 #[test]
-fn preferences_control_pins_slots_urgent_and_visibility_in_built_summary() {
+fn preferences_control_pins_urgent_and_visibility_in_built_summary() {
     let tmp = tempfile::tempdir().unwrap();
     let now = 1_000i64;
     let accounts = vec![
@@ -631,46 +637,20 @@ fn preferences_control_pins_slots_urgent_and_visibility_in_built_summary() {
 
     // 单球聚焦最紧急账号，转回智能后保留多格语义。
     let ball = agentmochi_cli::panel::build_panel(&root, now, "");
-    assert_eq!(ball.ball_account, Some(3));
+    assert_eq!(ball.account_at(0), Some(3));
     assert_eq!(ball.summary.cells.len(), 1);
     assert_eq!(ball.summary.cells[0].percent, Some(10));
     assert_eq!(ball.summary.folded, 0);
-    run_command(&root, &["mode", "smart"]).unwrap();
-    let default = build_summary(&root, now);
-    assert_eq!(
-        default
-            .cells
-            .iter()
-            .map(|cell| (cell.mark.as_str(), cell.text.as_str()))
-            .collect::<Vec<_>>(),
-        vec![("OR", "!10%"), ("DS", "¥80"), ("KM", "¥70")]
-    );
-    assert_eq!(default.folded, 1);
-
     run_command(&root, &["pins", "deepseek", "kimi"]).unwrap();
-    run_command(&root, &["slots", "2"]).unwrap();
     let pinned = build_summary(&root, now);
-    assert_eq!(
-        pinned
-            .cells
-            .iter()
-            .map(|cell| (cell.mark.as_str(), cell.text.as_str()))
-            .collect::<Vec<_>>(),
-        vec![("OR", "!10%"), ("DS", "¥80")]
-    );
-    assert_eq!(pinned.folded, 2);
-
+    assert_eq!(pinned.cells.len(), 1);
+    assert_eq!(pinned.cells[0].mark, "OR");
+    assert_eq!(pinned.folded, 0);
     run_command(&root, &["urgent", "off"]).unwrap();
     let no_urgent = build_summary(&root, now);
-    assert_eq!(
-        no_urgent
-            .cells
-            .iter()
-            .map(|cell| (cell.mark.as_str(), cell.text.as_str()))
-            .collect::<Vec<_>>(),
-        vec![("DS", "¥80"), ("KM", "¥70")]
-    );
-    assert_eq!(no_urgent.folded, 2);
+    assert_eq!(no_urgent.cells.len(), 1);
+    assert_eq!(no_urgent.cells[0].mark, "DS");
+    assert_eq!(no_urgent.folded, 0);
 
     run_command(&root, &["hide"]).unwrap();
     let hidden = build_summary(&root, now);
@@ -771,7 +751,11 @@ fn monitor_service_on_empty_root_keeps_empty_summary_and_creates_nothing() {
     assert!(!root.exists());
 }
 
-fn sample_codex(root: &Path, now: i64) {
+// The explicit Codex session is process-global, even across temporary roots.
+static CODEX_SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn sample_codex(root: &Path, now: i64) -> std::sync::MutexGuard<'static, ()> {
+    let guard = CODEX_SESSION.lock().unwrap_or_else(|err| err.into_inner());
     use agentmochi_cli::quota::{CODEX_SOURCE, QuotaDetail, QuotaOutput};
     use agentmochi_core::model::QuotaWindow;
     let windows = [(10080, 95, 900), (300, 24, 60)].map(|(duration, used, reset)| {
@@ -799,6 +783,90 @@ fn sample_codex(root: &Path, now: i64) {
         ),
     )
     .unwrap();
+    guard
+}
+
+#[test]
+fn taskbar_layout_selects_one_account_per_provider_without_filtering_dashboard() {
+    use agentmochi_cli::panel::{build_panel, build_panel_with_settings};
+    use agentmochi_core::{
+        settings::Settings,
+        summary::{IndicatorStyle, ProviderMode},
+    };
+    use agentmochi_windows::RingStyle;
+    let dir = tempfile::tempdir().unwrap();
+    let (_, root) = store_with(
+        dir.path(),
+        vec![
+            account(2, Provider::Deepseek, "secondary", true),
+            account(1, Provider::Deepseek, "main", true),
+            account(7, Provider::Codex, "Demo", true),
+            account(5, Provider::Kimi, "urgent", true),
+            account(8, Provider::Glm, "disabled", false),
+        ],
+    );
+    let now = now_unix();
+    let _session = sample_codex(&root, now);
+    for (provider, id, value) in [(Provider::Kimi, 5, "0"), (Provider::Deepseek, 1, "23.45")] {
+        write_snapshot(
+            &root,
+            provider,
+            id,
+            "ok",
+            Some(now),
+            &format!(r#"{{"kind":"balance","currency":"CNY","available":"{value}"}}"#),
+        );
+    }
+    let mut prefs = load_preferences(&root);
+    prefs.indicator_style = IndicatorStyle::Progress;
+    assert_eq!(build_panel(&root, now, "").account_at(0), Some(5));
+    prefs.provider_layout.providers = vec![Provider::Deepseek, Provider::Codex];
+    for mode in [ProviderMode::Rotate, ProviderMode::Parallel] {
+        prefs.provider_layout.mode = mode;
+        summary::save_preferences(&root, &prefs).unwrap();
+        let panel = build_panel(&root, now, "");
+        assert_eq!(panel.rows.len(), 4);
+        assert_eq!(panel.indicators.len(), 2);
+        assert_eq!(panel.summary.cells.len(), 2);
+        assert_eq!(panel.account_at(0), Some(7));
+        assert_eq!(
+            panel.indicators[0].ring_style,
+            RingStyle::Split([(76, Tone::Green), (5, Tone::Red)])
+        );
+        assert_eq!(panel.summary.cells[0].percent, Some(5));
+        assert_eq!(panel.account_at(1), Some(1));
+        assert_eq!(panel.indicators[1].amount.as_deref(), Some("¥23.45"));
+        assert_eq!(panel.indicators[1].ring_style, RingStyle::Balance);
+        assert_eq!(panel.summary.cells[1].percent, None);
+        let private = build_panel_with_settings(
+            &root,
+            now,
+            "",
+            &Settings {
+                privacy: true,
+                ..Default::default()
+            },
+        );
+        assert!(private.indicators.iter().all(|item| item.amount.is_none()));
+        assert_eq!(private.summary.cells[1].text, "•••");
+    }
+    prefs.provider_layout.mode = ProviderMode::Auto;
+    prefs.provider_layout.providers = vec![Provider::Deepseek];
+    summary::save_preferences(&root, &prefs).unwrap();
+    assert_eq!(build_panel(&root, now, "").account_at(0), Some(1));
+    prefs.provider_layout.providers = vec![Provider::Glm];
+    for mode in [
+        ProviderMode::Auto,
+        ProviderMode::Parallel,
+        ProviderMode::Rotate,
+    ] {
+        prefs.provider_layout.mode = mode;
+        summary::save_preferences(&root, &prefs).unwrap();
+        let empty = build_panel(&root, now, "");
+        assert!(empty.summary.cells.is_empty());
+        assert!(empty.indicators.is_empty());
+        assert_eq!(empty.rows.len(), 4);
+    }
 }
 
 #[test]
@@ -808,15 +876,15 @@ fn codex_session_is_ephemeral_and_resets_independently() {
     let dir = tempfile::tempdir().unwrap();
     let (_, root) = store_with(dir.path(), vec![account(7, Provider::Codex, "Demo", true)]);
     let now = now_unix();
-    sample_codex(&root, now);
+    let _session = sample_codex(&root, now);
     let panel = build_panel(&root, now, "");
     assert_eq!(
-        panel.ring_style,
+        panel.indicators[0].ring_style,
         RingStyle::Split([(76, Tone::Green), (5, Tone::Red)])
     );
     assert_eq!(panel.summary.cells[0].percent, Some(5));
     assert_eq!(
-        build_panel(&root, now + 60, "").ring_style,
+        build_panel(&root, now + 60, "").indicators[0].ring_style,
         RingStyle::Standard
     );
     assert_eq!(
@@ -831,6 +899,6 @@ fn codex_session_is_ephemeral_and_resets_independently() {
 fn codex_split_desktop() {
     let dir = tempfile::tempdir().unwrap();
     let (_, root) = store_with(dir.path(), vec![account(7, Provider::Codex, "Demo", true)]);
-    sample_codex(&root, now_unix());
+    let _session = sample_codex(&root, now_unix());
     agentmochi_windows::run_tray_with(Some(Box::new(MonitorService::new(root)))).unwrap();
 }

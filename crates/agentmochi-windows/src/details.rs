@@ -5,7 +5,7 @@ use crate::{
     overlay,
     panels::*,
 };
-use agentmochi_core::{settings::localized, summary::Summary};
+use agentmochi_core::settings::localized;
 use agentmochi_ui::egui::{Color32, RichText, Ui};
 use std::{cell::RefCell, rc::Rc};
 use windows_sys::Win32::Foundation::HWND;
@@ -13,7 +13,7 @@ use windows_sys::Win32::Foundation::HWND;
 pub type Details = Window<Accounts>;
 pub struct Accounts {
     panel: Panel,
-    summary: Summary,
+
     view: View,
     selected: Option<u64>,
     notice: Option<String>,
@@ -22,7 +22,7 @@ impl Default for Accounts {
     fn default() -> Self {
         Self {
             panel: Panel::default(),
-            summary: Summary::default(),
+
             view: View::All,
             selected: None,
             notice: None,
@@ -33,26 +33,26 @@ impl Details {
     pub fn create(tray: HWND, q: Rc<RefCell<Vec<Request>>>) -> Option<Rc<Self>> {
         Self::build(tray, q, Accounts::default())
     }
-    pub fn show(&self, view: View, hint: Option<&str>, panel: &Panel, summary: &Summary) {
+    pub fn show(&self, view: View, hint: Option<&str>, panel: &Panel) {
         {
             let mut s = self.state.borrow_mut();
             s.panel = panel.clone();
-            s.summary = summary.clone();
+
             s.view = view;
             s.notice = hint.map(str::to_owned);
         }
         self.open();
     }
-    pub fn update(&self, panel: &Panel, summary: &Summary) {
+    pub fn update(&self, panel: &Panel) {
         if !self.visible() {
             return;
         }
         let mut s = self.state.borrow_mut();
-        if s.panel == *panel && s.summary == *summary {
+        if s.panel == *panel {
             return;
         }
         s.panel = panel.clone();
-        s.summary = summary.clone();
+
         drop(s);
         self.redraw();
     }
@@ -63,7 +63,7 @@ impl Details {
 }
 impl Accounts {
     fn rows(&mut self) -> Vec<usize> {
-        let rows = interact::view_rows(&self.panel, &self.summary, &self.view);
+        let rows = interact::view_rows(&self.panel, &self.view);
         if !rows
             .iter()
             .any(|i| Some(self.panel.rows[*i].account.id) == self.selected)
@@ -125,6 +125,9 @@ impl Content for Accounts {
         *self = Self::default();
     }
     const CLASS: &'static str = "AgentMochiDetails";
+    fn english(&self) -> bool {
+        self.panel.language.is_en()
+    }
     fn title(&self) -> String {
         format!(
             "AgentMochi · {}",
@@ -424,6 +427,24 @@ mod tests {
         assert!(s.selection().is_none());
     }
     #[test]
+    fn details_share_the_caption_and_keep_the_selected_account_at_each_scale() {
+        let mut data = Accounts {
+            panel: sample(),
+            view: View::Account(1),
+            ..Default::default()
+        };
+        let mut surface = agentmochi_ui::surface::Surface::default();
+        for (w, h, scale) in [(824, 574, 1.), (1236, 861, 1.5), (824, 574, 1.)] {
+            surface.frame(w, h, scale, |ui| {
+                let (command, caption) = data.frame(ui);
+                assert!(command.is_none() && caption.is_none());
+            });
+            assert_eq!(data.selected, Some(1));
+            crate::settings_window::save_settings_frame(&surface, &format!("details-{w}"), w, h);
+        }
+    }
+
+    #[test]
     fn long_english_details_scroll_without_switching_account() {
         use agentmochi_ui::{
             egui::{Event, Modifiers, MouseWheelUnit, TouchPhase, pos2, vec2},
@@ -441,8 +462,7 @@ mod tests {
         let mut surface = Surface::default();
         let render = |surface: &mut Surface, s: &mut Accounts| {
             surface.frame(1030, 718, 1.25, |ui| {
-                background(ui);
-                assert!(s.draw(ui).is_none());
+                assert!(s.frame(ui).0.is_none());
             });
         };
         surface
@@ -523,7 +543,104 @@ mod tests {
             assert!(GetWindow(hwnd, GW_OWNER).is_null());
         };
         settings.show(&Settings::default(), &Preferences::default(), 300, "");
+        let check_caption = |h| unsafe {
+            let mut client = Default::default();
+            let mut window = Default::default();
+            GetClientRect(h, &mut client);
+            GetWindowRect(h, &mut window);
+            assert_eq!(client.right, window.right - window.left);
+            assert_eq!(client.bottom, window.bottom - window.top);
+            let scale = (GetDpiForWindow(h) as f32 / 96.)
+                .min(client.right as f32 / 824.)
+                .min(client.bottom as f32 / 574.);
+            let hit = |x: f32, y: f32| {
+                let mut p = windows_sys::Win32::Foundation::POINT {
+                    x: (x * scale) as i32,
+                    y: (y * scale) as i32,
+                };
+                ClientToScreen(h, &mut p);
+                SendMessageW(
+                    h,
+                    WM_NCHITTEST,
+                    0,
+                    ((p.y as isize) << 16) | (p.x as u16 as isize),
+                ) as u32
+            };
+            assert_eq!(hit(30., 32.), HTCAPTION);
+            assert_eq!(hit(360., 25.), HTCAPTION);
+            assert_eq!(hit(755., 18.), HTCLIENT);
+            assert_eq!(hit(801., 18.), HTCLIENT);
+            assert_eq!(hit(80., 68.), HTCLIENT);
+            assert!(!GetSystemMenu(h, 0).is_null());
+        };
+        let check_displays = |h| unsafe {
+            use windows_sys::Win32::Foundation::RECT;
+            unsafe extern "system" fn monitor(
+                m: HMONITOR,
+                _: HDC,
+                _: *mut RECT,
+                data: isize,
+            ) -> i32 {
+                let screens = unsafe { &mut *(data as *mut Vec<RECT>) };
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if unsafe { GetMonitorInfoW(m, &mut info) } != 0 {
+                    screens.push(info.rcWork);
+                }
+                1
+            }
+            let mut screens = Vec::<RECT>::new();
+            assert_ne!(
+                EnumDisplayMonitors(
+                    null_mut(),
+                    std::ptr::null(),
+                    Some(monitor),
+                    (&mut screens as *mut Vec<RECT>) as isize
+                ),
+                0
+            );
+            assert!(!screens.is_empty());
+            screens.sort_by_key(|s| (s.left, s.top));
+            // Do not change any monitor settings. A return trip exposes cumulative rounding.
+            for a in screens.iter().chain(screens.iter().rev()) {
+                if a.right - a.left < 1300 || a.bottom - a.top < 920 {
+                    continue;
+                }
+                assert_ne!(
+                    SetWindowPos(
+                        h,
+                        null_mut(),
+                        a.left + 24,
+                        a.top + 24,
+                        0,
+                        0,
+                        SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE
+                    ),
+                    0
+                );
+                pump(h, 150);
+                check_caption(h);
+                let dpi = GetDpiForWindow(h) as f32;
+                let mut r = RECT::default();
+                GetClientRect(h, &mut r);
+                eprintln!(
+                    "display left={} dpi={dpi} client={}x{}",
+                    a.left, r.right, r.bottom
+                );
+                let scale = (dpi / 96.)
+                    .min((a.right - a.left - 16) as f32 / 824.)
+                    .min((a.bottom - a.top - 16) as f32 / 574.);
+                assert_eq!(
+                    (r.right, r.bottom),
+                    ((824. * scale).round() as i32, (574. * scale).round() as i32)
+                );
+            }
+        };
         check_normal_window(settings.hwnd);
+        check_displays(settings.hwnd);
+        check_caption(settings.hwnd);
         assert!(settings.visible());
         let h = settings.hwnd;
         for i in 0..4 {
@@ -536,18 +653,10 @@ mod tests {
                 crate::glass::check_idle(h, "settings");
             }
             if i == 1 {
+                // An old dropdown target and adjacent whitespace must do nothing.
                 click(h, 700., 119.);
-                pump(h, hold);
-                unsafe {
-                    SendMessageW(h, WM_KEYDOWN, 27, 0);
-                    SendMessageW(h, WM_KEYUP, 27, 0);
-                }
-                pump(h, 70);
+                pump(h, 60);
                 assert!(settings.visible());
-                click(h, 700., 119.);
-                pump(h, 90);
-                click(h, 700., 387.); // Last menu entry: quota ring
-                pump(h, 90);
             }
         }
         click(h, 90., 111.);
@@ -562,17 +671,15 @@ mod tests {
             pump(h, 60);
         }
         // Change a numeric field, leave the page, receive a snapshot and return.
-        click(h, 732., 358.); // Refresh interval, below privacy guidance.
+        click(h, 732., 314.); // Refresh interval, below privacy guidance.
         unsafe {
             SendMessageW(h, WM_KEYDOWN, 35, 0);
             SendMessageW(h, WM_KEYUP, 35, 0);
             SendMessageW(h, WM_CHAR, 49, 0);
         }
         pump(h, 70);
-        unsafe {
-            ShowWindow(h, SW_MINIMIZE);
-        }
-        pump(h, 60);
+        click(h, 755., 18.);
+        pump(h, 100);
         assert_ne!(unsafe { IsIconic(h) }, 0);
         settings.open();
         pump(h, 60);
@@ -590,14 +697,17 @@ mod tests {
                 panic!("expected one settings save");
             };
             assert_eq!(f.summary_mode, agentmochi_core::summary::SummaryMode::Ball);
+            assert!(f.summary_visible);
             assert_eq!(f.refresh_seconds, 3001);
             assert_ne!(f.autostart, Settings::default().autostart);
         }
         settings.destroy();
         let details = Details::create(null_mut(), q.clone()).unwrap();
         let p = sample();
-        details.show(View::All, None, &p, &p.summary);
+        details.show(View::All, None, &p);
         check_normal_window(details.hwnd);
+        check_caption(details.hwnd);
+        check_displays(details.hwnd);
         pump(details.hwnd, hold);
         crate::glass::check_idle(details.hwnd, "details");
         click(details.hwnd, 95., 149.);
@@ -612,6 +722,22 @@ mod tests {
         assert_eq!(q.borrow().len(), 1);
         Accounts::dispatch(&details, Command::All);
         assert_eq!(details.state.borrow_mut().rows(), vec![0, 1, 2]);
+        click(details.hwnd, 801., 18.);
+        pump(details.hwnd, 60);
+        assert!(!details.visible());
+        details.show(View::All, None, &p);
+        unsafe {
+            // Win32 routes Alt+F4 through WM_SYSCOMMAND and WM_CLOSE.
+            SendMessageW(details.hwnd, WM_SYSKEYDOWN, 0x73, 1 << 29);
+            SendMessageW(
+                details.hwnd,
+                WM_SYSKEYUP,
+                0x73,
+                (1 << 29) | (1 << 30) | (1 << 31),
+            );
+        }
+        pump(details.hwnd, 80);
+        assert!(!details.visible());
         details.destroy();
     }
 }

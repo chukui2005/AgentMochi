@@ -86,13 +86,17 @@ pub struct SettingsView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SummaryView {
     pub visible: bool,
+    // Read-only v1 fields for scripts and downgrade checks. Rendering uses
+    // indicator_style and provider_layout, never the retired layout controls.
     pub slots: u8,
-    pub pins: Vec<agentmochi_core::model::Provider>,
-    pub urgent_first: bool,
-    pub mode: agentmochi_core::summary::SummaryMode,
     pub fixed: Vec<agentmochi_core::model::Provider>,
     pub carousel_all: bool,
     pub carousel_seconds: u32,
+    pub pins: Vec<agentmochi_core::model::Provider>,
+    pub urgent_first: bool,
+    pub mode: agentmochi_core::summary::SummaryMode,
+    pub indicator_style: agentmochi_core::summary::IndicatorStyle,
+    pub provider_layout: agentmochi_core::summary::ProviderLayout,
     pub active_window_seconds: u32,
 }
 
@@ -172,12 +176,14 @@ pub fn settings_view(root: &Path) -> Result<SettingsView, SettingsCommandError> 
         summary: SummaryView {
             visible: preferences.visible,
             slots: preferences.slots,
-            pins: preferences.pins,
-            urgent_first: preferences.urgent_first,
-            mode: preferences.mode,
             fixed: preferences.fixed,
             carousel_all: preferences.carousel_all,
             carousel_seconds: preferences.carousel_seconds,
+            pins: preferences.pins,
+            urgent_first: preferences.urgent_first,
+            mode: preferences.mode,
+            indicator_style: preferences.indicator_style,
+            provider_layout: preferences.provider_layout,
             active_window_seconds: preferences.active_window_seconds,
         },
         default_accounts: settings
@@ -358,68 +364,30 @@ fn format_settings_text(view: &SettingsView) -> String {
         localized(
             lang,
             &format!(
-                "任务栏摘要：{}，模式 {}，{} 格，告急优先 {}，固定 {}，轮播 {}（{} 秒），活跃窗口 {} 秒",
+                "任务栏用量{}，告急优先{}",
                 if view.summary.visible {
-                    "显示"
+                    "已显示"
                 } else {
-                    "隐藏"
+                    "已隐藏"
                 },
-                view.summary.mode.code(),
-                view.summary.slots,
                 if view.summary.urgent_first {
-                    "开"
+                    "已开启"
                 } else {
-                    "关"
-                },
-                if view.summary.fixed.is_empty() {
-                    "未选择".to_owned()
-                } else {
-                    view.summary
-                        .fixed
-                        .iter()
-                        .map(|provider| provider_segment(*provider))
-                        .collect::<Vec<_>>()
-                        .join("、")
-                },
-                if view.summary.carousel_all {
-                    "全部正常服务"
-                } else {
-                    "仅置顶"
-                },
-                view.summary.carousel_seconds,
-                view.summary.active_window_seconds
+                    "已关闭"
+                }
             ),
             &format!(
-                "Taskbar summary: {}, mode {}, {} slots, urgent first {}, fixed {}, carousel {} ({} s), active window {} s",
+                "Taskbar usage {}, urgent first {}",
                 if view.summary.visible {
                     "shown"
                 } else {
                     "hidden"
                 },
-                view.summary.mode.code(),
-                view.summary.slots,
                 if view.summary.urgent_first {
                     "on"
                 } else {
                     "off"
-                },
-                if view.summary.fixed.is_empty() {
-                    "none".to_owned()
-                } else {
-                    view.summary
-                        .fixed
-                        .iter()
-                        .map(|provider| provider_segment(*provider))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                },
-                if view.summary.carousel_all {
-                    "all normal"
-                } else {
-                    "pinned only"
-                },
-                view.summary.carousel_seconds,
-                view.summary.active_window_seconds
+                }
             )
         ),
         localized(
@@ -577,80 +545,6 @@ fn set_value(
                 .map_err(|_| SettingsCommandError::Invalid("金额阈值无效或倒置，保留上次设置"))?;
             Ok(format!("{currency} 金额阈值已更新"))
         }
-        "summary-mode" | "mode" => {
-            let mode = agentmochi_core::summary::SummaryMode::parse(value).ok_or(
-                SettingsCommandError::Invalid(
-                    "显示模式只能是 smart、quiet、fixed、dots、carousel 或 active",
-                ),
-            )?;
-            update_preferences(root, |preferences| preferences.mode = mode)?;
-            Ok(format!("任务栏显示模式已设为 {}", mode.code()))
-        }
-        "fixed" => {
-            let mut fixed: Vec<agentmochi_core::model::Provider> = Vec::new();
-            for token in values
-                .iter()
-                .flat_map(|value| value.split(|c: char| c.is_whitespace() || c == ',' || c == '，'))
-                .filter(|token| !token.is_empty())
-            {
-                let provider = agentmochi_core::summary::parse_provider_name(token)
-                    .ok_or(SettingsCommandError::Invalid("未知服务名"))?;
-                if fixed.contains(&provider) {
-                    return Err(SettingsCommandError::Invalid("固定模式服务不能重复"));
-                }
-                fixed.push(provider);
-            }
-            if !fixed.is_empty()
-                && !(agentmochi_core::summary::MIN_FIXED_SERVICES
-                    ..=agentmochi_core::summary::MAX_FIXED_SERVICES)
-                    .contains(&fixed.len())
-            {
-                return Err(SettingsCommandError::Invalid(
-                    "固定模式需要选择 2–4 家服务，留空可清空",
-                ));
-            }
-            let order = fixed
-                .iter()
-                .map(|provider| provider_segment(*provider))
-                .collect::<Vec<_>>()
-                .join("、");
-            update_preferences(root, |preferences| preferences.fixed = fixed)?;
-            Ok(if order.is_empty() {
-                "已清空固定模式选择".to_owned()
-            } else {
-                format!("固定模式顺序：{order}")
-            })
-        }
-        "carousel" | "carousel-scope" => {
-            let all = match value {
-                "pinned" | "only" => false,
-                "all" => true,
-                _ => {
-                    return Err(SettingsCommandError::Invalid(
-                        "轮播范围只能是 pinned 或 all",
-                    ));
-                }
-            };
-            update_preferences(root, |preferences| preferences.carousel_all = all)?;
-            Ok(if all {
-                "轮播范围已设为全部正常服务".to_owned()
-            } else {
-                "轮播范围已设为仅置顶".to_owned()
-            })
-        }
-        "carousel-interval" | "carousel-seconds" => {
-            let seconds = value
-                .parse::<u32>()
-                .map_err(|_| SettingsCommandError::Invalid("轮播间隔只能是 3–60 秒"))?;
-            if !(agentmochi_core::summary::MIN_CAROUSEL_SECONDS
-                ..=agentmochi_core::summary::MAX_CAROUSEL_SECONDS)
-                .contains(&seconds)
-            {
-                return Err(SettingsCommandError::Invalid("轮播间隔只能是 3–60 秒"));
-            }
-            update_preferences(root, |preferences| preferences.carousel_seconds = seconds)?;
-            Ok(format!("轮播间隔已设为 {seconds} 秒"))
-        }
         "active-window" | "activity-window" => {
             let seconds = value
                 .parse::<u32>()
@@ -669,7 +563,7 @@ fn set_value(
             Ok(format!("活跃过期窗口已设为 {seconds} 秒"))
         }
         _ => Err(SettingsCommandError::Usage(
-            "可用键：language、refresh、warning、emergency、toast、character、cooldown、skin、history-retention、quiet-hours、currency-threshold、summary-mode、fixed、carousel、carousel-interval、active-window",
+            "可用键：language、refresh、warning、emergency、toast、character、cooldown、skin、history-retention、quiet-hours、currency-threshold、active-window",
         )),
     }
 }
@@ -683,7 +577,7 @@ fn update_preferences(
     if !preferences.validate() {
         return Err(SettingsCommandError::Invalid("摘要偏好无效，保留上次设置"));
     }
-    save_preferences(root, &preferences).map_err(|_| SettingsCommandError::Io)
+    crate::summary::save_selection(root, &preferences).map_err(|_| SettingsCommandError::Io)
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, SettingsCommandError> {
@@ -830,8 +724,8 @@ pub fn apply_import(
 
     if result.is_err() {
         let mut rollback_failed = false;
-        // save() and save_preferences() each replace a single file atomically.
-        // Neither settings.json.bak nor summary.json needs recovery on failure.
+        // The summary writer restores the previous style if it cannot commit
+        // summary.json. Neither file changes after that final commit.
         for (attempted, path, original) in [
             (settings_written, &settings_path, &settings_before),
             (config_started, &config_path, &config_before),
@@ -883,12 +777,14 @@ pub fn apply_settings_form(
     let settings_path = settings_store.path();
     let settings_backup_path = root.join("settings.json.bak");
     let prefs_path = root.join("summary.json");
+    let style_path = root.join(crate::summary::INDICATOR_FILE);
     let originals = [
         read_optional(&config_path)?,
         read_optional(&config_backup_path)?,
         read_optional(&settings_path)?,
         read_optional(&settings_backup_path)?,
         read_optional(&prefs_path)?,
+        crate::summary::read_indicator(root).map_err(|_| SettingsCommandError::Io)?,
     ];
     let result = (|| -> Result<Settings, SettingsCommandError> {
         let mut config = current_config.unwrap_or_default();
@@ -920,6 +816,7 @@ pub fn apply_settings_form(
             &settings_path,
             &settings_backup_path,
             &prefs_path,
+            &style_path,
         ];
         for (path, original) in paths.into_iter().zip(originals.iter()) {
             if !restore_optional(path, original.as_ref()) {
