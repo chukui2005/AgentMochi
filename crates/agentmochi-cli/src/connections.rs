@@ -13,11 +13,8 @@ use std::{
     sync::Arc,
 };
 
-const AGENTS: [(Provider, &str); 3] = [
-    (Provider::Codex, "codex.exe"),
-    (Provider::ClaudeCode, "claude.exe"),
-    (Provider::GithubCopilot, "copilot-runtime.exe"),
-];
+#[path = "local_discovery.rs"]
+mod local_discovery;
 
 #[cfg(windows)]
 pub(crate) fn local_path(path: &Path) -> bool {
@@ -48,25 +45,6 @@ pub(crate) fn local_path(path: &Path) -> bool {
         && !path
             .components()
             .any(|c| c == std::path::Component::ParentDir)
-}
-
-fn discover(paths: impl Iterator<Item = PathBuf>) -> Vec<(Provider, String)> {
-    let mut found = Vec::new();
-    for dir in paths.take(192).filter(|p| local_path(p)) {
-        for (provider, name) in AGENTS {
-            if found.iter().any(|(p, _)| *p == provider) {
-                continue;
-            }
-            let file = dir.join(name);
-            if let Some(raw) = file.to_str().filter(|_| file.is_file()) {
-                found.push((provider, raw.to_owned()));
-            }
-        }
-        if found.len() == AGENTS.len() {
-            break;
-        }
-    }
-    found
 }
 
 fn bridge(exe: &Path, id: u64) -> Option<String> {
@@ -122,10 +100,43 @@ fn classify(status: &str) -> State {
         "needs_auth" => State::Auth,
         "expired" => State::Expired,
         "waiting" => State::Waiting,
+        "timeout" => State::Timeout,
+        "network_error" => State::Network,
+        "no_reading" => State::NoReading,
         "rate_limited" | "limited" => State::Limited,
         "cancelled" | "disabled" => State::Changed,
         "unsupported" => State::Unsupported,
         _ => State::Failed,
+    }
+}
+
+fn codex_failure(error: crate::quota::QuotaError) -> State {
+    use crate::{codex::CodexError as C, quota::QuotaError as Q};
+    match error {
+        Q::AccountNotFound | Q::Disabled | Q::Cancelled | Q::Codex(C::ContextChanged) => {
+            State::Changed
+        }
+        Q::Codex(C::MonitoringActive) => State::RuntimeConflict,
+        Q::Codex(C::RateLimited) => State::Limited,
+        Q::Codex(C::AuthRequired | C::IdentityChanged) => State::Auth,
+        Q::Codex(C::Timeout) => State::Timeout,
+        Q::Codex(C::NoUsableData) => State::NoReading,
+        Q::Codex(C::InvalidExePath | C::RelativeExePath | C::ExeNotFile | C::NotCodexExe) => {
+            State::InvalidPath
+        }
+        _ => State::Failed,
+    }
+}
+
+fn key_state(result: &query::KeyQueryOutcome) -> State {
+    use query::KeyIssue;
+    match result.issue {
+        Some(KeyIssue::Credential) => State::Auth,
+        Some(KeyIssue::Network) => State::Network,
+        Some(KeyIssue::NoReading) => State::NoReading,
+        Some(KeyIssue::Limited) => State::Limited,
+        None if result.result.status == "ok" && result.result.stale => State::Expired,
+        None => classify(&result.result.status),
     }
 }
 
@@ -152,7 +163,7 @@ fn test(
                 &confirm,
                 &now_unix,
             )
-            .map_err(|_| State::Failed)?;
+            .map_err(codex_failure)?;
             if result.status != "ok" {
                 return Err(classify(result.status));
             }
@@ -184,16 +195,20 @@ fn test(
         ),
         provider if query::key_plan(provider).is_some() => {
             let http = HttpTransport::new().map_err(|_| State::Failed)?;
-            refresh::refresh_validated_account(
+            let outcome = query::query_key_account(query::KeyQueryContext {
                 root,
                 store,
                 config,
                 account,
-                Some(&http),
-                &same,
-                &now_unix,
-                now,
-            )
+                transport: &http,
+                authorization: query::QueryAuthorization::Manual(&same),
+                now: &now_unix,
+                arrived_ns: now,
+            });
+            return match key_state(&outcome) {
+                State::Success => Ok(None),
+                state => Err(state),
+            };
         }
         _ => return Err(State::Unsupported),
     };
@@ -212,7 +227,7 @@ fn run(root: &Path, job: Job) -> Result<Report, State> {
     let store = ConfigStore::new(root);
     if matches!(job, Job::Inspect) {
         let mut report = inspect(root, &store)?;
-        report.detected = discover(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
+        report.detected = local_discovery::inspect();
         return Ok(report);
     }
     let config = store.load().map_err(|_| State::Changed)?;
@@ -294,6 +309,78 @@ mod tests {
     };
     use agentmochi_core::model::QuotaWindow;
     #[test]
+    fn codex_reading_errors_keep_their_remedies() {
+        use crate::{codex::CodexError as C, quota::QuotaError};
+        for (err, status, expected) in [
+            (C::RateLimited, "rate_limited", State::Limited),
+            (C::Timeout, "timeout", State::Timeout),
+            (C::NoUsableData, "no_reading", State::NoReading),
+            (C::AuthRequired, "needs_auth", State::Auth),
+        ] {
+            assert_eq!(codex_failure(QuotaError::Codex(err)), expected);
+            assert_eq!(classify(status), expected);
+            assert_ne!(expected.label(false), expected.label(true));
+        }
+        assert_eq!(
+            codex_failure(QuotaError::Codex(C::MonitoringActive)),
+            State::RuntimeConflict
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn deepseek_errors_are_specific_without_persisting_response_text() {
+        use agentmochi_adapters::{Transport, TransportError, TransportRequest, TransportResponse};
+        struct Stub(u16);
+        impl Transport for Stub {
+            fn get(
+                &self,
+                request: &TransportRequest<'_>,
+            ) -> Result<TransportResponse, TransportError> {
+                assert_eq!(request.url(), "https://api.deepseek.com/user/balance");
+                Ok(TransportResponse { status:self.0, retry_after_seconds:Some(60),
+                    body:r#"{"balance_infos":[{"currency":"USD","granted_balance":"2"}],"message":"never-save"}"#.into() })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = ConfigStore::new(root);
+        let account = accounts::add(root, &store, Provider::Deepseek, "offline", true).unwrap();
+        let config = store.load().unwrap();
+        let check = |transport: &dyn Transport| {
+            let outcome = query::query_key_account(query::KeyQueryContext {
+                root,
+                store: &store,
+                config: &config,
+                account: &account,
+                transport,
+                authorization: query::QueryAuthorization::Manual(&|_| true),
+                now: &|| 1000,
+                arrived_ns: coordination::now_ns(),
+            });
+            assert!(outcome.failed && outcome.result.stale && outcome.result.metrics.is_empty());
+            key_state(&outcome)
+        };
+        assert_eq!(check(&Stub(200)), State::Auth);
+        agentmochi_core::credentials::AuthorizedCredential::request(root, &account, |_| true)
+            .unwrap()
+            .save(|| Ok("offline-placeholder".into()))
+            .unwrap();
+        assert_eq!(check(&Stub(401)), State::Auth);
+        assert_eq!(check(&Stub(200)), State::NoReading);
+        assert_eq!(check(&Stub(429)), State::Limited);
+        assert_eq!(check(&Stub(200)), State::Limited);
+        let path = root
+            .join("snapshots/deepseek")
+            .join(format!("{}.json", account.id));
+        assert!(
+            !std::fs::read_to_string(path)
+                .unwrap()
+                .contains("never-save")
+        );
+    }
+
+    #[test]
     fn detection_is_bounded_and_never_runs_files() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path();
@@ -305,7 +392,11 @@ mod tests {
         ] {
             std::fs::write(path.join(name), b"not executable").unwrap()
         }
-        let found = discover([PathBuf::from("."), path.to_owned(), path.to_owned()].into_iter());
+        let found = local_discovery::discover(
+            [PathBuf::from("."), path.to_owned(), path.to_owned()].into_iter(),
+            std::iter::empty(),
+            std::iter::empty(),
+        );
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].0, Provider::Codex);
         assert_eq!(found[1].0, Provider::GithubCopilot);

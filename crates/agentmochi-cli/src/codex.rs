@@ -577,6 +577,7 @@ fn monitor_session(
         Ok(CodexQuotaOutcome::NeedsAuth) | Err(CodexError::AuthRequired) => failed("needs_auth"),
         Ok(CodexQuotaOutcome::Unsupported) => failed("unsupported"),
         Err(CodexError::Timeout) => failed("timeout"),
+        Err(CodexError::NoUsableData) => failed("no_reading"),
         Err(CodexError::RateLimited) => failed("rate_limited"),
         Err(_) => failed("error"),
     }

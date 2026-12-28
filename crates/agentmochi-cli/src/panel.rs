@@ -373,7 +373,8 @@ fn detail_for(
         language,
         "状态",
         "Status",
-        state_label(local.observation.state, language),
+        deepseek_notice(local, language)
+            .unwrap_or_else(|| state_label(local.observation.state, language)),
     ));
     lines.push(match local.observation.last_success_unix {
         Some(sampled) => {
@@ -399,9 +400,13 @@ fn detail_for(
     ));
     match &local.data {
         LocalData::Claude(sample) => push_claude_lines(&mut lines, sample, now_unix, language),
-        LocalData::Snapshot(snapshot) => {
-            push_snapshot_lines(&mut lines, snapshot, now_unix, language)
-        }
+        LocalData::Snapshot(snapshot) => push_snapshot_lines(
+            &mut lines,
+            local.account.provider,
+            snapshot,
+            now_unix,
+            language,
+        ),
         LocalData::None => {
             if confirmation.is_some() {
                 if local.account.provider == Provider::ClaudeCode {
@@ -453,6 +458,15 @@ fn detail_for(
         },
         lines,
         confirmation: if settings.privacy { None } else { confirmation },
+    }
+}
+
+fn deepseek_notice(local: &LocalAccount, language: Language) -> Option<String> {
+    use crate::summary::DeepseekBalance;
+    match crate::summary::deepseek_issue(local)? {
+        DeepseekBalance::Unavailable => Some(localized(language, "API 不可用", "API unavailable")),
+        DeepseekBalance::Pending => Some(localized(language, "余额待确认", "Balance unconfirmed")),
+        _ => None,
     }
 }
 
@@ -598,6 +612,7 @@ fn push_claude_lines(
 
 fn push_snapshot_lines(
     lines: &mut Vec<String>,
+    provider: Provider,
     snapshot: &cache::Snapshot,
     now_unix: i64,
     language: Language,
@@ -606,10 +621,14 @@ fn push_snapshot_lines(
         lines.push(localized(language, "尚无有效指标", "No readings available"));
         return;
     }
+    let mut api_usable = None;
     for metric in &snapshot.metrics {
         match metric {
             SafeMetric::Balance(BalanceMetric::Balance(amount)) => {
-                push_balance_lines(lines, amount, language);
+                if provider == Provider::Deepseek {
+                    api_usable = api_usable.or(amount.usable);
+                }
+                push_balance_lines(lines, provider, amount, language);
             }
             SafeMetric::Balance(BalanceMetric::KeyLimit(info)) => {
                 push_key_limit_lines(lines, info, language);
@@ -657,6 +676,14 @@ fn push_snapshot_lines(
             ),
         }
     }
+    if let Some(usable) = api_usable {
+        lines.push(reading(
+            language,
+            "API 可用",
+            "API available",
+            yes_no(language, usable),
+        ));
+    }
 }
 
 fn reading(language: Language, zh: &str, en: &str, value: impl std::fmt::Display) -> String {
@@ -676,28 +703,43 @@ fn yes_no(language: Language, value: bool) -> &'static str {
     }
 }
 
-fn push_balance_lines(lines: &mut Vec<String>, amount: &BalanceAmount, language: Language) {
+fn push_balance_lines(
+    lines: &mut Vec<String>,
+    provider: Provider,
+    amount: &BalanceAmount,
+    language: Language,
+) {
     let currency = amount.currency.code();
-    let available = amount
-        .available
-        .map(|v| money(currency, v))
-        .unwrap_or_else(|| localized(language, "未知", "unknown"));
-    lines.push(reading(
-        language,
-        "可用余额",
-        "Available balance",
-        available,
-    ));
+    let available = match amount.available {
+        Some(v) => money(currency, v),
+        None if provider == Provider::Deepseek => {
+            format!("{currency} {}", localized(language, "未知", "unknown"))
+        }
+        None => localized(language, "未知", "unknown"),
+    };
+    let (label_zh, label_en) = if provider == Provider::Deepseek && amount.usable == Some(false) {
+        ("账面余额", "Reported balance")
+    } else {
+        ("可用余额", "Available balance")
+    };
+    lines.push(reading(language, label_zh, label_en, available));
     for (value, zh, en) in [
         (amount.granted, "赠金", "Granted"),
         (amount.topped_up, "充值金", "Top-ups"),
     ] {
         if let Some(value) = value {
+            if provider == Provider::Deepseek && amount.available.is_none() {
+                lines.push(reading(language, zh, en, money(currency, value)));
+                continue;
+            }
             let amount = money(currency, value);
             lines.push(if language.is_en() {
-                format!("{en}: {amount} (included in available balance)")
+                format!(
+                    "{en}: {amount} (included in {})",
+                    label_en.to_ascii_lowercase()
+                )
             } else {
-                format!("{zh}：{amount}（已含在可用余额内）")
+                format!("{zh}：{amount}（已含在{label_zh}内）")
             });
         }
     }
@@ -715,14 +757,6 @@ fn push_balance_lines(lines: &mut Vec<String>, amount: &BalanceAmount, language:
             "代金券余额",
             "Voucher balance",
             money(currency, value),
-        ));
-    }
-    if let Some(usable) = amount.usable {
-        lines.push(reading(
-            language,
-            "服务标记可用",
-            "Usable according to provider",
-            yes_no(language, usable),
         ));
     }
 }

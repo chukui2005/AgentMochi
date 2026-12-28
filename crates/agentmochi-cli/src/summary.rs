@@ -703,15 +703,67 @@ fn observe_claude(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeepseekBalance {
+    Funded,
+    Depleted,
+    Unavailable,
+    Pending,
+}
+
+/// is_available 描述整个账号，金额只在各自的币种内有意义。
+/// 只有所有已列币种的总额都确定非正，且服务未明确标为可用，才能判为耗尽。
+fn deepseek_balance(snapshot: &cache::Snapshot) -> DeepseekBalance {
+    let mut usable = None;
+    let mut funded = false;
+    let mut complete = !snapshot.metrics.is_empty();
+    for metric in &snapshot.metrics {
+        let SafeMetric::Balance(BalanceMetric::Balance(balance)) = metric else {
+            continue;
+        };
+        usable = usable.or(balance.usable);
+        complete &= balance.available.is_some();
+        funded |= balance.available.is_some_and(|v| v > Decimal::ZERO);
+    }
+    match (usable, funded, complete) {
+        (Some(false), true, _) | (Some(false), _, false) => DeepseekBalance::Unavailable,
+        (_, true, _) => DeepseekBalance::Funded,
+        (Some(true), _, _) | (_, _, false) => DeepseekBalance::Pending,
+        _ => DeepseekBalance::Depleted,
+    }
+}
+
+/// 授权失败、网络错误和过期旧读数应优先显示原有状态。
+pub(crate) fn deepseek_issue(local: &LocalAccount) -> Option<DeepseekBalance> {
+    match &local.data {
+        LocalData::Snapshot(s)
+            if local.account.provider == Provider::Deepseek
+                && local.observation.state == DataState::Unknown
+                && s.status == SnapshotStatus::Ok =>
+        {
+            Some(deepseek_balance(s))
+        }
+        _ => None,
+    }
+}
+
 /// Codex 订阅窗口和额外积分互相独立。有窗口时，积分为零不代表订阅耗尽。
 /// 保留原始快照供详情与历史显示，摘要、风险和推荐只判断主额度。
-pub(crate) fn monitor_metrics(snapshot: &cache::Snapshot) -> impl Iterator<Item = &SafeMetric> {
+pub(crate) fn monitor_metrics(
+    provider: Provider,
+    snapshot: &cache::Snapshot,
+) -> impl Iterator<Item = &SafeMetric> {
+    let balance = (provider == Provider::Deepseek).then(|| deepseek_balance(snapshot));
     let has_windows = snapshot
         .metrics
         .iter()
         .any(|m| matches!(m, SafeMetric::Cli(CliMetric::Quota { .. })));
-    snapshot.metrics.iter().filter(move |m| {
-        !has_windows || !matches!(m, SafeMetric::Cli(CliMetric::CodexCredits { .. }))
+    snapshot.metrics.iter().filter(move |m| match balance {
+        Some(DeepseekBalance::Funded) => matches!(m, SafeMetric::Balance(BalanceMetric::Balance(b))
+            if b.available.is_some_and(|v| v > Decimal::ZERO)),
+        Some(DeepseekBalance::Depleted) => true,
+        Some(DeepseekBalance::Unavailable | DeepseekBalance::Pending) => false,
+        None => !has_windows || !matches!(m, SafeMetric::Cli(CliMetric::CodexCredits { .. })),
     })
 }
 
@@ -722,7 +774,7 @@ fn observe_snapshot(
     now_unix: i64,
     snapshot: &cache::Snapshot,
 ) -> AccountObservation {
-    let values: Vec<Value> = monitor_metrics(snapshot)
+    let values: Vec<Value> = monitor_metrics(account.provider, snapshot)
         .filter_map(|metric| metric_value(metric, now_unix))
         .collect();
     let state = match snapshot.status {
@@ -736,6 +788,8 @@ fn observe_snapshot(
                 now_unix,
             ) {
                 DataState::Stale
+            } else if account.provider == Provider::Deepseek && values.is_empty() {
+                DataState::Unknown
             } else {
                 DataState::Ok
             }
@@ -841,6 +895,146 @@ pub(crate) fn metric_value(metric: &SafeMetric, now_unix: i64) -> Option<Value> 
                 amount,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod deepseek_monitor_tests {
+    use super::*;
+    use crate::{accounts, dashboard, panel, report, risk};
+    use agentmochi_adapters::{endpoint::Scope, parse::parse};
+    use agentmochi_core::alerts::EventKind;
+
+    fn sample(body: &str, at: i64) -> cache::Snapshot {
+        let balance = parse(Provider::Deepseek, Scope::Account, body).unwrap();
+        cache::Snapshot {
+            status: SnapshotStatus::Ok,
+            last_success_unix: Some(at),
+            last_attempt_unix: at,
+            metrics: report::balance_metrics(balance.metrics),
+        }
+    }
+
+    #[test]
+    fn deepseek_uses_independent_totals_and_preserves_displayed_balances() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = ConfigStore::new(root);
+        let a = accounts::add(root, &store, Provider::Deepseek, "Demo", true).unwrap();
+        let cfg = store.load().unwrap();
+        let now = agentmochi_ui::now();
+        let write = |at: i64, body: &str| {
+            let _lock = cache::lock_account(root, a.provider, a.id).unwrap();
+            assert_eq!(
+                cache::write_snapshot_locked(
+                    &store,
+                    root,
+                    &cfg,
+                    a.provider,
+                    a.id,
+                    sample(body, at)
+                )
+                .unwrap(),
+                cache::WriteOutcome::Written
+            );
+        };
+        let alerts = |at| risk::process_account_alert_at(root, &a, at, true, false, false);
+        write(
+            now - 5,
+            r#"{"is_available":true,"balance_infos":[
+            {"currency":"CNY","total_balance":"110"},{"currency":"USD","total_balance":"32"}]}"#,
+        );
+        assert!(alerts(now - 5).is_empty());
+        let panel = panel::build_panel(root, now, "");
+        let readings = &panel.rows[0].hover.readings;
+        assert_eq!(readings.len(), 2);
+        assert!(readings.iter().any(|r| r.value == "¥110"));
+        assert!(readings.iter().any(|r| r.value == "$32"));
+
+        let mixed = r#"{"is_available":true,"balance_infos":[
+            {"currency":"USD","total_balance":"0"},
+            {"currency":"CNY","total_balance":"110","granted_balance":"10","topped_up_balance":"100"}]}"#;
+        write(now - 4, mixed);
+        assert!(alerts(now - 4).is_empty());
+        assert_eq!(build_summary(root, now).cells[0].text, "¥110");
+        let row = &panel::build_panel(root, now, "").rows[0];
+        assert!(!row.urgent);
+        assert_eq!(row.hover.readings.len(), 1);
+        assert_eq!(row.hover.readings[0].value, "¥110");
+        assert!(row.lines.join("\n").contains("可用余额：$0"));
+        let series = &dashboard::load(root, &[]).entries[0].series;
+        assert_eq!(series[0].unit, "CNY");
+        assert_eq!(series[0].value.as_deref(), Some("110"));
+        assert_eq!(series[1].unit, "USD");
+        assert_eq!(series[1].value.as_deref(), Some("0"));
+
+        write(now - 3, &mixed.replace("true", "false"));
+        assert!(alerts(now - 3).is_empty());
+        let row = &panel::build_panel(root, now, "").rows[0];
+        assert!(!row.urgent && row.hover.readings.is_empty());
+        assert_eq!(row.hover.status, "API 不可用");
+        assert!(row.lines.join("\n").contains("账面余额：¥110"));
+        assert_eq!(row.lines.join("\n").matches("API 可用：否").count(), 1);
+        let first = &dashboard::load(root, &[]).entries[0].series[0];
+        assert!(first.title(false).contains("API 不可用"));
+        assert!(first.title(true).contains("API unavailable"));
+        assert_eq!(first.value.as_deref(), Some("110"));
+        let later = now + 2 * i64::from(cfg.refresh_seconds) + 1;
+        assert_eq!(
+            panel::build_panel(root, later, "").rows[0].hover.status,
+            "数据已过期"
+        );
+
+        let empty = r#"{"is_available":true,"balance_infos":[
+            {"currency":"CNY","total_balance":"0"},{"currency":"USD","total_balance":"0"}]}"#;
+        write(now - 2, empty);
+        assert!(alerts(now - 2).is_empty());
+        let row = &panel::build_panel(root, now, "").rows[0];
+        assert!(!row.urgent);
+        assert_eq!(row.hover.status, "余额待确认");
+        write(
+            now - 1,
+            r#"{"balance_infos":[
+            {"currency":"CNY","total_balance":"0"},{"currency":"USD","granted_balance":"4"}]}"#,
+        );
+        assert!(alerts(now - 1).is_empty());
+        let row = &panel::build_panel(root, now, "").rows[0];
+        assert!(!row.urgent);
+        assert!(row.lines.join("\n").contains("USD 未知"));
+
+        write(now, &empty.replace("true", "false"));
+        let row = &panel::build_panel(root, now, "").rows[0];
+        assert!(row.urgent);
+        assert_eq!(row.hover.status, "耗尽");
+        let events = alerts(now);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventKind::Wilted);
+        write(
+            now + 1,
+            r#"{"is_available":false,"balance_infos":[
+            {"currency":"USD","total_balance":"0"},{"currency":"CNY","total_balance":"0"}]}"#,
+        );
+        assert!(alerts(now + 1).is_empty());
+        write(
+            now + 2,
+            r#"{"is_available":false,"balance_infos":[{"currency":"USD","total_balance":"0"}]}"#,
+        );
+        assert!(alerts(now + 2).is_empty());
+        write(now + 3, mixed);
+        let events = alerts(now + 3);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, EventKind::Recovered);
+    }
+
+    #[test]
+    fn legacy_deepseek_and_other_providers_keep_distinct_rules() {
+        let data = sample(
+            r#"{"balance_infos":[{"currency":"CNY","total_balance":"10"},
+            {"currency":"USD","total_balance":"0"}]}"#,
+            500,
+        );
+        assert_eq!(monitor_metrics(Provider::Deepseek, &data).count(), 1);
+        assert_eq!(monitor_metrics(Provider::Kimi, &data).count(), 2);
     }
 }
 

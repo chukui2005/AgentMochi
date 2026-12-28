@@ -47,6 +47,9 @@ pub enum State {
     Waiting,
     Expired,
     Limited,
+    Timeout,
+    Network,
+    NoReading,
     Failed,
 }
 
@@ -89,6 +92,18 @@ impl State {
             Self::Limited => (
                 "服务暂时限流，请稍后再试。",
                 "Rate limited. Try again later.",
+            ),
+            Self::Timeout => (
+                "查询超时，请稍后重试。",
+                "Request timed out. Try again later.",
+            ),
+            Self::Network => (
+                "无法连接服务，请检查网络后重试。",
+                "Check your connection and retry.",
+            ),
+            Self::NoReading => (
+                "未收到有效用量，请稍后重试。",
+                "No usage data returned. Try again later.",
             ),
             Self::Failed => (
                 "操作未完成，请检查连接或本机配置。",

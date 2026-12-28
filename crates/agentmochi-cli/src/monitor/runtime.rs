@@ -307,6 +307,8 @@ impl Request<'_> {
             return Err(match result.status.as_str() {
                 "identity_changed" | "needs_auth" => State::Auth,
                 "unsupported" => State::Unsupported,
+                "timeout" => State::Timeout,
+                "no_reading" => State::NoReading,
                 "rate_limited" => {
                     schedule.record(
                         time,

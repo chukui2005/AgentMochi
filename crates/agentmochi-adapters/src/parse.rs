@@ -127,9 +127,11 @@ fn parse_deepseek(root: &Value) -> Result<BalanceReport> {
         .and_then(Value::as_array)
         .ok_or(BalanceError::MalformedResponse)?;
     let mut metrics = Vec::new();
+    let mut dropped_currency = false;
     for info in infos {
-        // 单项损坏只跳过该项，不影响其他币种。
+        // 单项损坏时仍可显示已知的正余额，但不能推断整个账号耗尽。
         let Some(info) = info.as_object() else {
+            dropped_currency = true;
             continue;
         };
         let Some(currency) = info
@@ -137,12 +139,15 @@ fn parse_deepseek(root: &Value) -> Result<BalanceReport> {
             .and_then(Value::as_str)
             .and_then(Currency::parse)
         else {
+            dropped_currency = true;
             continue;
         };
         let available = amount(info.get("total_balance"));
         let granted = amount(info.get("granted_balance"));
         let topped_up = amount(info.get("topped_up_balance"));
         if available.is_none() && granted.is_none() && topped_up.is_none() {
+            // 空指标不能写入缓存，也不能据剩余的零值断言账号耗尽。
+            dropped_currency = true;
             continue;
         }
         metrics.push(BalanceMetric::Balance(BalanceAmount {
@@ -155,7 +160,11 @@ fn parse_deepseek(root: &Value) -> Result<BalanceReport> {
             voucher: None,
         }));
     }
-    if metrics.is_empty() {
+    // 分项已计入总额，不能相加推算，也不能只凭分项报告查询成功。
+    if !metrics.iter().any(|m| {
+        matches!(m, BalanceMetric::Balance(b)
+        if b.available.is_some_and(|v| !dropped_currency || v > Decimal::ZERO))
+    }) {
         return Err(BalanceError::NoUsableData);
     }
     Ok(BalanceReport {
@@ -414,6 +423,47 @@ mod tests {
         // 总额缺失时不补零，也不由赠金推算。
         assert_eq!(usd.available, None);
         assert_eq!(usd.granted, Some(decimal("1.5")));
+    }
+
+    #[test]
+    fn deepseek_unknown_rows_never_turn_one_empty_currency_into_depletion() {
+        for partial in [
+            serde_json::json!(null),
+            serde_json::json!({"total_balance":"42"}),
+            serde_json::json!({"currency":"EUR","total_balance":"42"}),
+        ] {
+            let body = serde_json::json!({"balance_infos":[
+                {"currency":"CNY","total_balance":"0"},partial
+            ]});
+            assert_eq!(
+                parse(Provider::Deepseek, Scope::Account, &body.to_string()),
+                Err(BalanceError::NoUsableData)
+            );
+        }
+    }
+
+    #[test]
+    fn deepseek_requires_a_total_and_does_not_infer_depletion_from_partial_data() {
+        let body = r#"{"balance_infos":[
+            {"currency":"CNY","granted_balance":"3.00","topped_up_balance":"7.00"},
+            {"currency":"USD","total_balance":"invalid"}
+        ]}"#;
+        assert_eq!(
+            parse(Provider::Deepseek, Scope::Account, body),
+            Err(BalanceError::NoUsableData)
+        );
+        let body = r#"{"balance_infos":[
+            {"currency":"CNY","total_balance":"invalid"},
+            {"currency":"USD","total_balance":"0"}
+        ]}"#;
+        assert_eq!(
+            parse(Provider::Deepseek, Scope::Account, body),
+            Err(BalanceError::NoUsableData)
+        );
+        let positive = body.replace(r#""0""#, r#""20""#);
+        let report = parse(Provider::Deepseek, Scope::Account, &positive).unwrap();
+        assert_eq!(report.metrics.len(), 1);
+        assert_eq!(balance(&report).available, Some(decimal("20")));
     }
 
     #[test]

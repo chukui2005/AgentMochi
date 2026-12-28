@@ -96,6 +96,12 @@ pub(super) fn summary(
         DataState::AuthFailed => return notice("授权失效", "Authorization expired"),
         DataState::Stale => return notice("数据已过期", "Stale data"),
         DataState::Unknown => {
+            if let Some(status) = super::deepseek_notice(local, lang) {
+                return HoverSummary {
+                    status,
+                    ..HoverSummary::default()
+                };
+            }
             return match &local.data {
                 LocalData::Snapshot(s) if s.status == SnapshotStatus::NeedsAuth => {
                     notice("需要授权", "Authorization needed")

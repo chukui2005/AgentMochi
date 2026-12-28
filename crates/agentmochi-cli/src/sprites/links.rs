@@ -38,7 +38,7 @@ fn expiration(l: &LocalAccount, now: i64, refresh: u32) -> Option<i64> {
         }
         (Provider::Codex, LocalData::Snapshot(s)) => {
             let session = l.session_expires.unwrap_or(deadline);
-            let last = crate::summary::monitor_metrics(s)
+            let last = crate::summary::monitor_metrics(obs.provider, s)
                 .filter(|m| metric_value(m, now).is_some())
                 .filter_map(|m| match m {
                     SafeMetric::Cli(CliMetric::Quota { reset_at_unix, .. }) => {

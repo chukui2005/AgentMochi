@@ -316,7 +316,7 @@ fn build_metrics(
     };
     match &local.data {
         LocalData::Snapshot(snapshot) => {
-            for metric in crate::summary::monitor_metrics(snapshot) {
+            for metric in crate::summary::monitor_metrics(local.account.provider, snapshot) {
                 match metric {
                     SafeMetric::Balance(BalanceMetric::Balance(amount)) => {
                         let currency = amount.currency.code();
@@ -1285,15 +1285,26 @@ pub(crate) fn observe_account_alerts_with(
     let (valid, error) = match (&local.data, local.observation.state) {
         // 新快照或 Claude 样本处于新鲜有效状态：交给状态机比较级别变化。
         (_, DataState::Ok) => match primary {
-            Some(primary) => (
-                Some(ValidObservation {
-                    metric_key: primary.metric_key.clone(),
-                    period_key: primary.period_key.clone(),
-                    level: assessment.level,
-                    predicted_panic: assessment.predicted_panic,
-                }),
-                None,
-            ),
+            Some(primary) => {
+                // DeepSeek 耗尽是整个账号的状态。币种顺序或零额项数量变化不应重复提醒。
+                // 未耗尽时仍按各币种独立判断阈值和冷却时间。
+                let (metric, period) = if local.account.provider == Provider::Deepseek
+                    && assessment.level == RiskLevel::Exhausted
+                {
+                    ("balance:all", "balance:all")
+                } else {
+                    (primary.metric_key.as_str(), primary.period_key.as_str())
+                };
+                (
+                    Some(ValidObservation {
+                        metric_key: metric.to_owned(),
+                        period_key: period.to_owned(),
+                        level: assessment.level,
+                        predicted_panic: assessment.predicted_panic,
+                    }),
+                    None,
+                )
+            }
             // 窗口已过重置时间且尚无新样本：暂停旧预测，等待新数据，不报错也不恢复。
             None => return Vec::new(),
         },

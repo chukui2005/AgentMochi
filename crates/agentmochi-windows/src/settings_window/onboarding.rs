@@ -100,7 +100,15 @@ impl Form {
                 "仅创建本地账号。需先配置 Claude Code 状态栏桥接，才能在详情中读取额度。",
                 "Local account only. Configure the Claude Code status line bridge before refreshing.",
             ),
-            Provider::Codex | Provider::GithubCopilot => tr(
+            Provider::Deepseek => tr(
+                "Windows 会在本机加密保存 API Key。下一步可查询一次余额，或授权定时查询。",
+                "Windows encrypts the API key on this PC. Next, check your balance once or allow regular checks.",
+            ),
+            Provider::Codex => tr(
+                "请先在 Codex 中使用 ChatGPT 登录。下一步核对 codex.exe 和登录账号，再选择查询一次或开启监控。",
+                "Sign in to Codex with ChatGPT. Next, verify codex.exe and the sign-in before checking once or enabling monitoring.",
+            ),
+            Provider::GithubCopilot => tr(
                 "添加后在「连接与授权」核对本机程序和登录账号，选择自动监控或手动查询。",
                 "In Connections, verify the program and sign-in, then choose monitoring or a manual check.",
             ),
@@ -126,6 +134,7 @@ impl Form {
     }
     pub fn draw(&mut self, ui: &mut Ui, en: bool) -> Option<Command> {
         let tr = |zh, eng| if en { eng } else { zh };
+        let mut connect = None;
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Err(TryRecvError::Empty) => ui
@@ -135,7 +144,15 @@ impl Form {
                     self.pending = None;
                     if let Ok(Some(id)) = result {
                         self.message.clear();
-                        self.added = Some(id);
+                        if matches!(
+                            SERVICES[self.service].0,
+                            Provider::Deepseek | Provider::Codex
+                        ) {
+                            self.clear_key();
+                            connect = Some(id);
+                        } else {
+                            self.added = Some(id);
+                        }
                     } else {
                         self.message = tr(
                             "保存失败，请检查本机配置与写入权限。",
@@ -207,11 +224,13 @@ impl Form {
         }
         let (zh, eng, sub, desc) = PAGES[4];
         header(ui, if en { eng } else { zh }, if en { desc } else { sub });
-        let busy = self.pending.is_some();
+        // The host dispatches commands after painting. Keep this last frame
+        // visible and locked until the connection page takes over.
+        let busy = self.pending.is_some() || connect.is_some();
         body(ui, 4, |u| {
             u.add_enabled_ui(!busy, |u| self.fields(u, en));
         });
-        let mut action = None;
+        let mut action = connect.map(Command::Connect);
         footer(ui, |u| {
             if u.add_enabled_ui(!busy, |u| {
                 primary(u, tr("添加账号", "Add account")).clicked()
@@ -259,6 +278,9 @@ impl Form {
             }
             u.label(RichText::new(&self.message).size(13.).color(SUB));
         });
+        if connect.is_some() {
+            self.alias.clear();
+        }
         action
     }
 }
@@ -270,6 +292,31 @@ mod tests {
         egui::{Event, PointerButton, pos2},
         surface::Surface,
     };
+
+    #[test]
+    fn saved_account_opens_its_own_connection_without_starting_a_query() {
+        for provider in [Provider::Deepseek, Provider::Codex, Provider::Kimi] {
+            let mut form = Form::default();
+            form.prepare(provider);
+            form.alias.push_str("Work");
+            let (tx, rx) = mpsc::channel();
+            form.pending = Some(rx);
+            tx.send(Some(42)).unwrap();
+            let mut action = None;
+            Surface::default().frame(824, 574, 1., |u| {
+                if let Some(cmd) = form.draw(u, false) {
+                    action = Some(cmd);
+                }
+            });
+            if provider == Provider::Kimi {
+                assert!(action.is_none());
+                assert_eq!(form.added, Some(42));
+            } else {
+                assert!(matches!(action, Some(Command::Connect(42))));
+                assert!(form.alias.is_empty() && form.key.is_empty() && form.added.is_none());
+            }
+        }
+    }
 
     #[test]
     fn service_picker_exposes_the_last_service_and_clears_a_previous_draft() {

@@ -373,7 +373,7 @@ fn snapshot_readings(local: &LocalAccount, now_unix: i64) -> Vec<QuotaReading> {
     let provider = local.account.provider;
     let account_id = local.account.id;
     let mut readings = Vec::new();
-    for metric in crate::summary::monitor_metrics(snapshot) {
+    for metric in crate::summary::monitor_metrics(provider, snapshot) {
         match metric {
             SafeMetric::Balance(BalanceMetric::Balance(amount)) => {
                 if let Some(available) = amount.available {
