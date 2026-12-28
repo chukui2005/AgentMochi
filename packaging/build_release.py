@@ -11,6 +11,7 @@ import zipfile
 
 import yaml
 import sign_release
+from check_windows_compat import check_binary
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = tomllib.loads((ROOT / 'Cargo.toml').read_text('utf8'))['workspace']['package']['version']
@@ -18,7 +19,8 @@ TAG = 'v' + VERSION
 NAME = f'AgentMochi-{TAG}-windows-x64'
 REPO = 'https://github.com/chukui2005/AgentMochi'
 RELEASE = f'{REPO}/releases/tag/{TAG}'
-ID = 'chukui2005.AgentMochi.Preview'
+STABLE = 'stable' in sign_release.channels(VERSION)
+ID = 'chukui2005.AgentMochi' if STABLE else 'chukui2005.AgentMochi.Preview'
 SCHEMA = '1.10.0'
 
 
@@ -31,16 +33,25 @@ def checksum(path):
         return hashlib.file_digest(file, 'sha256').hexdigest()
 
 
+def entry_bytes(name, path):
+    data = path.read_bytes()
+    # Older Windows worktrees can predate .gitattributes. Keep the portable
+    # text byte-identical to a fresh LF checkout, never transform binaries.
+    if name in ('LICENSE', 'README.md'):
+        return data.replace(b'\r\n', b'\n')
+    return data
+
+
 def archive(path, contents):
     with zipfile.ZipFile(path, 'w') as z:
         for name, file in contents:
             info = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
-            z.writestr(info, file.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+            z.writestr(info, entry_bytes(name, file), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
     with zipfile.ZipFile(path) as z:
         if z.testzip() is not None or z.namelist() != [name for name, _ in contents]:
             raise ValueError('Invalid release archive')
         for name, file in contents:
-            if z.read(name) != file.read_bytes():
+            if z.read(name) != entry_bytes(name, file):
                 raise ValueError('Archive content mismatch')
 
 
@@ -51,7 +62,7 @@ def compile_installer(compiler, icon, binary, output, version, fault=False):
         *flags, ROOT / 'packaging' / 'AgentMochi.nsi')
 
 
-def manifest(directory, installer):
+def manifest(directory, installer, *, native=True):
     directory.mkdir()
     identity = dict(PackageIdentifier=ID, PackageVersion=VERSION)
     digest = checksum(installer).upper()
@@ -76,16 +87,17 @@ def manifest(directory, installer):
                                        ProductCode='AgentMochi')],
           Installers=[dict(Architecture='x64', InstallerUrl=url, InstallerSha256=digest)])
     for locale, kind, summary in [
-        ('en-US', 'defaultLocale', 'Windows taskbar monitor for AI usage, balances and reset times. Development pre-release.'),
-        ('zh-CN', 'locale', '在 Windows 任务栏查看 AI 用量、余额和重置时间。开发预发布。'),
+        ('en-US', 'defaultLocale', 'Windows taskbar monitor for AI usage, balances and reset times.'),
+        ('zh-CN', 'locale', '在 Windows 任务栏查看 AI 用量、余额和重置时间。'),
     ]:
         write('.locale.' + locale, kind, PackageLocale=locale, Publisher='chukui2005',
               PublisherUrl='https://github.com/chukui2005', PackageName='AgentMochi',
               PackageUrl=REPO, License='Apache-2.0', LicenseUrl=f'{REPO}/blob/{TAG}/LICENSE',
               ShortDescription=summary, ReleaseNotesUrl=RELEASE)
     # Validation only. Never install, update local settings or submit a manifest.
-    run('winget', 'validate', '--manifest', directory, '--disable-interactivity')
-    print('Validated WinGet manifests', ID, VERSION)
+    if native:
+        run('winget', 'validate', '--manifest', directory, '--disable-interactivity')
+        print('Validated WinGet manifests', ID, VERSION)
 
 
 SPRITES = ('claude_code', 'codex', 'deepseek', 'kimi', 'grok', 'gemini', 'doubao', 'qwen')
@@ -101,7 +113,7 @@ def sprite_files(source):
                 or not path.is_file() or not 0 < path.stat().st_size <= 32 * 1024 * 1024):
             raise ValueError('Invalid sprite asset')
     cmd = ['cargo', 'run', '--offline', '--locked', '--quiet', '-p', 'agentmochi-cli',
-           '--features', 'agentmochi-windows/text-marks', '--example', 'sprite-catalog',
+           '--example', 'sprite-catalog',
            '--', source.resolve(strict=True)]
     rows = sp.run(cmd, cwd=ROOT, check=True, stdout=sp.PIPE,
                   creationflags=sp.CREATE_NO_WINDOW).stdout.decode('ascii').splitlines()
@@ -112,14 +124,32 @@ def sprite_files(source):
     return paths
 
 
+def verify_provider_icons(binary):
+    """Reject an initials-only or incomplete client before signing a public build."""
+    directory = ROOT / 'crates/agentmochi-windows/src/marks'
+    image = binary.read_bytes()
+    masks = {file.read_bytes() for file in directory.glob('*.alpha')}
+    if len(masks) != 9 or any(len(mask) != 96 * 96 or mask not in image for mask in masks):
+        raise ValueError('Expected nine embedded provider icons. Rebuild without text-marks.')
+    license_text = (directory / 'LICENSE').read_text('utf8')
+    if run(binary, '--icon-license').decode('utf8').replace('\r\n', '\n') != license_text:
+        raise ValueError('Missing Lobe Icons license')
+
+
 def build(args):
+    if args.ci_candidate and (args.sign or args.sprite_packs or args.qa):
+        raise ValueError('CI candidates cannot sign, add skin packs or run installer QA')
     folder = args.folder.resolve()
+    if args.ci_candidate and folder.exists() and any(folder.iterdir()):
+        raise ValueError('Use an empty CI output folder')
     folder.mkdir(parents=True, exist_ok=True)
     compiler = args.makensis.resolve(strict=True)
     icon = args.icon.resolve(strict=True)
     binary = (args.binary or folder / 'agentmochi.exe').resolve(strict=True)
+    check_binary(binary)
     if run(binary, '--version').strip() != f'AgentMochi {VERSION}'.encode():
         raise ValueError('Executable version does not match the workspace')
+    verify_provider_icons(binary)
     notes = ROOT / 'docs' / 'releases' / (TAG + '.md')
     with tempfile.TemporaryDirectory(dir=folder, prefix='package-') as tmp:
         tmp = Path(tmp)
@@ -130,13 +160,13 @@ def build(args):
         archive(portable, [('agentmochi.exe', binary), ('LICENSE', ROOT / 'LICENSE'),
                            ('README.md', notes)])
         manifests = tmp / 'winget'
-        manifest(manifests, installer)
+        manifest(manifests, installer, native=not args.ci_candidate)
         archive(winget, [(p.name, p) for p in sorted(manifests.glob('*.yaml'))])
         files = [portable, installer]
         if args.sign:
             sign_release.sign(tmp, VERSION)
             run(binary, 'update', 'verify', tmp)
-            files.extend([tmp / 'update.json', tmp / 'update.sig'])
+            files.extend(tmp / name for name in sign_release.metadata(VERSION))
         files.append(winget)
         if args.sprite_packs:
             # Copy by allowlist only. Full packs never enter the installer,
@@ -174,6 +204,8 @@ if __name__ == '__main__':
     parser.add_argument('--icon', type=Path, required=True)
     parser.add_argument('--makensis', type=Path, required=True)
     parser.add_argument('--sprite-packs', type=Path, help='Approved standalone AMHD release inputs')
+    parser.add_argument('--ci-candidate', action='store_true',
+                        help='Unsigned CI build only. Native WinGet validation is required locally before signing.')
     parser.add_argument('--sign', action='store_true', help='Requires the local DPAPI key')
     parser.add_argument('--qa', action='store_true', help='Exercise upgrade and rollback in /LOCAL mode')
     parser.add_argument('--baseline', type=Path, help='Trusted previous version of agentmochi.exe')

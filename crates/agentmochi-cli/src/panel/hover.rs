@@ -40,23 +40,6 @@ fn period(kind: MetricKind, lang: Language) -> String {
     }
 }
 
-fn reset_in(seconds: i64, lang: Language) -> String {
-    if seconds < 60 {
-        return localized(lang, "不到 1 分钟后重置", "Resets in <1m");
-    }
-    // Keep the card stable between minute ticks. Never show zero minutes.
-    let minutes = seconds / 60;
-    if minutes < 1440 {
-        return agentmochi_ui::reset_in(minutes, lang.is_en());
-    }
-    let duration = super::format_age(seconds, lang);
-    if lang.is_en() {
-        format!("Resets in {duration}")
-    } else {
-        format!("{duration}后重置")
-    }
-}
-
 fn reading(m: &MetricRiskView, now: i64, lang: Language) -> HoverReading {
     let value = match (m.kind, &m.value) {
         (
@@ -77,7 +60,7 @@ fn reading(m: &MetricRiskView, now: i64, lang: Language) -> HoverReading {
         value,
         reset: m
             .reset_at_unix
-            .map(|t| reset_in(t.saturating_sub(now), lang))
+            .map(|t| agentmochi_ui::reset_after(t.saturating_sub(now), lang.is_en()))
             .unwrap_or_default(),
     }
 }
@@ -96,6 +79,12 @@ pub(super) fn summary(
         DataState::AuthFailed => return notice("授权失效", "Authorization expired"),
         DataState::Stale => return notice("数据已过期", "Stale data"),
         DataState::Unknown => {
+            if let Some(status) = super::deepseek_notice(local, lang) {
+                return HoverSummary {
+                    status,
+                    ..HoverSummary::default()
+                };
+            }
             return match &local.data {
                 LocalData::Snapshot(s) if s.status == SnapshotStatus::NeedsAuth => {
                     notice("需要授权", "Authorization needed")

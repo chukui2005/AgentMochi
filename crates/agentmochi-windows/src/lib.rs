@@ -213,6 +213,14 @@ pub type AccountCreator = std::sync::Arc<
     dyn Fn(Provider, String, zeroize::Zeroizing<String>) -> Option<u64> + Send + Sync,
 >;
 
+/// Panel data, privacy policy and settings interval from the same refresh.
+#[derive(Clone)]
+pub struct TraySnapshot {
+    pub panel: Panel,
+    pub settings: Settings,
+    pub refresh_seconds: u32,
+}
+
 /// 托盘单实例成功后可启动的后台任务；由 CLI 注入，退出清理时调用 stop。
 pub trait TrayBackground {
     fn accounts_changed(&self) {}
@@ -230,6 +238,13 @@ pub trait TrayBackground {
         self.start();
     }
     fn stop(&mut self);
+    fn snapshot(&self) -> TraySnapshot {
+        TraySnapshot {
+            panel: self.panel(),
+            settings: self.settings(),
+            refresh_seconds: self.refresh_seconds(),
+        }
+    }
     fn panel(&self) -> Panel {
         Panel {
             summary: self.summary(),

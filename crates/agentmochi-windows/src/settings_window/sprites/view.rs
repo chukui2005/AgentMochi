@@ -11,11 +11,99 @@ const PREVIEWS: [(EventKind, &str, &str); 3] = [
 fn note(ui: &mut Ui, s: impl Into<String>) {
     ui.add(Label::new(RichText::new(s.into()).size(13.).color(SUB)).wrap());
 }
+
+fn install_result(counts: queue::InstallCounts, en: bool) -> String {
+    let mut parts = Vec::new();
+    for (n, zh, eng) in [
+        (counts.installed, "已安装", "installed"),
+        (counts.failed, "失败", "failed"),
+        (counts.cancelled, "已取消", "cancelled"),
+    ] {
+        if n > 0 {
+            parts.push(if en {
+                format!("{n} {eng}")
+            } else {
+                format!("{zh} {n} 套")
+            });
+        }
+    }
+    parts.join("  ·  ")
+}
+
+fn footer_note(batch: Option<queue::InstallCounts>, notice: &str, en: bool) -> String {
+    // An earlier settings or refresh notice can live for the entire session.
+    // It must not conceal the result of the user's most recent download.
+    if let Some(counts) = batch {
+        install_result(counts, en)
+    } else if !notice.is_empty() {
+        notice.to_owned()
+    } else if en {
+        "Preview right after installation.".into()
+    } else {
+        "安装后即可预览，无需保存。".into()
+    }
+}
+
+// Keep the download size in one column, independent of how many controls the row
+// offers. A narrow window can reclaim the second line for the service description.
+fn pack_text(ui: &Ui, bounds: Rect, name: &str, status: &str, detail: &str, size: &str) -> bool {
+    let painter = ui
+        .painter()
+        .with_clip_rect(bounds.intersect(ui.clip_rect()));
+    let y = bounds.center().y;
+    let compact = bounds.width() < 300.;
+    let amount = painter.text(
+        pos2(bounds.right(), if compact { y - 9. } else { y }),
+        egui::Align2::RIGHT_CENTER,
+        size,
+        FontId::proportional(13.),
+        SUB,
+    );
+    let width = (amount.left() - bounds.left() - 14.).max(0.);
+    let mut title =
+        egui::text::LayoutJob::simple_singleline(name.into(), FontId::proportional(15.), INK);
+    if !status.is_empty() {
+        title.append(
+            status,
+            10.,
+            egui::TextFormat::simple(FontId::proportional(13.), SUB),
+        );
+    }
+    let mut truncated = false;
+    let description =
+        egui::text::LayoutJob::simple_singleline(detail.into(), FontId::proportional(13.), SUB);
+    for (mut job, limit, center) in [
+        (title, width, y - 9.),
+        (
+            description,
+            if compact { bounds.width() } else { width },
+            y + 10.,
+        ),
+    ] {
+        if limit < 16. {
+            truncated = true;
+            continue;
+        }
+        job.wrap.max_rows = 1;
+        job.wrap.max_width = limit;
+        job.wrap.break_anywhere = true;
+        let line = painter.layout_job(job);
+        truncated |= line.elided;
+        let origin = pos2(bounds.left(), center - line.size().y * 0.5);
+        painter.galley(origin, line, INK);
+    }
+    truncated
+}
+
 fn button(ui: &mut Ui, enabled: bool, label: &str) -> egui::Response {
+    sized_button(ui, enabled, label, 62.)
+}
+
+fn sized_button(ui: &mut Ui, enabled: bool, label: &str, width: f32) -> egui::Response {
     let r = ui.add_enabled(
         enabled,
         Button::new(label)
-            .min_size(vec2(62., 28.))
+            .min_size(vec2(width, 28.))
             .corner_radius(CONTROL_RADIUS),
     );
     if r.has_focus() {
@@ -27,6 +115,163 @@ fn button(ui: &mut Ui, enabled: bool, label: &str) -> egui::Response {
         );
     }
     r
+}
+
+#[cfg(test)]
+#[test]
+fn pack_columns_fit_both_languages_and_elide_only_oversize_details() {
+    use agentmochi_ui::surface::Surface;
+    let mut surface = Surface::default();
+    let bounds = Rect::from_min_size(Pos2::ZERO, vec2(300., 44.));
+    let mut form = Form::default();
+    for scale in [1., 1.25, 1.5, 2.] {
+        surface.frame(
+            (320. * scale) as usize,
+            (48. * scale) as usize,
+            scale,
+            |ui| {
+                for p in Pack::ALL {
+                    for en in [false, true] {
+                        for configured in [false, true] {
+                            form.links.0[p as usize].configured = configured;
+                            let detail = form.description(p, en);
+                            let status = if en { "Recommended" } else { "推荐" };
+                            assert!(
+                                !pack_text(
+                                    ui,
+                                    bounds,
+                                    p.name(en),
+                                    status,
+                                    &detail,
+                                    &mib(p.info().bytes)
+                                ),
+                                "{scale}x {detail}"
+                            );
+                        }
+                    }
+                }
+                assert!(pack_text(
+                    ui,
+                    bounds,
+                    "Kimi",
+                    "",
+                    &"X".repeat(100),
+                    "21.15 MiB"
+                ));
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn recommendation_shortcut_only_selects_and_disappears_in_private_mode() {
+    use agentmochi_core::sprites::Link;
+    use agentmochi_ui::{
+        egui::{Event, PointerButton},
+        surface::Surface,
+    };
+    for en in [false, true] {
+        let mut form = Form::default();
+        form.jobs.ready = true;
+        form.jobs.service = Some(std::sync::Arc::new(|_, _, _| Err(Problem::Network)));
+        let link = Link {
+            configured: true,
+            until: 60,
+            ..Default::default()
+        };
+        form.links.0[Pack::ChatGpt as usize] = link;
+        form.links.0[Pack::DeepSeek as usize] = link;
+        let mut surface = Surface::default();
+        for private in [false, true] {
+            form.privacy(private);
+            let pos = pos2(438., 17.);
+            surface.input.events.push(Event::PointerMoved(pos));
+            for pressed in [None, Some(true), Some(false), None] {
+                if let Some(pressed) = pressed {
+                    surface.input.events.push(Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    });
+                }
+                surface.frame(570, 40, 1., |ui| form.toolbar(ui, en));
+            }
+            assert_eq!(form.selecting, !private);
+            if private {
+                assert!(form.selected().is_empty());
+            } else {
+                assert_eq!(form.selected(), [Pack::ChatGpt, Pack::DeepSeek]);
+            }
+            assert!(!form.jobs.busy());
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn selection_box_excludes_spacing_portrait_and_label() {
+    use agentmochi_ui::{
+        egui::{Event, PointerButton},
+        surface::Surface,
+    };
+    let mut form = Form::default();
+    form.jobs.ready = true;
+    form.begin_selection(false);
+    let mut surface = Surface::default();
+    for (pos, count) in [
+        (pos2(10., 9.), 0),
+        (pos2(24., 22.), 0),
+        (pos2(31., 22.), 0),
+        (pos2(82., 22.), 0),
+        (pos2(10., 22.), 1),
+        (pos2(24., 22.), 1),
+        (pos2(10., 22.), 0),
+    ] {
+        surface.input.events.push(Event::PointerMoved(pos));
+        for pressed in [None, Some(true), Some(false), None] {
+            if let Some(pressed) = pressed {
+                surface.input.events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+            }
+            surface.frame(520, 44, 1., |ui| {
+                assert!(form.row(ui, Pack::ChatGpt, false).is_none());
+            });
+        }
+        assert_eq!(form.selected().len(), count, "{pos:?}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn completed_download_reports_only_outcomes_in_that_batch() {
+    let counts = queue::InstallCounts {
+        installed: 2,
+        failed: 1,
+        cancelled: 0,
+    };
+    assert_eq!(install_result(counts, false), "已安装 2 套  ·  失败 1 套");
+    assert_eq!(install_result(counts, true), "2 installed  ·  1 failed");
+    assert_eq!(
+        footer_note(Some(counts), "已保存", false),
+        "已安装 2 套  ·  失败 1 套"
+    );
+    assert_eq!(footer_note(None, "Saved", true), "Saved");
+    let stopped = queue::InstallCounts {
+        installed: 1,
+        failed: 0,
+        cancelled: 2,
+    };
+    assert_eq!(
+        install_result(stopped, false),
+        "已安装 1 套  ·  已取消 2 套"
+    );
+    assert_eq!(install_result(stopped, true), "1 installed  ·  2 cancelled");
 }
 
 #[cfg(test)]
@@ -79,22 +324,32 @@ impl Form {
             }
             .into();
         }
-        if en {
-            format!("{count} / 8 installed  ·  {}", mib(size))
+        let total = Pack::ALL.len();
+        let mut summary = if en {
+            format!("{count} / {total} installed")
         } else {
-            format!("已安装 {count} / 8 套  ·  {}", mib(size))
+            format!("已安装 {count} / {total} 套")
+        };
+        if size > 0 {
+            summary.push_str("  ·  ");
+            summary.push_str(&mib(size));
         }
+        summary
     }
 
     fn toolbar(&mut self, u: &mut Ui, en: bool) {
         let t = |zh, eng| if en { eng } else { zh };
         let free = !self.jobs.busy();
+        let stacked = !self.selecting && u.available_width() < 550.;
+        if stacked {
+            u.label(RichText::new(self.summary(en)).size(14.).color(INK));
+        }
         u.horizontal(|u| {
             u.set_height(34.);
             if self.selecting {
                 if !self.private
                     && self.count() > 0
-                    && button(u, free, t("选中推荐", "Recommended")).clicked()
+                    && button(u, free, t("选中推荐", "Select recommended")).clicked()
                 {
                     self.pick(true);
                 }
@@ -105,7 +360,9 @@ impl Form {
                     self.chosen.clear();
                 }
             } else {
-                u.label(RichText::new(self.summary(en)).size(14.).color(INK));
+                if !stacked {
+                    u.label(RichText::new(self.summary(en)).size(14.).color(INK));
+                }
                 u.with_layout(Layout::right_to_left(Align::Center), |u| {
                     if button(
                         u,
@@ -114,9 +371,12 @@ impl Form {
                     )
                     .clicked()
                     {
-                        self.chosen.clear();
-                        self.selecting = true;
-                        self.confirm = None;
+                        self.begin_selection(false);
+                    }
+                    if self.count() > 0
+                        && button(u, free, t("选中推荐", "Select recommended")).clicked()
+                    {
+                        self.begin_selection(true);
                     }
                     let failed = self.jobs.failed();
                     if !failed.is_empty()
@@ -212,18 +472,45 @@ impl Form {
         let selecting = self.selecting;
         let (_, row) = u.allocate_space(vec2(u.available_width(), 44.));
         let mut x = row.left();
-        if selecting {
-            let mut selected = self.chosen.contains(&p) && self.jobs.installable(p);
-            let r = Rect::from_center_size(row.left_center() + vec2(10., 0.), vec2(20., 24.));
+        if selecting && self.jobs.installable(p) {
+            let mut selected = self.chosen.contains(&p);
+            let r = Rect::from_center_size(row.left_center() + vec2(10., 0.), vec2(20., 20.));
             u.scope_builder(
                 UiBuilder::new()
                     .max_rect(r)
                     .layout(Layout::left_to_right(Align::Center)),
                 |u| {
-                    let res = u.add_enabled(
-                        !busy && self.jobs.installable(p),
-                        egui::Checkbox::without_text(&mut selected),
-                    );
+                    // egui otherwise reserves a 32 px hit area for a 14 px glyph.
+                    // Match both to the box, clear of the portrait and label.
+                    let style = u.style_mut();
+                    style.spacing.interact_size.y = r.height();
+                    style.spacing.icon_width = r.width();
+                    let widgets = &mut style.visuals.widgets;
+                    for w in [
+                        &mut widgets.inactive,
+                        &mut widgets.hovered,
+                        &mut widgets.active,
+                    ] {
+                        w.corner_radius = 4.into();
+                        w.bg_stroke.color = if selected { INK } else { SUB };
+                        w.fg_stroke =
+                            egui::Stroke::new(1.8_f32, if selected { PAPER } else { INK });
+                        if selected {
+                            w.bg_fill = INK;
+                        }
+                    }
+                    let res = u.add_enabled(!busy, egui::Checkbox::without_text(&mut selected));
+                    if res.has_focus() {
+                        u.painter().rect_stroke(
+                            r.expand(2.),
+                            CONTROL_RADIUS,
+                            (1., FOCUS),
+                            StrokeKind::Outside,
+                        );
+                    }
+                    if res.gained_focus() {
+                        res.scroll_to_me(None);
+                    }
                     res.widget_info(|| {
                         egui::WidgetInfo::selected(
                             egui::WidgetType::Checkbox,
@@ -233,6 +520,7 @@ impl Form {
                         )
                     });
                     if res.changed() {
+                        u.ctx().request_repaint();
                         if selected {
                             self.chosen.insert(p);
                         } else {
@@ -241,6 +529,8 @@ impl Form {
                     }
                 },
             );
+        }
+        if selecting {
             x += 30.;
         }
         let image = Rect::from_center_size(pos2(x + 18., row.center().y), vec2(36., 36.));
@@ -265,54 +555,40 @@ impl Form {
                 |u| {
                     u.spacing_mut().item_spacing.x = 8.;
                     action = self.row_actions(u, p, en);
-                    right = u.cursor().right() - 4.;
+                    right = (u.cursor().right() - 4.).min(row.right() - 196.);
                 },
             );
         }
-        let status = match local.state {
-            State::Installed => t("已安装", "Installed"),
-            State::Damaged => t("已损坏", "Damaged"),
-            State::Unchecked => t("检查中", "Checking"),
-            State::Missing if recommended => t("推荐", "Recommended"),
-            _ => "",
+        let status = if self.jobs.queued(p) {
+            ""
+        } else if matches!(error, Some((Job::Install, _))) {
+            t("安装失败", "Install failed")
+        } else {
+            match local.state {
+                State::Installed => t("已安装", "Installed"),
+                State::Damaged => t("已损坏", "Damaged"),
+                State::Unchecked => t("检查中", "Checking"),
+                State::Missing if recommended => t("推荐", "Recommended"),
+                _ => "",
+            }
         };
         let bounds = Rect::from_min_max(pos2(x, row.top()), pos2(right.max(x), row.bottom()));
-        let painter = u.painter().with_clip_rect(bounds.intersect(u.clip_rect()));
-        let y = row.center().y;
-        let label = painter.text(
-            pos2(x, y - 9.),
-            egui::Align2::LEFT_CENTER,
-            name,
-            FontId::proportional(15.),
-            INK,
-        );
-        let mut sub = mib(info.bytes);
-        if !status.is_empty() {
-            sub.push_str("   ·   ");
-            sub.push_str(status);
-        }
-        painter.text(
-            pos2(label.right() + 10., y - 9.),
-            egui::Align2::LEFT_CENTER,
-            sub,
-            FontId::proportional(12.),
-            SUB,
-        );
-        let detail = self.description(p, en);
-        let text = painter.text(
-            pos2(x, y + 10.),
-            egui::Align2::LEFT_CENTER,
-            &detail,
-            FontId::proportional(12.5),
-            SUB,
-        );
-        if text.right() > right {
+        let progress = self.jobs.progress().filter(|active| active.pack == p);
+        let detail = match progress {
+            Some(a) if !a.stopping && a.bytes < info.bytes => {
+                format!(
+                    "{} {}%",
+                    t("下载中", "Downloading"),
+                    a.bytes * 100 / info.bytes
+                )
+            }
+            _ => self.description(p, en),
+        };
+        if pack_text(u, bounds, name, status, &detail, &mib(info.bytes)) {
             u.interact(bounds, u.id().with("details"), egui::Sense::hover())
-                .on_hover_text(detail);
+                .on_hover_text(format!("{name}  {status}\n{detail}"));
         }
-        if let Some(active) = self.jobs.progress()
-            && active.pack == p
-        {
+        if let Some(active) = progress {
             let progress = active.bytes as f32 / info.bytes as f32;
             let bar =
                 Rect::from_min_size(pos2(x, row.bottom() - 2.), vec2((right - x).max(0.), 2.));
@@ -361,6 +637,7 @@ impl Form {
 
     fn row_actions(&mut self, u: &mut Ui, p: Pack, en: bool) -> Option<Command> {
         let t = |zh, eng| if en { eng } else { zh };
+        let main_width = if en { 90. } else { 82. };
         let free = !self.jobs.busy();
         let local = self.jobs.local[p as usize];
         let error = self.jobs.errors[p as usize];
@@ -370,14 +647,14 @@ impl Form {
                 .jobs
                 .progress()
                 .is_some_and(|a| a.pack == p && !a.stopping)
-                && button(u, true, t("取消", "Cancel")).clicked()
+                && sized_button(u, true, t("取消", "Cancel"), main_width).clicked()
             {
                 self.jobs.cancel();
             }
         } else if let Some((job, _)) = error
             && job != Job::Install
         {
-            if button(u, free, t("重试", "Retry")).clicked() {
+            if sized_button(u, free, t("重试", "Retry"), main_width).clicked() {
                 match job {
                     Job::Inspect { .. } => self.refresh(),
                     Job::Remove => self.confirm = Some(p),
@@ -387,7 +664,7 @@ impl Form {
                 }
             }
         } else if local.state == State::Installed {
-            picker(("manage", p.info().id), 82., 110.)
+            picker(("manage", p.info().id), main_width, 110.)
                 .selected_text(t("管理", "Manage"))
                 .show_ui(u, |u| {
                     if self.can_connect(p)
@@ -426,13 +703,15 @@ impl Form {
             } else {
                 t("安装", "Install")
             };
-            if button(u, free && self.jobs.installable(p), text).clicked() {
+            if sized_button(u, free && self.jobs.installable(p), text, main_width).clicked() {
                 self.jobs.submit(Job::Install, [p]);
             }
-            if self.recommended(p) && button(u, free, t("暂不", "Dismiss")).clicked() {
+            if self.recommended(p) && sized_button(u, free, t("暂不", "Dismiss"), 86.).clicked() {
                 self.jobs.submit(Job::Dismiss, [p]);
             }
-            if local.state == State::Damaged && button(u, free, t("移除", "Remove")).clicked() {
+            if local.state == State::Damaged
+                && sized_button(u, free, t("移除", "Remove"), 86.).clicked()
+            {
                 self.confirm = Some(p);
             }
         }
@@ -559,30 +838,13 @@ impl Form {
                 );
             } else {
                 if primary(u, t("保存提醒设置", "Save alert settings")).clicked() {
+                    self.jobs.last_install = None;
                     action = Some(Command::Save);
                 }
                 if button(u, true, t("关闭", "Close")).clicked() {
                     action = Some(Command::Close);
                 }
-                if self.jobs.cancelled {
-                    note(
-                        u,
-                        t(
-                            "已取消，已装好的皮肤已保留。",
-                            "Cancelled. Installed packs kept.",
-                        ),
-                    );
-                } else if !notice.is_empty() {
-                    note(u, notice);
-                } else {
-                    note(
-                        u,
-                        t(
-                            "安装后即可预览，无需保存。",
-                            "Preview right after installation.",
-                        ),
-                    );
-                }
+                note(u, footer_note(self.jobs.last_install, notice, en));
             }
         });
         action

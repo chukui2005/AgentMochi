@@ -29,7 +29,15 @@ pub(super) struct Queue {
     pub ready: bool,
     active: Option<Active>,
     verify_later: bool,
-    pub cancelled: bool,
+    pub last_install: Option<InstallCounts>,
+}
+
+/// The current batch only. No account names, service identifiers or persisted history.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct InstallCounts {
+    pub installed: usize,
+    pub failed: usize,
+    pub cancelled: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,8 +121,8 @@ impl Queue {
         if unique.is_empty() {
             return false;
         }
-        if job == Job::Install {
-            self.cancelled = false;
+        if matches!(job, Job::Install | Job::Remove) {
+            self.last_install = None;
         }
         let items: Vec<_> = unique
             .into_iter()
@@ -134,6 +142,12 @@ impl Queue {
             })
             .is_err()
         {
+            if job == Job::Install {
+                self.last_install = Some(InstallCounts {
+                    failed: items.len(),
+                    ..Default::default()
+                });
+            }
             for (p, _) in items {
                 self.errors[p as usize] = Some((job, Problem::Storage));
             }
@@ -156,6 +170,14 @@ impl Queue {
                 Err(TryRecvError::Disconnected) => Err(Problem::Storage),
             };
             let i = a.items[a.index].0 as usize;
+            if a.job == Job::Install {
+                let counts = self.last_install.get_or_insert_default();
+                match response {
+                    Ok(_) => counts.installed += 1,
+                    Err(Problem::Cancelled) => counts.cancelled += 1,
+                    Err(_) => counts.failed += 1,
+                }
+            }
             match response {
                 Ok(local) => {
                     self.local[i] = local;
@@ -166,7 +188,7 @@ impl Queue {
                         self.errors[i] = None;
                     }
                 }
-                Err(Problem::Cancelled) => self.cancelled = true,
+                Err(Problem::Cancelled) => {}
                 Err(err) => self.errors[i] = Some((a.job, err)),
             }
             a.index += 1;
@@ -223,10 +245,26 @@ mod tests {
         assert!(!q.submit(Job::Install, batch));
         done(&mut q);
         assert_eq!(q.failed(), vec![Pack::DeepSeek]);
+        assert_eq!(
+            q.last_install,
+            Some(InstallCounts {
+                installed: 2,
+                failed: 1,
+                cancelled: 0
+            })
+        );
         assert_eq!(calls.lock().unwrap().as_slice(), batch);
         assert!(q.submit(Job::Install, q.failed()));
         done(&mut q);
         assert!(q.failed().is_empty());
+        assert_eq!(
+            q.last_install,
+            Some(InstallCounts {
+                installed: 1,
+                failed: 0,
+                cancelled: 0
+            })
+        );
         assert_eq!(
             calls.lock().unwrap().as_slice(),
             [Pack::Claude, Pack::DeepSeek, Pack::Gemini, Pack::DeepSeek]
@@ -264,7 +302,14 @@ mod tests {
         assert!(q.queued(Pack::Gemini));
         q.cancel();
         done(&mut q);
-        assert!(q.cancelled);
+        assert_eq!(
+            q.last_install,
+            Some(InstallCounts {
+                installed: 1,
+                failed: 0,
+                cancelled: 2
+            })
+        );
         assert_eq!(q.local[Pack::Claude as usize].state, State::Installed);
         assert_eq!(q.local[Pack::Gemini as usize].state, State::Missing);
         assert!(rx.try_recv().is_err());

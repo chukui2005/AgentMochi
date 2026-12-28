@@ -3,7 +3,7 @@
 //! 四家 Key 服务（DeepSeek、Kimi、OpenRouter、智谱 GLM）统一处理：交互确认后
 //! 获取按账号隔离的锁，在同一把锁内复查配置、解密凭据、发起一次固定地址请求
 //! 并原子写回快照。查询失败会保存安全失败状态与旧成功时间/指标；取消不写。
-//! Claude 只重读本地样本；Codex 需要显式绝对路径并按原确认单次读取，不落盘。
+//! Claude 只重读本地样本。未绑定的 Codex 不保存手动额度，遇到 429 会记录限流等待。
 
 use agentmochi_adapters::Transport;
 use agentmochi_core::{
@@ -18,7 +18,7 @@ use crate::{
     codex::{CodexConnectionFactory, run_codex_quota},
     coordination,
     copilot::{CopilotRuntimeFactory, SdkCopilotRuntime},
-    query::{KeyQueryContext, QueryAuthorization, query_key_account},
+    query::{KeyQueryContext, KeyQueryOutcome, QueryAuthorization, query_key_account},
     quota::QuotaError,
     records,
     report::{
@@ -30,6 +30,15 @@ use crate::{
 pub const EMPTY_HINT: &str = "未找到账号配置；运行 agentmochi providers 查看支持范围与接入方式";
 pub const NO_ENABLED_HINT: &str =
     "没有启用的账号；运行 agentmochi providers 查看支持范围与接入方式";
+
+pub const BOUND_RUNTIME_HINT: &str = "该账号已开启自动监控。请在设置 → 连接与授权中选择「立即刷新」，或运行 agentmochi status --json 查看快照";
+
+/// CLI one-off queries use a caller-specified executable and have no bound
+/// identity. Only the saved runtime may supply a monitored account's readings.
+pub fn runtime_bound(root: &Path, account: &Account) -> bool {
+    crate::monitor::runtime::supports(account.provider)
+        && coordination::generation_for(root, account.provider, account.id).is_some()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefreshExit {
@@ -224,9 +233,16 @@ pub(crate) fn refresh_validated_account(
             let Some(transport) = transport else {
                 return (entry(account, "error", false, None, Vec::new()), true);
             };
-            refresh_key_service(
+            let outcome = refresh_key_service(
                 root, store, config, account, transport, confirm, now, arrived_ns,
-            )
+            );
+            // Only the interactive panel receives this fixed, transient explanation.
+            // Do not include the response body or change the command's JSON output.
+            let reason = outcome
+                .issue
+                .as_ref()
+                .map(|_| crate::connections::key_state(&outcome).label(false));
+            key_report(account, outcome, reason)
         }
         Provider::Codex | Provider::Cursor | Provider::GithubCopilot | Provider::Siliconflow => {
             let report = entry(account, "unsupported", false, None, Vec::new())
@@ -267,6 +283,10 @@ fn refresh_account(
         eprintln!("账号 #{} 未启用，已跳过且未读取凭据", account.id);
         return (entry(account, "disabled", false, None, Vec::new()), true);
     }
+    if runtime_bound(root, account) {
+        eprintln!("账号 #{}：{BOUND_RUNTIME_HINT}", account.id);
+        return (entry(account, "error", false, None, Vec::new()), true);
+    }
     match account.provider {
         Provider::ClaudeCode => refresh_claude(root, store, config, account, now),
         Provider::Codex => {
@@ -293,9 +313,10 @@ fn refresh_account(
             }
         },
         Provider::Deepseek | Provider::Kimi | Provider::Openrouter | Provider::Glm => {
-            refresh_key_service(
+            let outcome = refresh_key_service(
                 root, store, config, account, transport, confirm, now, arrived_ns,
-            )
+            );
+            key_report(account, outcome, None)
         }
         Provider::Cursor | Provider::Siliconflow => {
             eprintln!(
@@ -431,8 +452,8 @@ fn refresh_key_service(
     confirm: &dyn Fn(&Account) -> bool,
     now: &dyn Fn() -> i64,
     arrived_ns: u64,
-) -> (AccountReport, bool) {
-    let outcome = query_key_account(KeyQueryContext {
+) -> KeyQueryOutcome {
+    query_key_account(KeyQueryContext {
         root,
         store,
         config,
@@ -441,7 +462,14 @@ fn refresh_key_service(
         authorization: QueryAuthorization::Manual(confirm),
         now,
         arrived_ns,
-    });
+    })
+}
+
+fn key_report(
+    account: &Account,
+    outcome: KeyQueryOutcome,
+    reason: Option<&'static str>,
+) -> (AccountReport, bool) {
     let result = outcome.result;
     (
         entry(
@@ -450,7 +478,8 @@ fn refresh_key_service(
             result.stale,
             result.last_success_unix,
             result.metrics,
-        ),
+        )
+        .with_reason(reason),
         outcome.failed,
     )
 }

@@ -2,6 +2,12 @@
 
 工作区五个包均为 Apache-2.0。0.0.1 无第三方 Cargo 依赖。Rust 工具链与系统 SDK 由构建环境提供。
 
+## 服务图标
+
+从 v0.0.22 起，Windows 默认构建使用 [Lobe Icons](https://github.com/lobehub/lobe-icons) 的 `@lobehub/icons-static-svg` 1.107.0 图形，转换为 96 × 96 单通道蒙版。图标来源、版权和 [MIT 许可全文](../crates/agentmochi-windows/src/marks/LICENSE) 随源码提供。安装版与便携版可运行 `agentmochi.exe --icon-license` 查阅。
+
+服务名称及商标归各自权利人所有。图标用于区分服务。项目与这些服务商无官方关联。
+
 ## Windows 原生界面
 
 根据 Cargo.lock，新增 windows 0.62.2、windows-numerics 0.3.1、windows-collections 0.3.2、windows-future 0.3.2、windows-threading 0.2.1，均声明 MIT OR Apache-2.0。

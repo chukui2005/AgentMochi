@@ -119,17 +119,45 @@ pub fn parse(provider: Provider, scope: Scope, body: &str) -> Result<BalanceRepo
     }
 }
 
+/// 即使 HTTP 200 同时带有占位读数，也不能用失败响应覆盖上次成功值。
+/// 仅 OpenRouter 的 error.code 按 HTTP 状态分类，不猜测其他服务的业务码或消息。
+pub(crate) fn check_api_error(root: &Value, provider: Provider) -> Result<()> {
+    if let Some(error) = root.get("error")
+        && !matches!(error, Value::Null | Value::Bool(false))
+    {
+        return Err(
+            match (provider, error.get("code").and_then(Value::as_u64)) {
+                (Provider::Openrouter, Some(401)) => BalanceError::Unauthorized,
+                (Provider::Openrouter, Some(403)) => BalanceError::Forbidden,
+                (Provider::Openrouter, Some(429)) => BalanceError::RateLimited {
+                    retry_after_seconds: None,
+                },
+                _ => BalanceError::BusinessFailure { code: None },
+            },
+        );
+    }
+    if matches!(root.get("success"), Some(Value::Bool(false)))
+        || matches!(root.get("status"), Some(Value::Bool(false)))
+    {
+        return Err(BalanceError::BusinessFailure { code: None });
+    }
+    Ok(())
+}
+
 fn parse_deepseek(root: &Value) -> Result<BalanceReport> {
     let object = root.as_object().ok_or(BalanceError::MalformedResponse)?;
+    check_api_error(root, Provider::Deepseek)?;
     let usable = object.get("is_available").and_then(Value::as_bool);
     let infos = object
         .get("balance_infos")
         .and_then(Value::as_array)
         .ok_or(BalanceError::MalformedResponse)?;
     let mut metrics = Vec::new();
+    let mut dropped_currency = false;
     for info in infos {
-        // 单项损坏只跳过该项，不影响其他币种。
+        // 单项损坏时仍可显示已知的正余额，但不能推断整个账号耗尽。
         let Some(info) = info.as_object() else {
+            dropped_currency = true;
             continue;
         };
         let Some(currency) = info
@@ -137,12 +165,15 @@ fn parse_deepseek(root: &Value) -> Result<BalanceReport> {
             .and_then(Value::as_str)
             .and_then(Currency::parse)
         else {
+            dropped_currency = true;
             continue;
         };
         let available = amount(info.get("total_balance"));
         let granted = amount(info.get("granted_balance"));
         let topped_up = amount(info.get("topped_up_balance"));
         if available.is_none() && granted.is_none() && topped_up.is_none() {
+            // 空指标不能写入缓存，也不能据剩余的零值断言账号耗尽。
+            dropped_currency = true;
             continue;
         }
         metrics.push(BalanceMetric::Balance(BalanceAmount {
@@ -155,7 +186,11 @@ fn parse_deepseek(root: &Value) -> Result<BalanceReport> {
             voucher: None,
         }));
     }
-    if metrics.is_empty() {
+    // 分项已计入总额，不能相加推算，也不能只凭分项报告查询成功。
+    if !metrics.iter().any(|m| {
+        matches!(m, BalanceMetric::Balance(b)
+        if b.available.is_some_and(|v| !dropped_currency || v > Decimal::ZERO))
+    }) {
         return Err(BalanceError::NoUsableData);
     }
     Ok(BalanceReport {
@@ -169,25 +204,21 @@ fn parse_kimi(root: &Value) -> Result<BalanceReport> {
     if let Some(code) = kimi_business_failure(object) {
         return Err(BalanceError::BusinessFailure { code });
     }
+    check_api_error(root, Provider::Kimi)?;
     let data = object
         .get("data")
         .and_then(Value::as_object)
         .ok_or(BalanceError::NoUsableData)?;
-    let available = amount(data.get("available_balance"));
-    let cash = amount(data.get("cash_balance"));
-    let voucher = amount(data.get("voucher_balance"));
-    if available.is_none() && cash.is_none() && voucher.is_none() {
-        return Err(BalanceError::NoUsableData);
-    }
-    // 只采用官方接口给出的可用额；现金为负时主值不变。
+    // 现金和代金券只是分项，不能替代可用额或据此判定耗尽。
+    let available = amount(data.get("available_balance")).ok_or(BalanceError::NoUsableData)?;
     let metric = BalanceMetric::Balance(BalanceAmount {
         currency: Currency::Cny,
-        available,
+        available: Some(available),
         granted: None,
         topped_up: None,
         usable: None,
-        cash,
-        voucher,
+        cash: amount(data.get("cash_balance")),
+        voucher: amount(data.get("voucher_balance")),
     });
     Ok(BalanceReport {
         scope: Scope::Account,
@@ -228,19 +259,23 @@ fn kimi_business_failure(object: &Map<String, Value>) -> Option<Option<i64>> {
         BusinessCode::Unreadable => (true, None),
         BusinessCode::Zero | BusinessCode::Missing => (false, None),
     };
-    // status=false 一律失败，即使 code 为 0 或缺失。
-    let status_failed = matches!(object.get("status"), Some(Value::Bool(false)));
+    // 允许旧响应省略 status；存在时只有布尔 true 表示成功。
+    let status_failed = !matches!(object.get("status"), None | Some(Value::Bool(true)));
     if !status_failed && !code_failed {
         return None;
     }
     Some(safe_code)
 }
 
-fn parse_openrouter_key(root: &Value) -> Result<BalanceReport> {
-    let data = root
-        .get("data")
+fn openrouter_data(root: &Value) -> Result<&Map<String, Value>> {
+    check_api_error(root, Provider::Openrouter)?;
+    root.get("data")
         .and_then(Value::as_object)
-        .ok_or(BalanceError::MalformedResponse)?;
+        .ok_or(BalanceError::MalformedResponse)
+}
+
+fn parse_openrouter_key(root: &Value) -> Result<BalanceReport> {
+    let data = openrouter_data(root)?;
     let limit_value = data.get("limit");
     let limit = amount(limit_value);
     // null 才是未设上限；字段缺失或值不可解析时保持未知。
@@ -250,7 +285,11 @@ fn parse_openrouter_key(root: &Value) -> Result<BalanceReport> {
         Some(_) if limit.is_some() => KeyLimitState::Limited,
         Some(_) => KeyLimitState::Unknown,
     };
-    let remaining = amount(data.get("limit_remaining"));
+    // 未设 Key 上限时没有剩余额，不能让占位零值触发耗尽提醒。
+    let remaining = match limit_state {
+        KeyLimitState::Unlimited => None,
+        _ => amount(data.get("limit_remaining")),
+    };
     let used = amount(data.get("usage"));
     let reset = data
         .get("limit_reset")
@@ -274,10 +313,7 @@ fn parse_openrouter_key(root: &Value) -> Result<BalanceReport> {
 }
 
 fn parse_openrouter_credits(root: &Value) -> Result<BalanceReport> {
-    let data = root
-        .get("data")
-        .and_then(Value::as_object)
-        .ok_or(BalanceError::MalformedResponse)?;
+    let data = openrouter_data(root)?;
     let total = amount(data.get("total_credits"));
     let used = amount(data.get("total_usage"));
     // 只做一次 checked 相减，任一缺失或溢出都保持 None。
@@ -417,6 +453,47 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_unknown_rows_never_turn_one_empty_currency_into_depletion() {
+        for partial in [
+            serde_json::json!(null),
+            serde_json::json!({"total_balance":"42"}),
+            serde_json::json!({"currency":"EUR","total_balance":"42"}),
+        ] {
+            let body = serde_json::json!({"balance_infos":[
+                {"currency":"CNY","total_balance":"0"},partial
+            ]});
+            assert_eq!(
+                parse(Provider::Deepseek, Scope::Account, &body.to_string()),
+                Err(BalanceError::NoUsableData)
+            );
+        }
+    }
+
+    #[test]
+    fn deepseek_requires_a_total_and_does_not_infer_depletion_from_partial_data() {
+        let body = r#"{"balance_infos":[
+            {"currency":"CNY","granted_balance":"3.00","topped_up_balance":"7.00"},
+            {"currency":"USD","total_balance":"invalid"}
+        ]}"#;
+        assert_eq!(
+            parse(Provider::Deepseek, Scope::Account, body),
+            Err(BalanceError::NoUsableData)
+        );
+        let body = r#"{"balance_infos":[
+            {"currency":"CNY","total_balance":"invalid"},
+            {"currency":"USD","total_balance":"0"}
+        ]}"#;
+        assert_eq!(
+            parse(Provider::Deepseek, Scope::Account, body),
+            Err(BalanceError::NoUsableData)
+        );
+        let positive = body.replace(r#""0""#, r#""20""#);
+        let report = parse(Provider::Deepseek, Scope::Account, &positive).unwrap();
+        assert_eq!(report.metrics.len(), 1);
+        assert_eq!(balance(&report).available, Some(decimal("20")));
+    }
+
+    #[test]
     fn deepseek_missing_or_empty_payload_is_an_error() {
         assert_eq!(
             parse(
@@ -454,6 +531,42 @@ mod tests {
         assert_eq!(amount.available, Some(decimal("10")));
         assert_eq!(amount.cash, Some(decimal("-2")));
         assert_eq!(amount.voucher, Some(decimal("10")));
+    }
+
+    #[test]
+    fn kimi_requires_a_valid_total_and_an_unambiguous_status() {
+        for body in [
+            r#"{"data":{"cash_balance":0}}"#,
+            r#"{"data":{"available_balance":"bad","voucher_balance":15}}"#,
+        ] {
+            assert_eq!(
+                parse(Provider::Kimi, Scope::Account, body),
+                Err(BalanceError::NoUsableData)
+            );
+        }
+        let failed = r#"{"status":"false","data":{"available_balance":0}}"#;
+        assert_eq!(
+            parse(Provider::Kimi, Scope::Account, failed),
+            Err(BalanceError::BusinessFailure { code: None })
+        );
+        let zero = r#"{"status":true,"error":null,"data":{"available_balance":0}}"#;
+        let report = parse(Provider::Kimi, Scope::Account, zero).unwrap();
+        assert_eq!(balance(&report).available, Some(Decimal::ZERO));
+    }
+
+    #[test]
+    fn explicit_failure_is_distinct_from_deepseek_unavailable() {
+        let unavailable = r#"{"is_available":false,"balance_infos":[
+            {"currency":"CNY","total_balance":"0"}]}"#;
+        let report = parse(Provider::Deepseek, Scope::Account, unavailable).unwrap();
+        assert_eq!(balance(&report).usable, Some(false));
+        for flag in [r#""success":false"#, r#""status":false"#] {
+            let failed = unavailable.replacen('{', &format!("{{{flag},"), 1);
+            assert_eq!(
+                parse(Provider::Deepseek, Scope::Account, &failed),
+                Err(BalanceError::BusinessFailure { code: None })
+            );
+        }
     }
 
     #[test]
@@ -517,6 +630,26 @@ mod tests {
         assert_eq!(info.remaining, None);
         assert_eq!(info.used, Some(decimal("12.345678901234567890123456")));
         assert_eq!(info.reset, None);
+    }
+
+    #[test]
+    fn openrouter_unlimited_key_discards_placeholder_remaining() {
+        let body = r#"{"data":{"limit":null,"limit_remaining":0,"usage":5}}"#;
+        let report = parse(Provider::Openrouter, Scope::Key, body).unwrap();
+        let BalanceMetric::KeyLimit(info) = &report.metrics[0] else {
+            panic!("expected key limit");
+        };
+        assert_eq!(info.limit_state, KeyLimitState::Unlimited);
+        assert_eq!(info.remaining, None);
+        assert_eq!(info.used, Some(decimal("5")));
+        assert_eq!(
+            parse(
+                Provider::Openrouter,
+                Scope::Key,
+                r#"{"data":{"limit":null,"limit_remaining":0}}"#
+            ),
+            Err(BalanceError::NoUsableData)
+        );
     }
 
     #[test]

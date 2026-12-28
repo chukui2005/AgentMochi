@@ -226,22 +226,30 @@ pub fn ring_legend(ui: &mut Ui, en: bool) {
     ui.label(RichText::new(tr("用量环示例", "Ring examples")).color(INK));
     ui.add_space(4.);
     group(ui, |ui| {
-        for (mark, style, label) in [
+        for (mark, style, percent, service, label, example) in [
             (
-                "KM",
-                RingStyle::Balance,
-                tr(
-                    "Kimi 只显示余额时，悬停可查看金额。",
-                    "Kimi balance only. Hover over the ring to see the amount.",
-                ),
+                "CL",
+                RingStyle::Standard,
+                Some(64),
+                "Claude Code",
+                tr("单周期 · 外环表示剩余额度", "One limit · remaining quota"),
+                tr("剩余 64%", "64% left"),
             ),
             (
                 "CX",
                 RingStyle::Split([(75, Tone::Green), (42, Tone::Green)]),
-                tr(
-                    "Codex 上半环显示短周期剩余额度，下半环显示长周期。",
-                    "Codex shows the shorter quota above and the longer quota below.",
-                ),
+                None,
+                "Codex",
+                tr("双周期 · 上短下长", "Two limits · shorter period on top"),
+                tr("上环 75%   下环 42%", "Top 75%   Bottom 42%"),
+            ),
+            (
+                "DS",
+                RingStyle::Balance,
+                None,
+                "DeepSeek",
+                tr("仅余额 · 外环不表示比例", "Balance only · no percentage"),
+                tr("悬停查看金额", "Hover for balance"),
             ),
         ] {
             let id = Id::new(("ring-preview", mark));
@@ -250,7 +258,7 @@ pub fn ring_legend(ui: &mut Ui, en: bool) {
                 let cell = Cell {
                     mark: mark.into(),
                     text: String::new(),
-                    percent: None,
+                    percent,
                     tone: Tone::Green,
                 };
                 let mut bytes = crate::icon::styled(Some(&cell), 64, true, style);
@@ -262,12 +270,37 @@ pub fn ring_legend(ui: &mut Ui, en: bool) {
                 ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
                 t
             });
-            ui.horizontal(|u| {
-                u.set_height(ROW);
-                u.image((texture.id(), vec2(28., 28.)));
-                u.add_space(6.);
-                u.label(RichText::new(label).size(14.).color(INK));
-            });
+            let (r, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), ROW + 4.), Sense::hover());
+            let p = ui.painter();
+            let left = r.left_center();
+            p.image(
+                texture.id(),
+                Rect::from_center_size(left + vec2(16., 0.), vec2(30., 30.)),
+                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                Color32::WHITE,
+            );
+            p.text(
+                left + vec2(46., -10.),
+                Align2::LEFT_CENTER,
+                service,
+                FontId::proportional(14.),
+                INK,
+            );
+            p.text(
+                left + vec2(46., 10.),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(13.),
+                SUB,
+            );
+            p.text(
+                r.right_center(),
+                Align2::RIGHT_CENTER,
+                example,
+                FontId::proportional(14.),
+                INK,
+            );
         }
     });
 }

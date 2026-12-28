@@ -11,7 +11,7 @@ use agentmochi_cli::{
     monitor,
     quota::{QuotaError, now_unix},
     records,
-    refresh::{EMPTY_HINT, load_config, run_refresh_ext},
+    refresh::{BOUND_RUNTIME_HINT, EMPTY_HINT, load_config, run_refresh_ext, runtime_bound},
     settings as settings_cli,
     status::run_status,
     summary,
@@ -32,6 +32,7 @@ use std::{
 const USAGE: &str = "AgentMochi • Windows
   agentmochi                 打开仪表盘并启动托盘
   agentmochi --version
+  agentmochi --icon-license
   agentmochi skin apply <服务> <skin.json> | skin reset <服务>
   agentmochi update check | update verify <directory>
   agentmochi update download <version> <portable|installer>
@@ -45,7 +46,7 @@ const USAGE: &str = "AgentMochi • Windows
   agentmochi claude-bridge <account-id>
   agentmochi tray --codex-once <account-id> --codex-exe <绝对 codex.exe 路径>
   agentmochi quota <account-id> [--codex-exe <绝对 codex.exe 路径>]
-  agentmochi refresh [<account-id>] [--codex-exe <绝对 codex.exe 路径>] [--copilot-runtime <绝对 copilot-runtime.exe 路径>]
+  agentmochi refresh [<account-id>] [--codex-exe <绝对 codex.exe 路径> | --copilot-runtime <绝对 copilot-runtime.exe 路径>]
   agentmochi status --json
   agentmochi monitor enable <account-id>
   agentmochi monitor disable <account-id>
@@ -80,9 +81,12 @@ const USAGE: &str = "AgentMochi • Windows
 providers 列出九家服务及支持范围，不需要本地配置。
 add-key 仅支持 DeepSeek、Kimi、OpenRouter、智谱 GLM 的已启用账号，复用 credential set 的
 DPAPI 保存流程；密钥只在交互终端隐藏输入，不接受命令行或管道传入。
-refresh 默认刷新全部启用账号；Claude 只重读本地样本；Codex 需要显式绝对路径并在交互终端
-确认且不落盘；GitHub Copilot 需要显式 --copilot-runtime 并在交互终端确认，通过官方 SDK
-account.getQuota 查询并保存安全快照；余额与 GLM 逐一授权后各请求一次固定地址。非交互时不联网、不解密。
+Codex 和 GitHub Copilot 请在设置 → 连接与授权中开启自动监控。已绑定账号在该页选择「立即刷新」，
+或用 agentmochi status --json 查看快照。monitor list 和 monitor disable 也适用于这两家。
+refresh 默认尝试刷新全部启用账号。未绑定的 Codex 和 GitHub Copilot 可分别指定 --codex-exe
+或 --copilot-runtime 的绝对路径并在交互终端确认。Codex 不保存本次额度，Copilot 通过官方 SDK
+account.getQuota 查询并保存安全快照。Claude 只重读本地样本，余额与 GLM 逐一授权后各请求一次固定地址。
+非交互时不联网、不解密。
 status --json 绝对只读：不联网、不读取凭据、不启动进程，只读配置与本地样本/快照。
 refresh 与 status 的标准输出为单一 JSON，诊断只写标准错误；退出码 0 成功，
 1 全部失败或参数错误，2 部分失败。
@@ -91,10 +95,10 @@ OpenRouter 默认只查 Key 限额，加 --account 才查账户额度，两者�
 其他服务只有账户余额，不接受 --account。
 密钥仅在确认后通过终端输入。check 仅验证本机解密，不联网。
 claude-bridge 由用户手动加入 Claude Code statusLine，从 stdin 读取有界 JSON，
-只保存白名单额度字段且不输出内容；quota 对 Claude 只重读最近样本，对 Codex
-仅在交互终端确认当前登录对应别名和绝对 codex.exe 路径后启动一次 app-server，
-不保存路径、不读取凭据或日志、不猜测账号身份。其他服务暂不支持额度查询。
-monitor enable 仅在交互终端说明账号、固定目标与持久后台读取/联网范围并确认后启用；
+只保存白名单额度字段且不输出内容。quota 对 Claude 只重读最近样本。未绑定的 Codex 可用 quota
+或 tray --codex-once，在交互终端确认当前登录对应别名和绝对 codex.exe 路径后启动一次 app-server，
+不保存路径、不读取凭据或日志、不猜测账号身份。其他服务请使用 providers 列出的查询方式。
+monitor enable 支持 Claude Code 和上述四家密钥服务，在交互终端说明范围并经确认后启用。
 monitor disable 撤销授权，monitor list 查看授权与调度；未授权账号不读取凭据、不联网，
 已授权账号按配置间隔采集，429 等待按账号持久化且不能由手动刷新绕过。
 tray 启动通知区域托盘入口并在单实例成功后运行已授权账号的后台调度；未授权账号不读取
@@ -132,6 +136,13 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         }
         ["--help"] | ["-h"] => {
             println!("{USAGE}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        ["--icon-license"] => {
+            print!(
+                "{}",
+                include_str!("../../agentmochi-windows/src/marks/LICENSE")
+            );
             return Ok(ExitCode::SUCCESS);
         }
         ["--version"] => {
@@ -270,26 +281,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             store.restore()?;
             println!("已从备份恢复配置");
         }
-        ["credential", action @ ("set" | "check"), id] => {
-            let id = id.parse::<u64>().map_err(|_| "账号 ID 无效")?;
-            let config = store.load()?;
-            let account = config
-                .accounts
-                .iter()
-                .find(|a| a.id == id)
-                .ok_or("找不到该账号")?;
-            let write = *action == "set";
-            let cred =
-                AuthorizedCredential::request(&root, account, |a| confirm_credential(a, write))?;
-            if write {
-                cred.save(|| rpassword::prompt_password("输入 API Key（隐藏输入）："))?;
-                println!("已加密保存");
-            } else {
-                cred.with_secret(|_| ())?;
-                println!("本地解密成功，未验证远端授权");
-            }
-        }
-        ["add-key", id] => {
+        ["credential", "set" | "check", id] | ["add-key", id] => {
             let id = id.parse::<u64>().map_err(|_| "账号 ID 无效")?;
             let config = store.load()?;
             let account = config
@@ -306,10 +298,32 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 )
                 .into());
             }
-            let cred =
-                AuthorizedCredential::request(&root, account, |a| confirm_credential(a, true))?;
-            cred.save(|| rpassword::prompt_password("输入 API Key（隐藏输入）："))?;
-            println!("已加密保存");
+            if args[1] == "check" {
+                let cred = AuthorizedCredential::request(&root, account, |a| {
+                    confirm_credential(a, false)
+                })?;
+                cred.with_secret(|_| ())?;
+                println!("本地解密成功，未验证远端授权");
+            } else {
+                if !confirm_credential(account, true) {
+                    return Err("已取消，未访问凭据".into());
+                }
+                let key = zeroize::Zeroizing::new(rpassword::prompt_password(
+                    "输入 API Key（隐藏输入）：",
+                )?);
+                agentmochi_cli::connections::save_key(&root, &store, account, key).map_err(
+                    |state| match state {
+                        agentmochi_windows::connections::State::Changed => {
+                            "账号已变更或正在监控，请核对账号并先撤销活动授权"
+                        }
+                        agentmochi_windows::connections::State::Auth => {
+                            "密钥无效，请使用不含空格的可见 ASCII 字符，最长 16 KiB"
+                        }
+                        _ => "无法保存本机凭据",
+                    },
+                )?;
+                println!("已加密保存");
+            }
         }
         ["balance", rest @ ..] => {
             let (id, account_scope) = match rest {
@@ -356,6 +370,9 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             if !account.enabled {
                 return Err(QuotaError::Disabled.into());
             }
+            if runtime_bound(&root, account) {
+                return Err(BOUND_RUNTIME_HINT.into());
+            }
             let output = match account.provider {
                 Provider::ClaudeCode => {
                     if codex_exe.is_some() {
@@ -369,6 +386,9 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                     };
                     let factory = StdCodexFactory;
                     run_codex_quota(&store, id, path, &factory, &confirm_codex, &now_unix)?
+                }
+                Provider::GithubCopilot => {
+                    return Err("GitHub Copilot 请在设置 → 连接与授权中开启自动监控，或运行 agentmochi refresh <账号 ID> --copilot-runtime <绝对 copilot-runtime.exe 路径> 进行单次查询".into());
                 }
                 _ => return Err(QuotaError::UnsupportedProvider.into()),
             };
@@ -573,7 +593,7 @@ struct RefreshArgs<'a> {
 }
 
 fn parse_refresh_args<'a>(args: &[&'a str]) -> Result<RefreshArgs<'a>, Box<dyn Error>> {
-    const USAGE: &str = "用法：agentmochi refresh [<账号 ID>] [--codex-exe <绝对 codex.exe 路径>] [--copilot-runtime <绝对 copilot-runtime.exe 路径>]";
+    const USAGE: &str = "用法：agentmochi refresh [<账号 ID>] [--codex-exe <绝对 codex.exe 路径> | --copilot-runtime <绝对 copilot-runtime.exe 路径>]";
     let mut target = None;
     let mut codex_exe = None;
     let mut copilot_runtime = None;

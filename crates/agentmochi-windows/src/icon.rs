@@ -5,12 +5,12 @@ use agentmochi_ui::palette;
 use std::f32::consts::{PI, TAU};
 pub const ICON_SIZE: usize = 32;
 
-#[cfg(not(local_provider_masks))]
+#[cfg(feature = "text-marks")]
 pub(crate) fn logo(_: &str) -> Option<&'static [u8; 9216]> {
     None
 }
 
-#[cfg(local_provider_masks)]
+#[cfg(not(feature = "text-marks"))]
 // 96 × 96 alpha masks from @lobehub/icons-static-svg 1.107.0. See marks/LICENSE.
 pub(crate) fn logo(mark: &str) -> Option<&'static [u8; 9216]> {
     Some(match mark {
@@ -277,7 +277,7 @@ pub(crate) fn styled_for_hover(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(local_provider_masks)]
+    #[cfg(not(feature = "text-marks"))]
     #[test]
     fn claude_replaces_both_brand_eyes_and_leaves_the_gaps_clear() {
         let cell = Cell {
@@ -417,12 +417,24 @@ mod tests {
         }
     }
     #[test]
-    #[cfg(not(local_provider_masks))]
-    fn packaged_icons_omit_masks() {
+    #[cfg(feature = "text-marks")]
+    fn explicit_text_build_omits_masks() {
         for mark in ["DS", "CL", "CX", "KM", "CU", "GH", "GL", "SF", "OR"] {
             assert!(logo(mark).is_none());
         }
     }
+    #[cfg(not(feature = "text-marks"))]
+    #[test]
+    fn all_builtin_services_have_distinct_visible_logos() {
+        use agentmochi_core::{model::Provider, summary::provider_mark};
+        let icons = Provider::ALL.map(|p| logo(provider_mark(p)).expect("missing logo"));
+        for (index, mask) in icons.iter().enumerate() {
+            assert!(mask.contains(&0) && mask.contains(&255));
+            assert!(!icons[..index].contains(mask));
+        }
+        assert!(logo("??").is_none());
+    }
+
     #[test]
     fn swatches() {
         let Some(dir) = std::env::var_os("MOCHI_RING_PROOFS") else {

@@ -68,6 +68,10 @@ def run_test(temp, args):
         require(len(list(menu.glob('*.lnk'))) == 1 + int(restore), 'rollback shortcut')
         require(registration() == before, 'real registry changed')
 
+    def set_arp(field, value):
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, arp, 0, winreg.KEY_SET_VALUE | VIEW) as k:
+            winreg.SetValueEx(k, field, 0, winreg.REG_SZ, value)
+
     def set_startup(command):
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, startup, 0, winreg.KEY_WRITE | VIEW) as k:
             winreg.SetValueEx(k, 'AgentMochi', 0, winreg.REG_SZ, command)
@@ -84,11 +88,20 @@ def run_test(temp, args):
         require(read(startup, 'AgentMochi') is None, 'setup enabled auto-start')
         set_startup('foreign-command')
         install(second, VERSION, restore=True)
+        set_arp('Publisher', 'other-publisher')
+        for app, command in [(second, f'/S /D={target}'), (un, f'/S /ROLLBACK _?={target}'),
+                             (un, f'/S _?={target}')]:
+            invoke(app, command, env, 31)
+            require(read(arp, 'Publisher') == 'other-publisher', 'took over foreign registration')
+            require(exe.is_file() and read(arp, 'DisplayVersion') == VERSION, 'changed installation')
+        set_arp('Publisher', 'chukui2005')
+        set_arp('Unrelated', 'keep')
         invoke(un, f'/S /ROLLBACK _?={target}', env)
         require(read(arp, 'DisplayVersion') == version, 'rollback registration')
         require(len(list(menu.glob('*.lnk'))) == 1, 'rollback shortcut retained')
         remove()
         require(read(startup, 'AgentMochi') == 'foreign-command', 'foreign value removed')
+        require(read(arp, 'Unrelated') == 'keep', 'unrelated uninstall property removed')
         install(second, VERSION)
         set_startup(f'"{exe}" tray')
         remove()

@@ -14,10 +14,11 @@ use agentmochi_core::{
     },
     config::{Config, ConfigStore},
     forecast::{
-        BalanceEstimate, BalanceForecast, BalancePoint, ForecastBlocker, QuotaEstimate,
-        QuotaForecast, QuotaPoint, forecast_balance, forecast_quota,
+        BALANCE_DAYS, BalanceEstimate, BalanceForecast, BalancePoint, ForecastBlocker,
+        QUOTA_WINDOW_SECONDS, QuotaEstimate, QuotaForecast, QuotaPoint, forecast_balance,
+        forecast_quota,
     },
-    history::MAX_RANGE_SAMPLES,
+    history::{HistoryError, HistoryOptions, HistoryReader, HistoryStore},
     model::{Account, Provider},
     risk::{
         AccountRiskInput, MetricRiskInput, PredictionInput, RiskAssessment, RiskLevel, RiskReason,
@@ -32,7 +33,7 @@ use std::collections::BTreeMap;
 use crate::{
     cache,
     report::{CliMetric, SafeMetric},
-    settings::{history_store, load_settings},
+    settings::load_settings,
     summary::{LocalAccount, LocalData, local_accounts},
 };
 
@@ -102,59 +103,215 @@ struct HistoryPoint {
     metrics: Vec<SafeMetric>,
 }
 
-fn history_points(root: &std::path::Path, account: &Account, now_unix: i64) -> Vec<HistoryPoint> {
-    let since = now_unix.saturating_sub(8 * 86_400).max(0);
-    let Ok(raw) = history_store(root).range_samples(
-        account.provider,
-        account.id,
-        since,
-        now_unix,
-        now_unix,
-        MAX_RANGE_SAMPLES,
-    ) else {
-        return Vec::new();
-    };
-    let mut points = Vec::with_capacity(raw.len());
-    for sample in raw {
-        let Ok(metrics) = serde_json::from_str::<Vec<SafeMetric>>(&sample.metrics_json) else {
-            continue;
+mod forecast_cache;
+pub(crate) use forecast_cache::ForecastCache;
+
+#[cfg(test)]
+mod forecast_history_tests;
+
+const DAY: i64 = 86_400;
+
+#[derive(Default)]
+struct ForecastHistory {
+    quotas: Vec<HistoryPoint>,
+    balances: BTreeMap<&'static str, BalanceSeries>,
+}
+
+/// 余额预测只使用每天的首末值、当前值和任意一次回升的证据。
+/// 先合并同一秒的更正，再压缩，中间发生充值后又被花掉也不能漏报。
+#[derive(Default)]
+struct BalanceSeries {
+    points: Vec<BalancePoint>,
+    pending: Option<BalancePoint>,
+    recovered: bool,
+}
+
+impl BalanceSeries {
+    fn record(&mut self, sampled: i64, available: Decimal, snapshot: Option<i64>) {
+        // 当前快照最后插入，优先于同秒历史。乱序快照两侧分别保留首末值。
+        if self.recovered || snapshot == Some(sampled) {
+            return;
+        }
+        let Some(prev) = self.pending.replace(BalancePoint {
+            sampled_unix: sampled,
+            available,
+        }) else {
+            return;
         };
-        points.push(HistoryPoint {
-            sampled: sample.sampled_unix,
-            metrics,
-        });
+        if prev.sampled_unix == sampled {
+            return;
+        }
+        let len = self.points.len();
+        if self
+            .points
+            .last()
+            .is_some_and(|last| prev.available > last.available)
+        {
+            // 保留这对相邻样本；核心预测器优先判断回升，后续样本不能抵消它。
+            self.recovered = true;
+        } else if len >= 2 {
+            let first = self.points[len - 2].sampled_unix;
+            if first.div_euclid(DAY) == prev.sampled_unix.div_euclid(DAY)
+                && snapshot.is_none_or(|time| time <= first || time >= prev.sampled_unix)
+            {
+                self.points.pop();
+            }
+        }
+        self.points.push(prev);
     }
-    points
+
+    fn series(&self) -> Vec<BalancePoint> {
+        let mut points = self.points.clone();
+        points.extend(self.pending.clone());
+        points
+    }
+}
+
+fn forecast_start(data: &LocalData, provider: Provider, now: i64) -> Option<i64> {
+    let quota_start = now.saturating_sub(QUOTA_WINDOW_SECONDS).max(0);
+    match data {
+        LocalData::None => None,
+        LocalData::Claude(sample) => sample
+            .windows
+            .iter()
+            .any(|w| {
+                w.reset_at_unix.is_some_and(|time| time > now) && w.remaining_percent().is_some()
+            })
+            .then_some(quota_start),
+        LocalData::Snapshot(snapshot) => {
+            let mut start = None;
+            for metric in crate::summary::monitor_metrics(provider, snapshot) {
+                match metric {
+                    SafeMetric::Balance(BalanceMetric::Balance(b)) if b.available.is_some() => {
+                        let today = now.div_euclid(DAY).saturating_mul(DAY);
+                        return Some(today.saturating_sub(BALANCE_DAYS as i64 * DAY).max(0));
+                    }
+                    SafeMetric::Cli(CliMetric::Quota {
+                        reset_at_unix,
+                        expired,
+                        used_percent,
+                        remaining_percent,
+                        ..
+                    }) if *expired != Some(true)
+                        && reset_at_unix.is_some_and(|t| t > now)
+                        && (used_percent.is_some() || remaining_percent.is_some()) =>
+                    {
+                        start = Some(quota_start)
+                    }
+                    SafeMetric::Copilot(limit)
+                        if !limit.unlimited
+                            && limit.remaining_percentage.is_some()
+                            && limit.reset_at_unix.is_some_and(|t| t > now) =>
+                    {
+                        start = Some(quota_start)
+                    }
+                    _ => {}
+                }
+            }
+            start
+        }
+    }
+}
+
+fn history_points(
+    store: &HistoryStore,
+    reader: &mut Option<HistoryReader>,
+    local: &LocalAccount,
+    now_unix: i64,
+) -> Result<ForecastHistory, HistoryError> {
+    let provider = local.account.provider;
+    let Some(since) = forecast_start(&local.data, provider, now_unix) else {
+        return Ok(ForecastHistory::default());
+    };
+    let reader = match reader {
+        Some(reader) => reader,
+        None => reader.insert(store.reader()?),
+    };
+    let snapshot = match &local.data {
+        LocalData::Snapshot(snapshot) => snapshot.last_success_unix,
+        _ => None,
+    };
+    let mut history = ForecastHistory::default();
+    let quota_start = now_unix.saturating_sub(QUOTA_WINDOW_SECONDS);
+    // 一秒一次、多窗口的正常读数也应容纳；异常大记录不保留残缺序列。
+    let mut quota_bytes = 0_usize;
+    const MAX_QUOTA_BYTES: usize = 4 * 1024 * 1024;
+    reader.visit_forecast_samples(provider, local.account.id, since, now_unix, |sample| {
+        if quota_bytes > MAX_QUOTA_BYTES {
+            return;
+        }
+        let sampled = sample.sampled_unix;
+        let Ok(mut metrics) = serde_json::from_str::<Vec<SafeMetric>>(&sample.metrics_json) else {
+            return;
+        };
+        metrics.retain(|metric| match metric {
+            SafeMetric::Balance(BalanceMetric::Balance(b)) => {
+                if let Some(available) = b.available {
+                    history
+                        .balances
+                        .entry(b.currency.code())
+                        .or_default()
+                        .record(sampled, available, snapshot);
+                }
+                false
+            }
+            SafeMetric::Cli(CliMetric::Quota { .. }) | SafeMetric::Copilot(_) => {
+                sampled >= quota_start
+            }
+            _ => false,
+        });
+        if !metrics.is_empty() {
+            quota_bytes += sample.metrics_json.len();
+            history.quotas.push(HistoryPoint { sampled, metrics });
+        }
+    })?;
+    if quota_bytes > MAX_QUOTA_BYTES {
+        return Err(HistoryError::Invalid);
+    }
+    Ok(history)
+}
+
+/// SQLite 已按 (秒, id) 排序，常规插入和同秒覆盖均 O(1)。
+/// 只有单独补入的快照可能早于历史末尾。
+fn upsert_point<T>(points: &mut Vec<T>, new: T, sampled: impl Fn(&T) -> i64) {
+    let when = sampled(&new);
+    if let Some(last) = points.last_mut() {
+        if when == sampled(last) {
+            *last = new;
+            return;
+        }
+        if when < sampled(last) {
+            match points.binary_search_by_key(&when, sampled) {
+                Ok(index) => points[index] = new,
+                Err(index) => points.insert(index, new),
+            }
+            return;
+        }
+    }
+    points.push(new);
 }
 
 fn upsert_quota(points: &mut Vec<QuotaPoint>, sampled: i64, remaining: Decimal, reset: i64) {
-    if let Some(existing) = points
-        .iter_mut()
-        .find(|point| point.sampled_unix == sampled)
-    {
-        existing.remaining_percent = remaining;
-        existing.reset_at_unix = reset;
-    } else {
-        points.push(QuotaPoint {
+    upsert_point(
+        points,
+        QuotaPoint {
             sampled_unix: sampled,
             remaining_percent: remaining,
             reset_at_unix: reset,
-        });
-    }
+        },
+        |p| p.sampled_unix,
+    );
 }
 
 fn upsert_balance(points: &mut Vec<BalancePoint>, sampled: i64, available: Decimal) {
-    if let Some(existing) = points
-        .iter_mut()
-        .find(|point| point.sampled_unix == sampled)
-    {
-        existing.available = available;
-    } else {
-        points.push(BalancePoint {
+    upsert_point(
+        points,
+        BalancePoint {
             sampled_unix: sampled,
             available,
-        });
-    }
+        },
+        |p| p.sampled_unix,
+    );
 }
 
 fn window_label(limit_id: &str, duration: Option<u32>) -> (String, String) {
@@ -179,7 +336,7 @@ fn quota_metric_from_safe(
             used_percent,
             remaining_percent,
             expired,
-        }) if id == limit_id && (*duration_minutes == duration || duration.is_none()) => {
+        }) if id == limit_id && *duration_minutes == duration => {
             let reset_passed = reset_at_unix.is_some_and(|reset| reset <= now_unix);
             if *expired == Some(true) || reset_passed {
                 return None;
@@ -227,6 +384,7 @@ fn quota_series_from_history(
     limit_id: &str,
     duration: Option<u32>,
     now_unix: i64,
+    codex_reset: Option<i64>,
 ) -> Vec<QuotaPoint> {
     let mut points = Vec::new();
     for hp in history {
@@ -234,22 +392,11 @@ fn quota_series_from_history(
             if let Some((remaining, Some(reset), _)) =
                 quota_metric_from_safe(metric, limit_id, duration, now_unix)
             {
+                // 同一 Codex 窗口以本次读数为锚，仅在预测副本中消除 1 秒取整差异。
+                let reset = codex_reset
+                    .filter(|anchor| matches!(duration, Some(1..)) && anchor.abs_diff(reset) <= 1)
+                    .unwrap_or(reset);
                 upsert_quota(&mut points, hp.sampled, remaining, reset);
-            }
-        }
-    }
-    points
-}
-
-fn balance_series(history: &[HistoryPoint], currency: &str) -> Vec<BalancePoint> {
-    let mut points = Vec::new();
-    for hp in history {
-        for metric in &hp.metrics {
-            if let SafeMetric::Balance(BalanceMetric::Balance(amount)) = metric
-                && amount.currency.code() == currency
-                && let Some(available) = amount.available
-            {
-                upsert_balance(&mut points, hp.sampled, available);
             }
         }
     }
@@ -301,10 +448,11 @@ fn key_limit_percent(info: &KeyLimitInfo) -> Option<Decimal> {
 
 fn build_metrics(
     local: &LocalAccount,
-    history: &[HistoryPoint],
+    forecast_history: &ForecastHistory,
     config: &Config,
     now_unix: i64,
 ) -> Vec<MetricRiskView> {
+    let history = &forecast_history.quotas;
     let max_gap = i64::from(config.refresh_seconds.max(1))
         .saturating_mul(2)
         .max(60);
@@ -316,14 +464,18 @@ fn build_metrics(
     };
     match &local.data {
         LocalData::Snapshot(snapshot) => {
-            for metric in &snapshot.metrics {
+            for metric in crate::summary::monitor_metrics(local.account.provider, snapshot) {
                 match metric {
                     SafeMetric::Balance(BalanceMetric::Balance(amount)) => {
                         let currency = amount.currency.code();
                         let Some(available) = amount.available else {
                             continue;
                         };
-                        let mut series = balance_series(history, currency);
+                        let mut series = forecast_history
+                            .balances
+                            .get(currency)
+                            .map(BalanceSeries::series)
+                            .unwrap_or_default();
                         if let Some(sampled) = snapshot_time {
                             upsert_balance(&mut series, sampled, available);
                         }
@@ -491,6 +643,8 @@ fn build_metrics(
                                     limit_id,
                                     *duration_minutes,
                                     now_unix,
+                                    reset_at_unix
+                                        .filter(|_| local.account.provider == Provider::Codex),
                                 );
                                 if let (Some(reset), Some(sampled)) = (reset_at_unix, snapshot_time)
                                 {
@@ -530,9 +684,13 @@ fn build_metrics(
                             reasons: Vec::new(),
                         });
                     }
-                    SafeMetric::Cli(CliMetric::CodexCredits { balance, .. }) => {
-                        let Some(balance) = balance else {
-                            continue;
+                    SafeMetric::Cli(CliMetric::CodexCredits { .. }) => {
+                        let value = match crate::summary::metric_value(metric, now_unix) {
+                            Some(SummaryValue::Unlimited) => RiskValue::Unlimited,
+                            Some(SummaryValue::Amount { currency, amount }) => {
+                                RiskValue::Amount { currency, amount }
+                            }
+                            _ => continue,
                         };
                         metrics.push(MetricRiskView {
                             kind: MetricKind::Credits,
@@ -540,10 +698,7 @@ fn build_metrics(
                             period_key: "codex_credits".to_owned(),
                             label_zh: "Codex 积分".to_owned(),
                             label_en: "Codex credits".to_owned(),
-                            value: RiskValue::Amount {
-                                currency: String::new(),
-                                amount: *balance,
-                            },
+                            value,
                             reset_at_unix: None,
                             reset_text: None,
                             forecast: ForecastView::NotApplicable,
@@ -573,6 +728,7 @@ fn build_metrics(
                             &window.limit_id,
                             window.duration_minutes,
                             now_unix,
+                            None,
                         );
                         if let Some(reset) = window.reset_at_unix {
                             upsert_quota(&mut series, sample.observed_at_unix, remaining, reset);
@@ -685,13 +841,55 @@ pub(crate) fn assess_locals(
     settings: &Settings,
     now_unix: i64,
 ) -> BTreeMap<u64, AccountRiskView> {
+    assess_locals_with_cache(root, config, locals, settings, now_unix, None)
+}
+
+pub(crate) fn assess_locals_with_cache(
+    root: &std::path::Path,
+    config: &Config,
+    locals: &[LocalAccount],
+    settings: &Settings,
+    now_unix: i64,
+    mut cache: Option<&mut ForecastCache>,
+) -> BTreeMap<u64, AccountRiskView> {
     let thresholds = RiskThresholds::from_settings(settings);
     let mut map = BTreeMap::new();
+    let options = HistoryOptions::new(
+        settings.history_retention_days,
+        settings.diagnostic_retention_days,
+    );
+    let store = HistoryStore::with_options(root, options);
+    if let Some(cache) = cache.as_deref_mut() {
+        cache.prepare(&store, locals, now_unix);
+    }
+    let mut reader = None;
+    let empty = ForecastHistory::default();
     for local in locals {
-        let history = history_points(root, &local.account, now_unix);
-        let metrics = build_metrics(local, &history, config, now_unix);
+        let mut fresh = None;
+        let history = match cache
+            .as_deref()
+            .and_then(|cache| cache.get(local.account.id))
+        {
+            Some(hit) => hit,
+            None => {
+                fresh = history_points(&store, &mut reader, local, now_unix).ok();
+                fresh.as_ref().unwrap_or(&empty)
+            }
+        };
+        let metrics = build_metrics(local, history, config, now_unix);
+        if let (Some(cache), Some(fresh)) = (cache.as_deref_mut(), fresh) {
+            cache.remember(local, fresh);
+        }
         let view = finalize_account_risk(local, &thresholds, metrics);
         map.insert(local.account.id, view);
+    }
+    if let Some(cache) = cache
+        && cache.changed_during_load(&store)
+    {
+        // 跨账号读取期间发生写入。丢弃这批结果，只重读一次，不无限重试。
+        *cache = ForecastCache::default();
+        drop(reader);
+        return assess_locals(root, config, locals, settings, now_unix);
     }
     map
 }
@@ -1284,15 +1482,26 @@ pub(crate) fn observe_account_alerts_with(
     let (valid, error) = match (&local.data, local.observation.state) {
         // 新快照或 Claude 样本处于新鲜有效状态：交给状态机比较级别变化。
         (_, DataState::Ok) => match primary {
-            Some(primary) => (
-                Some(ValidObservation {
-                    metric_key: primary.metric_key.clone(),
-                    period_key: primary.period_key.clone(),
-                    level: assessment.level,
-                    predicted_panic: assessment.predicted_panic,
-                }),
-                None,
-            ),
+            Some(primary) => {
+                // DeepSeek 耗尽是整个账号的状态。币种顺序或零额项数量变化不应重复提醒。
+                // 未耗尽时仍按各币种独立判断阈值和冷却时间。
+                let (metric, period) = if local.account.provider == Provider::Deepseek
+                    && assessment.level == RiskLevel::Exhausted
+                {
+                    ("balance:all", "balance:all")
+                } else {
+                    (primary.metric_key.as_str(), primary.period_key.as_str())
+                };
+                (
+                    Some(ValidObservation {
+                        metric_key: metric.to_owned(),
+                        period_key: period.to_owned(),
+                        level: assessment.level,
+                        predicted_panic: assessment.predicted_panic,
+                    }),
+                    None,
+                )
+            }
             // 窗口已过重置时间且尚无新样本：暂停旧预测，等待新数据，不报错也不恢复。
             None => return Vec::new(),
         },
@@ -1314,12 +1523,13 @@ pub(crate) fn observe_account_alerts_with(
         _ => return Vec::new(),
     };
     let store = AlertStore::new(root);
-    let memory = store.load_or_default();
-    let muted = memory.muted_until(local.account.provider, local.account.id);
+    // 即使两个渠道都关闭也要消耗状态变化，重新打开时不补发。
+    let emit = emit && (settings.alerts.toast_enabled || settings.alerts.character_enabled);
     let suppression = if emit {
+        // 账号静音由 AlertStore 在同一把写锁下检查。
         suppression_for(
             settings,
-            muted,
+            None,
             fullscreen,
             system_dnd,
             local_minute_of_day(),
@@ -1408,7 +1618,7 @@ pub fn process_account_alert_at(
     };
     let settings = SettingsStore::new(root).load_or_default();
     let locals = local_accounts(root, &config, now);
-    let Some(local) = locals.iter().find(|local| local.account.id == account.id) else {
+    let Some(local) = locals.iter().find(|local| &local.account == account) else {
         return Vec::new();
     };
     let risks = assess_locals(root, &config, std::slice::from_ref(local), &settings, now);
@@ -1463,4 +1673,47 @@ pub(crate) fn summary_with_risk(
     )
     .0;
     (summary, risks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_forecast_only_joins_matching_windows_with_reset_rounding() {
+        let now = 20_000;
+        let reset = now + 3_600;
+        let point = |sampled, remaining: u32, end| HistoryPoint {
+            sampled,
+            metrics: vec![SafeMetric::Cli(CliMetric::Quota {
+                limit_id: "codex".into(),
+                duration_minutes: Some(300),
+                reset_at_unix: Some(end),
+                used_percent: None,
+                remaining_percent: Some(remaining.into()),
+                expired: None,
+            })],
+        };
+        let history = [point(now - 600, 80, reset + 1), point(now - 300, 70, reset)];
+        let series =
+            |id, duration, anchor| quota_series_from_history(&history, id, duration, now, anchor);
+        assert!(series("other", Some(300), Some(reset)).is_empty());
+        assert!(series("codex", Some(10_080), Some(reset)).is_empty());
+        assert!(series("codex", None, Some(reset)).is_empty());
+        let forecast = |anchor| {
+            let mut points = series("codex", Some(300), anchor);
+            upsert_quota(&mut points, now, 60.into(), anchor.unwrap_or(reset));
+            forecast_quota(&points, now, 600)
+        };
+        assert!(
+            matches!(forecast(Some(reset)), QuotaForecast::Estimate(e) if e.exhausts_before_reset)
+        );
+        // 不向更远的重置时刻扩散，也不改变使用严格周期的其他服务。
+        for anchor in [Some(reset - 1), None] {
+            assert_eq!(
+                forecast(anchor),
+                QuotaForecast::Unavailable(ForecastBlocker::CrossPeriod)
+            );
+        }
+    }
 }

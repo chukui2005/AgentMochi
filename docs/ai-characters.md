@@ -36,7 +36,7 @@ AgentMochi 的中文昵称是「麻薯」。软件将预警角色统称为「精
 
 v0.0.15 已按此规则筛选本地试映。Cursor 仅自动加载 grok 前缀的素材，缺少对应图时只显示文字提醒。用户可按服务[自行导入皮肤](skins.md)。参见[界面和扩展设计建议](ui-references.md)。
 
-v0.0.21 可从[设置 → 精灵](skins.md)按需安装上述形象。Claude Code、DeepSeek 和 Kimi 支持监控预警。Codex 为单次查询。Cursor 暂无自动采集。Gemini、豆包和千问只提供手动预览。
+v0.0.21 可从[设置 → 精灵](skins.md)按需安装上述形象。Claude Code、DeepSeek 和 Kimi 支持监控预警。v0.0.23 起 Codex 可启用自动监控，对应 ChatGPT 精灵。Cursor 暂无自动采集。Gemini、豆包和千问只提供手动预览。
 
 ## 何时出现
 

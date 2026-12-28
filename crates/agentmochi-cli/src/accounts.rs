@@ -133,10 +133,12 @@ pub(crate) fn add_from_panel(
     root: &Path,
     provider: Provider,
     alias: &str,
-    key: String,
+    mut key: zeroize::Zeroizing<String>,
 ) -> Result<Account, AccountCommandError> {
     let needs_key = crate::query::key_plan(provider).is_some();
-    if needs_key == key.trim().is_empty() || key.contains(['\r', '\n']) {
+    if (needs_key && !agentmochi_core::accounts::valid_api_key(key.as_bytes()))
+        || (!needs_key && !key.is_empty())
+    {
         return Err(AccountCommandError::Usage("密钥输入无效"));
     }
     let store = ConfigStore::new(root);
@@ -145,7 +147,8 @@ pub(crate) fn add_from_panel(
         let cred =
             agentmochi_core::credentials::AuthorizedCredential::request(root, &account, |_| true)
                 .map_err(|_| AccountCommandError::Io)?;
-        cred.save(|| Ok(key)).map_err(|_| AccountCommandError::Io)?;
+        cred.save(|| Ok(std::mem::take(&mut *key)))
+            .map_err(|_| AccountCommandError::Io)?;
     }
     if let Err(e) = store.update(|c| c.accounts.push(account.clone())) {
         if needs_key {
@@ -407,13 +410,19 @@ mod onboarding_tests {
             let needs = crate::query::key_plan(p).is_some();
             let input = if needs { key } else { "" };
             assert!(
-                add_from_panel(root, p, "invalid", if needs { "" } else { key }.into()).is_err()
+                add_from_panel(
+                    root,
+                    p,
+                    "invalid",
+                    if needs { "" } else { key }.to_string().into()
+                )
+                .is_err()
             );
             let a = add_from_panel(
                 root,
                 p,
                 agentmochi_core::accounts::provider_key(p),
-                input.into(),
+                input.to_string().into(),
             )
             .unwrap();
             assert!(a.enabled);
@@ -439,7 +448,15 @@ mod onboarding_tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         std::fs::write(root.join("credentials"), "blocked").unwrap();
-        assert!(add_from_panel(root, Provider::Deepseek, "test", "example".into()).is_err());
+        assert!(
+            add_from_panel(
+                root,
+                Provider::Deepseek,
+                "test",
+                String::from("example").into()
+            )
+            .is_err()
+        );
         assert!(ConfigStore::new(root).load().unwrap().accounts.is_empty());
     }
 }

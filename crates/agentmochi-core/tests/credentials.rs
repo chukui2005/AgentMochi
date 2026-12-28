@@ -53,6 +53,38 @@ fn dpapi_round_trip_tampering_and_plaintext_rejection() {
 }
 
 #[test]
+fn invalid_replacements_and_oversized_files_fail_before_use() {
+    use agentmochi_core::accounts::MAX_API_KEY_BYTES;
+    let tmp = tempfile::tempdir().unwrap();
+    let cred = AuthorizedCredential::request(tmp.path(), &account(), |_| true).unwrap();
+    let valid = "x".repeat(MAX_API_KEY_BYTES);
+    cred.save(|| Ok(valid.clone())).unwrap();
+    let path = tmp.path().join("credentials/7.dpapi");
+    let before = fs::read(&path).unwrap();
+    for invalid in [
+        String::new(),
+        "x".repeat(MAX_API_KEY_BYTES + 1),
+        "token\r\ninjected".into(),
+        "token with spaces".into(),
+        "bad\u{7f}".into(),
+        "token🔒".into(),
+    ] {
+        assert_eq!(cred.save(|| Ok(invalid)), Err(CredentialError::Input));
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+    cred.with_secret(|key| assert_eq!(key, valid.as_bytes()))
+        .unwrap();
+    fs::File::create(path)
+        .unwrap()
+        .set_len(64 * 1024 + 1)
+        .unwrap();
+    assert_eq!(
+        cred.with_secret::<()>(|_| panic!("oversized file reached callback")),
+        Err(CredentialError::Protection)
+    );
+}
+
+#[test]
 fn copied_ciphertext_cannot_be_used_for_another_account_or_provider() {
     let tmp = tempfile::tempdir().unwrap();
     let authorize = |a| AuthorizedCredential::request(tmp.path(), &a, |_| true).unwrap();

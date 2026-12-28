@@ -1,7 +1,10 @@
 //! 后台监控授权、查看与有界并发调度。
 //!
-//! 只有显式执行 `monitor enable` 并交互确认的已启用账号才会被后台读取或联网。
+//! 只有在设置或命令行显式授权的已启用账号才会被后台读取或联网。
 //! 授权文件与调度状态位于 %APPDATA% 私有目录，按服务与内部账号隔离。
+
+mod alert_queue;
+pub(crate) mod runtime;
 
 use agentmochi_adapters::{
     HttpTransport, Transport, TransportError, TransportRequest, TransportResponse,
@@ -13,7 +16,7 @@ use agentmochi_core::{
     settings::{Settings, SettingsStore, localized},
     summary::{CarouselClock, MAX_PINS, MAX_SLOTS, MIN_SLOTS, Summary},
 };
-use agentmochi_windows::{Action, Panel, UiEvent};
+use agentmochi_windows::{Action, Panel, TraySnapshot, UiEvent};
 use std::{
     collections::HashSet,
     error::Error,
@@ -49,7 +52,7 @@ pub enum MonitorError {
     Config(ConfigError),
     AccountNotFound,
     Disabled,
-    CodexUnsupported,
+    RuntimePathRequired,
     Unsupported,
     Cancelled,
     ConfigChanged,
@@ -63,8 +66,11 @@ impl fmt::Display for MonitorError {
             Self::Config(error) => write!(f, "{error}"),
             Self::AccountNotFound => write!(f, "找不到该账号"),
             Self::Disabled => write!(f, "账号未启用，未写入监控授权"),
-            Self::CodexUnsupported => {
-                write!(f, "Codex 仅支持单次查询，不启用后台监控")
+            Self::RuntimePathRequired => {
+                write!(
+                    f,
+                    "请在设置的连接与授权中确认本机程序和当前登录账号，再开启自动监控"
+                )
             }
             Self::Unsupported => {
                 write!(f, "该服务暂不支持后台监控，未写入监控授权")
@@ -92,13 +98,13 @@ impl From<std::io::Error> for MonitorError {
 }
 
 fn supported_provider(provider: Provider) -> bool {
-    key_plan(provider).is_some() || provider == Provider::ClaudeCode
+    key_plan(provider).is_some() || provider == Provider::ClaudeCode || runtime::supports(provider)
 }
 
 /// 交互确认前的说明：账号、固定目标、持久后台读取或联网范围。
 pub fn monitor_notice(account: &Account, config: &Config) -> Result<String, MonitorError> {
-    if account.provider == Provider::Codex {
-        return Err(MonitorError::CodexUnsupported);
+    if runtime::supports(account.provider) {
+        return Err(MonitorError::RuntimePathRequired);
     }
     if !supported_provider(account.provider) {
         return Err(MonitorError::Unsupported);
@@ -203,19 +209,28 @@ pub fn enable(
 
 /// 撤销授权。保留按账号持久化的 429 等待，避免重新授权绕过限流。
 pub fn disable(root: &Path, _store: &ConfigStore, id: u64) -> Result<String, MonitorError> {
-    if !coordination::auth_path(root).exists() {
+    let Some(_lock) = coordination::lock_monitor_if_exists(root)? else {
         return Ok(format!("账号 #{id} 未启用后台监控，无需撤销"));
-    }
-    let _lock = coordination::lock_monitor(root)?;
+    };
     let mut entries =
         coordination::load_authorizations_strict(root).ok_or(MonitorError::CorruptAuth)?;
     let before = entries.len();
+    let runtime_provider = entries
+        .iter()
+        .find(|a| a.account_id == id && runtime::supports(a.provider))
+        .map(|a| a.provider);
     // 按账号 ID 撤销所有旧服务记录，避免残留授权继续生效。
     entries.retain(|entry| entry.account_id != id);
     if entries.len() == before {
+        runtime::forget(root, id)?;
         return Ok(format!("账号 #{id} 未启用后台监控，无需撤销"));
     }
     coordination::save_authorizations(root, &entries)?;
+    runtime::forget(root, id)?;
+    drop(_lock);
+    if let Some(provider) = runtime_provider {
+        crate::activity::clear_account(root, provider, id, true);
+    }
     Ok(format!(
         "已撤销账号 #{id} 的后台监控授权，后续自动查询已停止"
     ))
@@ -522,9 +537,14 @@ fn due_accounts(root: &Path, config: &Config, now: &dyn Fn() -> i64) -> Vec<(Acc
         if let Some(mut schedule) = coordination::load_schedule(root, account.provider, account.id)
         {
             schedule.set_refresh_seconds(config.refresh_seconds);
-            if !schedule.is_due(now_unix) {
+            if !schedule.is_due(now_unix)
+                || (runtime::supports(account.provider) && schedule.generation != entry.generation)
+            {
                 continue;
             }
+        } else if runtime::supports(account.provider) {
+            // Missing runtime state requires fresh consent. Avoid a hot retry loop.
+            continue;
         }
         due.push((account.clone(), entry.generation));
     }
@@ -652,7 +672,9 @@ pub fn run_account_once<T: Transport + Sync>(
             status: "skipped".to_owned(),
         };
     }
-    let result = if account.provider == Provider::ClaudeCode {
+    let result = if runtime::supports(account.provider) {
+        runtime::poll(root, &store, &config, account, generation, now)
+    } else if account.provider == Provider::ClaudeCode {
         run_claude_background(root, &store, &config, account, generation, now)
     } else {
         query_key_account(KeyQueryContext {
@@ -676,7 +698,33 @@ pub fn run_account_once<T: Transport + Sync>(
 /// 面板动作队列上限；满时拒绝新动作，避免积压。
 const ACTION_QUEUE_CAPACITY: usize = 16;
 
-/// 把注入的线程安全传输适配为调度与动作共用的 `Transport`。
+/// 在授权的首次 HTTP 查询时才创建客户端，手动和定时刷新共享。
+#[derive(Default)]
+struct LazyHttp(Mutex<Option<Arc<HttpTransport>>>);
+
+impl LazyHttp {
+    // Called only on blocking workers. A failed initialization leaves the
+    // slot empty for the next authorized request. Never lock over network I/O.
+    fn client(
+        &self,
+        init: impl FnOnce() -> Result<HttpTransport, TransportError>,
+    ) -> Result<Arc<HttpTransport>, TransportError> {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(client) = slot.as_ref() {
+            return Ok(Arc::clone(client));
+        }
+        let client = Arc::new(init()?);
+        *slot = Some(Arc::clone(&client));
+        Ok(client)
+    }
+}
+
+impl Transport for LazyHttp {
+    fn get(&self, request: &TransportRequest<'_>) -> Result<TransportResponse, TransportError> {
+        self.client(HttpTransport::new)?.get(request)
+    }
+}
+
 struct SharedTransport(Arc<dyn Transport + Send + Sync>);
 
 impl Transport for SharedTransport {
@@ -689,14 +737,15 @@ impl Transport for SharedTransport {
 /// 退出时停止并回收。
 pub struct MonitorService {
     root: PathBuf,
-    transport: Option<Arc<SharedTransport>>,
+    transport: Arc<SharedTransport>,
+    scheduler_wake: Arc<tokio::sync::Notify>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     done: Option<std::sync::mpsc::Receiver<()>>,
-    panel: Arc<RwLock<Panel>>,
+    snapshot: Arc<RwLock<TraySnapshot>>,
     notice: Arc<Mutex<String>>,
     summary_stop: Arc<AtomicBool>,
-    summary_wake: Option<Sender<()>>,
+    summary_wake: Option<SyncSender<()>>,
     summary_done: Option<std::sync::mpsc::Receiver<()>>,
     summary_handle: Option<JoinHandle<()>>,
     action_tx: Option<SyncSender<Action>>,
@@ -708,9 +757,7 @@ pub struct MonitorService {
     settings_done: Option<std::sync::mpsc::Receiver<()>>,
     settings_handle: Option<JoinHandle<()>>,
     refresh_pending: Arc<Mutex<HashSet<u64>>>,
-    settings: Arc<RwLock<Settings>>,
-    refresh_seconds: Arc<RwLock<u32>>,
-    events: Arc<Mutex<Vec<UiEvent>>>,
+    events: Arc<alert_queue::Pending>,
     carousel: Option<Sender<(bool, i64)>>,
 }
 
@@ -719,22 +766,23 @@ const SUMMARY_REFRESH: Duration = Duration::from_millis(1_000);
 
 impl MonitorService {
     pub fn new(root: PathBuf) -> Self {
-        Self::build(root, None)
+        Self::with_transport(root, Arc::new(LazyHttp::default()))
     }
 
     /// 注入传输用于离线测试；生产路径使用固定地址的 HTTPS 传输。
     pub fn with_transport(root: PathBuf, transport: Arc<dyn Transport + Send + Sync>) -> Self {
-        Self::build(root, Some(Arc::new(SharedTransport(transport))))
-    }
-
-    fn build(root: PathBuf, transport: Option<Arc<SharedTransport>>) -> Self {
         Self {
             root,
-            transport,
+            transport: Arc::new(SharedTransport(transport)),
+            scheduler_wake: Arc::new(tokio::sync::Notify::new()),
             stop: Arc::new(AtomicBool::new(false)),
             handle: None,
             done: None,
-            panel: Arc::new(RwLock::new(Panel::default())),
+            snapshot: Arc::new(RwLock::new(TraySnapshot {
+                panel: Panel::default(),
+                settings: Settings::default(),
+                refresh_seconds: 180,
+            })),
             notice: Arc::new(Mutex::new(String::new())),
             summary_stop: Arc::new(AtomicBool::new(false)),
             summary_wake: None,
@@ -749,11 +797,13 @@ impl MonitorService {
             settings_done: None,
             settings_handle: None,
             refresh_pending: Arc::new(Mutex::new(HashSet::new())),
-            settings: Arc::new(RwLock::new(Settings::default())),
-            refresh_seconds: Arc::new(RwLock::new(180)),
-            events: Arc::new(Mutex::new(Vec::new())),
+            events: Arc::new(alert_queue::Pending::default()),
             carousel: None,
         }
+    }
+
+    fn current(&self) -> std::sync::RwLockReadGuard<'_, TraySnapshot> {
+        self.snapshot.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// 轻量摘要后台：只读本地配置、缓存快照与偏好，不联网、不读取凭据。
@@ -763,19 +813,19 @@ impl MonitorService {
         }
         let root = self.root.clone();
         let stop = Arc::clone(&self.summary_stop);
-        let panel = Arc::clone(&self.panel);
+        let snapshot = Arc::clone(&self.snapshot);
         let notice = Arc::clone(&self.notice);
-        let settings_slot = Arc::clone(&self.settings);
-        let refresh_slot = Arc::clone(&self.refresh_seconds);
         let (pause_tx, pause_rx) = std::sync::mpsc::channel();
         self.carousel = Some(pause_tx);
-        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        // The reader always rebuilds from current state. One outstanding
+        // signal covers a burst of writes, including a concurrent shutdown.
+        let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel(1);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         self.summary_wake = Some(wake_tx);
         self.summary_done = Some(done_rx);
         self.summary_handle = Some(std::thread::spawn(move || {
-            let _ = crate::settings::cleanup_history(&root, crate::quota::now_unix());
             let mut clock = CarouselClock::new();
+            let mut forecast_cache = crate::risk::ForecastCache::default();
             let mut first = Some(ready);
             loop {
                 let text = match notice.lock() {
@@ -787,10 +837,6 @@ impl MonitorService {
                     .load()
                     .map(|config| config.refresh_seconds)
                     .unwrap_or(180);
-                match refresh_slot.write() {
-                    Ok(mut slot) => *slot = refresh_seconds,
-                    Err(poisoned) => *poisoned.into_inner() = refresh_seconds,
-                }
                 let next = {
                     // Keep disk I/O and clock ownership off the window thread.
                     for (paused, now) in pause_rx.try_iter() {
@@ -800,27 +846,35 @@ impl MonitorService {
                             clock.resume(now);
                         }
                     }
-                    crate::panel::build_panel_with_clock(
+                    crate::panel::build_panel_with_clock_and_cache(
                         &root,
                         crate::quota::now_unix(),
                         &text,
                         &settings,
                         &mut clock,
+                        &mut forecast_cache,
                     )
                 };
-                match settings_slot.write() {
-                    Ok(mut slot) => *slot = settings,
-                    Err(poisoned) => *poisoned.into_inner() = settings,
-                }
-                match panel.write() {
-                    Ok(mut slot) => *slot = next,
-                    Err(poisoned) => *poisoned.into_inner() = next,
-                }
-                // Publish both snapshots and release their locks before waking the tray.
+                // A reader must never combine protected settings with a panel
+                // rendered under the previous policy. Drop old data outside the lock.
+                let previous = std::mem::replace(
+                    &mut *snapshot.write().unwrap_or_else(|e| e.into_inner()),
+                    TraySnapshot {
+                        panel: next,
+                        settings,
+                        refresh_seconds,
+                    },
+                );
+                drop(previous);
                 if let Some(signal) = first.take()
                     && !stop.load(Ordering::SeqCst)
                 {
                     signal();
+                    // The reader applies retention itself. Physical cleanup
+                    // should not delay the first usable taskbar summary.
+                    if !stop.load(Ordering::SeqCst) {
+                        let _ = crate::settings::cleanup_history(&root, crate::quota::now_unix());
+                    }
                 }
                 match wake_rx.recv_timeout(SUMMARY_REFRESH) {
                     Ok(()) | Err(RecvTimeoutError::Timeout) => {}
@@ -840,24 +894,15 @@ impl MonitorService {
         }
         let root = self.root.clone();
         let stop = Arc::clone(&self.stop);
-        let injected = self.transport.clone();
+        let transport = Arc::clone(&self.transport);
         let events_slot = Arc::clone(&self.events);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let scheduler_wake = Arc::clone(&self.scheduler_wake);
         self.done = Some(done_rx);
         self.handle = Some(std::thread::spawn(move || {
-            // reqwest blocking 客户端必须在 OS 线程、异步上下文之外创建和释放。
-            let transport = match injected {
-                Some(transport) => transport,
-                None => match HttpTransport::new() {
-                    Ok(transport) => Arc::new(SharedTransport(Arc::new(transport))),
-                    Err(_) => {
-                        let _ = done_tx.send(());
-                        return;
-                    }
-                },
-            };
-            let runtime = match tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
+            // All I/O tasks run on the bounded set of blocking workers.
+            // The timer and completion bookkeeping can share this thread.
+            let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_time()
                 .build()
             {
@@ -870,6 +915,7 @@ impl MonitorService {
             runtime.block_on(async {
                 let mut tasks: tokio::task::JoinSet<u64> = tokio::task::JoinSet::new();
                 let mut inflight: HashSet<u64> = HashSet::new();
+                let mut running = std::collections::HashMap::new();
                 let mut cursor: u64 = 0;
                 let mut next_update = std::time::Instant::now();
                 while !stop.load(Ordering::SeqCst) {
@@ -887,11 +933,7 @@ impl MonitorService {
                             });
                         }
                     }
-                    while let Some(finished) = tasks.try_join_next() {
-                        if let Ok(account_id) = finished {
-                            inflight.remove(&account_id);
-                        }
-                    }
+                    reap_finished(&mut tasks, &mut running, &mut inflight);
                     if !stop.load(Ordering::SeqCst) && inflight.len() < MAX_CONCURRENT_ACCOUNTS {
                         let now = || crate::quota::now_unix();
                         let due = due_accounts_now(&root, &now);
@@ -903,41 +945,49 @@ impl MonitorService {
                             let task_transport = Arc::clone(&transport);
                             let task_stop = Arc::clone(&stop);
                             let task_events = Arc::clone(&events_slot);
-                            tasks.spawn_blocking(move || {
+                            let id = account.id;
+                            let handle = tasks.spawn_blocking(move || {
                                 if !task_stop.load(Ordering::SeqCst) {
                                     let now = || crate::quota::now_unix();
-                                    run_account_once(
+                                    let tick = run_account_once(
                                         &task_root,
                                         &account,
                                         generation,
                                         &now,
                                         task_transport.as_ref(),
                                     );
+                                    if task_stop.load(Ordering::SeqCst)
+                                        || tick.status == "skipped"
+                                        || (runtime::supports(account.provider)
+                                            && !matches!(tick.status.as_str(), "ok" | "needs_auth"))
+                                        || coordination::generation_for(
+                                            &task_root,
+                                            account.provider,
+                                            account.id,
+                                        ) != Some(generation)
+                                    {
+                                        return account.id;
+                                    }
                                     let events = crate::risk::process_account_alert(
                                         &task_root, &account, true,
                                     );
                                     if !events.is_empty() {
-                                        push_events(&task_events, events);
+                                        task_events.push(events);
                                     }
                                 }
                                 account.id
                             });
+                            running.insert(handle.id(), id);
                         }
                     }
-                    for _ in 0..5 {
-                        if stop.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
+                    let _ = tokio::time::timeout(Duration::from_secs(1), scheduler_wake.notified())
+                        .await;
                 }
                 tasks.abort_all();
                 while tasks.try_join_next().is_some() {}
             });
             runtime.shutdown_timeout(Duration::from_millis(500));
             let _ = done_tx.send(());
-            // 运行时已关闭，在 OS 线程上释放 blocking 客户端。
-            drop(transport);
         }));
     }
 
@@ -953,17 +1003,11 @@ impl MonitorService {
         let pending = Arc::clone(&self.refresh_pending);
         let notice = Arc::clone(&self.notice);
         let wake = self.summary_wake.clone();
-        let injected = self.transport.clone();
+        let transport = Arc::clone(&self.transport);
         let events_slot = Arc::clone(&self.events);
         self.action_tx = Some(tx);
         self.action_done = Some(done_rx);
         self.action_handle = Some(std::thread::spawn(move || {
-            let transport = match injected {
-                Some(transport) => Some(transport),
-                None => HttpTransport::new()
-                    .ok()
-                    .map(|http| Arc::new(SharedTransport(Arc::new(http)))),
-            };
             while !stop.load(Ordering::SeqCst) {
                 // stop() drops the sole sender, waking this thread without idle polling.
                 let Ok(action) = rx.recv() else { break };
@@ -973,7 +1017,7 @@ impl MonitorService {
                             format!("账号 #{} 未刷新：服务正在退出", account.id)
                         } else {
                             let now = || crate::quota::now_unix();
-                            execute_refresh(&root, transport.as_deref(), &account, &now)
+                            execute_refresh(&root, transport.as_ref(), &account, &now)
                         };
                         match pending.lock() {
                             Ok(mut guard) => {
@@ -985,7 +1029,7 @@ impl MonitorService {
                         }
                         let events = crate::risk::process_account_alert(&root, &account, true);
                         if !events.is_empty() {
-                            push_events(&events_slot, events);
+                            events_slot.push(events);
                         }
                         message
                     }
@@ -1008,13 +1052,25 @@ impl MonitorService {
         let stop = Arc::clone(&self.settings_stop);
         let notice = Arc::clone(&self.notice);
         let wake = self.summary_wake.clone();
+        let events = Arc::clone(&self.events);
         self.settings_tx = Some(tx);
         self.settings_done = Some(done_rx);
         self.settings_handle = Some(std::thread::spawn(move || {
             while !stop.load(Ordering::SeqCst) {
                 // stop() drops the sole sender, waking this thread without idle polling.
                 let Ok(action) = rx.recv() else { break };
+                let muted = match &action {
+                    Action::MuteAlerts {
+                        provider,
+                        account_id,
+                        ..
+                    } => Some((*provider, *account_id)),
+                    _ => None,
+                };
                 let message = apply_setting(&root, action);
+                if let Some((provider, id)) = muted {
+                    events.dismiss(provider, id);
+                }
                 publish_notice(&notice, wake.as_ref(), message);
             }
             let _ = done_tx.send(());
@@ -1027,7 +1083,7 @@ impl MonitorService {
             Err(poisoned) => *poisoned.into_inner() = message,
         }
         if let Some(wake) = &self.summary_wake {
-            let _ = wake.send(());
+            let _ = wake.try_send(());
         }
     }
 
@@ -1043,13 +1099,31 @@ impl MonitorService {
     }
 }
 
-fn publish_notice(notice: &Mutex<String>, wake: Option<&Sender<()>>, message: String) {
+// Retain the task-to-account association until completion. A failed
+// worker has no return value and must still release its concurrency slot.
+fn reap_finished(
+    tasks: &mut tokio::task::JoinSet<u64>,
+    running: &mut std::collections::HashMap<tokio::task::Id, u64>,
+    inflight: &mut HashSet<u64>,
+) {
+    while let Some(result) = tasks.try_join_next_with_id() {
+        let id = match result {
+            Ok((id, _)) => id,
+            Err(error) => error.id(),
+        };
+        if let Some(account) = running.remove(&id) {
+            inflight.remove(&account);
+        }
+    }
+}
+
+fn publish_notice(notice: &Mutex<String>, wake: Option<&SyncSender<()>>, message: String) {
     match notice.lock() {
         Ok(mut slot) => *slot = message,
         Err(poisoned) => *poisoned.into_inner() = message,
     }
     if let Some(wake) = wake {
-        let _ = wake.send(());
+        let _ = wake.try_send(());
     }
 }
 
@@ -1058,7 +1132,7 @@ fn publish_notice(notice: &Mutex<String>, wake: Option<&Sender<()>>, message: St
 /// 写入沿用既有实现，不写入任何后台监控授权。
 fn execute_refresh(
     root: &Path,
-    transport: Option<&SharedTransport>,
+    transport: &SharedTransport,
     dispatched: &Account,
     now: &dyn Fn() -> i64,
 ) -> String {
@@ -1077,14 +1151,7 @@ fn execute_refresh(
     if crate::panel::refresh_confirmation(dispatched).is_none() {
         return format!("账号 #{} 的服务暂不支持在面板刷新", dispatched.id);
     }
-    let needs_transport = matches!(
-        dispatched.provider,
-        Provider::Deepseek | Provider::Kimi | Provider::Openrouter | Provider::Glm
-    );
-    if needs_transport && transport.is_none() {
-        return format!("无法初始化网络传输，未刷新账号 #{}", dispatched.id);
-    }
-    let transport: Option<&dyn Transport> = transport.map(|shared| shared as &dyn Transport);
+    let transport: Option<&dyn Transport> = Some(transport);
     let confirm = |candidate: &Account| candidate == dispatched && candidate.enabled;
     let (report, _) = crate::refresh::refresh_validated_account(
         root,
@@ -1096,7 +1163,14 @@ fn execute_refresh(
         now,
         coordination::now_ns(),
     );
-    refresh_notice(dispatched.id, report.status)
+    let mut notice = refresh_notice(dispatched.id, report.status);
+    if matches!(report.status, "error" | "needs_auth")
+        && let Some(reason) = report.reason
+    {
+        notice.push('。');
+        notice.push_str(reason);
+    }
+    notice
 }
 
 fn refresh_notice(account_id: u64, status: &str) -> String {
@@ -1258,33 +1332,29 @@ impl agentmochi_windows::TrayBackground for MonitorService {
     }
     fn accounts_changed(&self) {
         if let Some(tx) = &self.summary_wake {
-            let _ = tx.send(());
+            let _ = tx.try_send(());
         }
     }
     fn account_creator(&self) -> Option<agentmochi_windows::AccountCreator> {
         let root = self.root.clone();
         let wake = self.summary_wake.clone();
-        Some(Arc::new(move |provider, alias, mut key| {
-            let account = crate::accounts::add_from_panel(
-                &root,
-                provider,
-                alias.trim(),
-                std::mem::take(&mut *key),
-            )
-            .ok()?;
+        Some(Arc::new(move |provider, alias, key| {
+            let account =
+                crate::accounts::add_from_panel(&root, provider, alias.trim(), key).ok()?;
             if let Some(tx) = &wake {
-                let _ = tx.send(());
+                let _ = tx.try_send(());
             }
             Some(account.id)
         }))
     }
     fn dashboard_loader(&self) -> Option<agentmochi_ui::Loader> {
         let root = self.root.clone();
-        let panel = Arc::clone(&self.panel);
+        let snapshot = Arc::clone(&self.snapshot);
         Some(Box::new(move || {
-            let urgent: Vec<_> = panel
+            let urgent: Vec<_> = snapshot
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
+                .panel
                 .rows
                 .iter()
                 .filter(|row| row.urgent)
@@ -1306,32 +1376,23 @@ impl agentmochi_windows::TrayBackground for MonitorService {
 
     /// UI 只从内存取摘要，不等待文件或网络。
     fn summary(&self) -> Summary {
-        match self.panel.read() {
-            Ok(guard) => guard.summary.clone(),
-            Err(poisoned) => poisoned.into_inner().summary.clone(),
-        }
+        self.current().panel.summary.clone()
     }
 
-    /// 面板是同一批本地读取的不可变快照，只从内存复制。
+    fn snapshot(&self) -> TraySnapshot {
+        self.current().clone()
+    }
+
     fn panel(&self) -> Panel {
-        match self.panel.read() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        self.current().panel.clone()
     }
 
     fn settings(&self) -> Settings {
-        match self.settings.read() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        self.current().settings.clone()
     }
 
     fn refresh_seconds(&self) -> u32 {
-        match self.refresh_seconds.read() {
-            Ok(guard) => *guard,
-            Err(poisoned) => *poisoned.into_inner(),
-        }
+        self.current().refresh_seconds
     }
 
     /// 非阻塞入队；重复刷新与队列满时返回 false 并给出简明提示。
@@ -1345,7 +1406,7 @@ impl agentmochi_windows::TrayBackground for MonitorService {
                 return false;
             }
             if let Some(wake) = &self.summary_wake {
-                let _ = wake.send(());
+                let _ = wake.try_send(());
             }
             return true;
         }
@@ -1378,8 +1439,22 @@ impl agentmochi_windows::TrayBackground for MonitorService {
             let Some(tx) = self.settings_tx.as_ref() else {
                 return false;
             };
+            let muted = match &action {
+                Action::MuteAlerts {
+                    provider,
+                    account_id,
+                    ..
+                } => Some((*provider, *account_id)),
+                _ => None,
+            };
             match tx.try_send(action) {
-                Ok(()) => true,
+                Ok(()) => {
+                    // Drop even if the tray drains before the settings worker writes the mute.
+                    if let Some((provider, id)) = muted {
+                        self.events.dismiss(provider, id);
+                    }
+                    true
+                }
                 Err(TrySendError::Full(_)) => {
                     self.set_notice("设置队列已满，请稍后再试".to_owned());
                     false
@@ -1392,13 +1467,14 @@ impl agentmochi_windows::TrayBackground for MonitorService {
     fn stop(&mut self) {
         // 先停止调度、摘要、刷新与设置线程，再等待后台线程有界退出。
         self.stop.store(true, Ordering::SeqCst);
+        self.scheduler_wake.notify_one();
         self.action_stop.store(true, Ordering::SeqCst);
         self.settings_stop.store(true, Ordering::SeqCst);
         self.summary_stop.store(true, Ordering::SeqCst);
         self.action_tx.take();
         self.settings_tx.take();
         if let Some(wake) = self.summary_wake.take() {
-            let _ = wake.send(());
+            let _ = wake.try_send(());
         }
         if let Some(done) = self.summary_done.take() {
             let _ = done.recv_timeout(Duration::from_secs(2));
@@ -1436,17 +1512,7 @@ impl agentmochi_windows::TrayBackground for MonitorService {
     }
 
     fn take_events(&self) -> Vec<UiEvent> {
-        match self.events.lock() {
-            Ok(mut events) => std::mem::take(&mut *events),
-            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
-        }
-    }
-}
-
-fn push_events(slot: &Mutex<Vec<UiEvent>>, events: Vec<UiEvent>) {
-    match slot.lock() {
-        Ok(mut queue) => queue.extend(events),
-        Err(poisoned) => poisoned.into_inner().extend(events),
+        self.events.take()
     }
 }
 
@@ -1454,6 +1520,103 @@ fn push_events(slot: &Mutex<Vec<UiEvent>>, events: Vec<UiEvent>) {
 mod tests {
     use super::*;
     use agentmochi_windows::TrayBackground;
+
+    #[test]
+    fn lazy_transport_retries_init_and_shares_one_client() {
+        let lazy = LazyHttp::default();
+        assert!(lazy.client(|| Err(TransportError::Network)).is_err());
+        let client = lazy.client(HttpTransport::new).unwrap();
+        let second = lazy.client(|| panic!("unexpected second client")).unwrap();
+        assert!(Arc::ptr_eq(&client, &second));
+    }
+
+    #[test]
+    fn no_http_without_authorization_and_no_queue_backlog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let http = Arc::new(LazyHttp::default());
+        let mut service =
+            MonitorService::with_transport(tmp.path().join("AgentMochi"), http.clone());
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        service.summary_wake = Some(tx);
+        for _ in 0..1_000 {
+            service.accounts_changed();
+        }
+        assert_eq!(rx.try_iter().count(), 1);
+        let (ready, signal) = std::sync::mpsc::channel();
+        service.start_with_first_panel(Box::new(move || ready.send(()).unwrap()));
+        signal.recv_timeout(Duration::from_secs(5)).unwrap();
+        service.stop();
+        assert!(http.0.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn privacy_and_rows_are_published_together_on_every_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let alias = "MochiPrivateFixture";
+        crate::accounts::add(root, &ConfigStore::new(root), Provider::Kimi, alias, true).unwrap();
+        let settings = SettingsStore::new(root);
+        let http = Arc::new(LazyHttp::default());
+        let mut service = MonitorService::with_transport(root.to_owned(), http.clone());
+        let (ready, signal) = std::sync::mpsc::channel();
+        service.start_with_first_panel(Box::new(move || ready.send(()).unwrap()));
+        signal.recv_timeout(Duration::from_secs(5)).unwrap();
+        for enabled in [false, true, false, true] {
+            settings.set_privacy(enabled).unwrap();
+            service.accounts_changed();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let snap = service.snapshot();
+                let row = &snap.panel.rows[0];
+                assert_eq!(snap.settings.privacy, row.private);
+                if row.private {
+                    assert_ne!(row.public_alias(), alias);
+                    assert!(!row.lines.iter().any(|line| line.contains(alias)));
+                    assert!(
+                        !row.confirmation
+                            .as_deref()
+                            .unwrap_or_default()
+                            .contains(alias)
+                    );
+                    assert!(!format!("{:?}", row.hover).contains(alias));
+                } else {
+                    assert_eq!(row.public_alias(), alias);
+                }
+                if row.private == enabled {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "stale panel");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        service.stop();
+        assert!(http.0.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn panicked_and_successful_tasks_both_release_slots() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut tasks = tokio::task::JoinSet::new();
+            let failed = tasks.spawn_blocking(|| -> u64 { panic!("synthetic failure") });
+            let done = tasks.spawn_blocking(|| 2u64);
+            let mut running = std::collections::HashMap::from([(failed.id(), 1), (done.id(), 2)]);
+            let mut inflight = HashSet::from([1, 2, 3]);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !tasks.is_empty() {
+                    reap_finished(&mut tasks, &mut running, &mut inflight);
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(running.is_empty());
+            assert_eq!(inflight, HashSet::from([3]));
+        });
+    }
 
     #[test]
     fn stopping_suppresses_late_first_panel() {

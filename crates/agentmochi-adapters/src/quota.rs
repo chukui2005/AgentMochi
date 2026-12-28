@@ -143,7 +143,12 @@ pub fn parse_codex_rate_limits(result: &Value) -> Result<CodexQuotaReport, Quota
         }
     }
 
-    if windows.is_empty() && credits.is_empty() {
+    // 窗口长度、重置时间和空积分对象只供明细使用，不能独立证明读到了额度。
+    if !windows.iter().any(|window| window.used_percent.is_some())
+        && !credits
+            .iter()
+            .any(|info| info.unlimited == Some(true) || info.balance.is_some())
+    {
         return Err(QuotaParseError::NoUsableData);
     }
     Ok(CodexQuotaReport { windows, credits })
@@ -316,9 +321,11 @@ fn parse_duration_minutes(value: Option<&Value>) -> Option<u32> {
 }
 
 fn parse_unix_seconds(value: Option<&Value>) -> Option<i64> {
+    // UTC 9999-12-31 23:59:59。毫秒时间戳不能当成数万年后的重置点。
+    const MAX_UNIX_SECONDS: i64 = 253_402_300_799;
     let text = integer_text(value?)?;
     let seconds = text.parse::<i64>().ok()?;
-    (seconds >= 0).then_some(seconds)
+    (0..=MAX_UNIX_SECONDS).contains(&seconds).then_some(seconds)
 }
 
 fn integer_text(value: &Value) -> Option<&str> {

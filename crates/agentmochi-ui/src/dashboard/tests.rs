@@ -5,6 +5,15 @@ const AT: i64 = 1_790_000_000;
 
 #[derive(Default)]
 struct Trace(Vec<(Bounds, String)>);
+impl Trace {
+    fn bounds(&self, text: &str) -> Bounds {
+        self.0
+            .iter()
+            .find(|(_, s)| s == text)
+            .unwrap_or_else(|| panic!("missing label {text}"))
+            .0
+    }
+}
 impl Paint for Trace {
     fn tint(&mut self, _: Bounds, _: f32, _: u32, _: f32) {}
     fn line(&mut self, _: Point, _: Point, _: f32, _: u32) {}
@@ -191,7 +200,7 @@ fn stable_hit_boxes_and_no_invisible_click_target() {
 fn keyboard_plot_and_pointer_inspect_the_same_raw_values() {
     let b = quotas(2);
     let mut v = View::new(None, false);
-    frame(&mut v, &b);
+    let heading = frame(&mut v, &b).1.bounds("1 小时剩余趋势");
     for _ in 0..v.controls.len() {
         v.key(Key::Tab, false);
         if v.focus == Some(Hit::Plot) {
@@ -199,17 +208,20 @@ fn keyboard_plot_and_pointer_inspect_the_same_raw_values() {
         }
     }
     assert_eq!(v.focus, Some(Hit::Plot));
-    for (key, value) in [
-        (Key::Home, 90),
-        (Key::ArrowRight, 82),
-        (Key::End, 50),
-        (Key::ArrowLeft, 82),
+    for (key, index) in [
+        (Key::Home, 0),
+        (Key::ArrowRight, 1),
+        (Key::End, 2),
+        (Key::ArrowLeft, 1),
     ] {
         v.key(key, false);
         let (_, t) = frame(&mut v, &b);
+        let (stamp, value) = b.entries[0].series[0].points[index];
+        assert_eq!(t.bounds("1 小时剩余趋势"), heading);
+        assert_eq!(t.bounds(&time(stamp))[1], 419.);
         assert!(
             t.0.iter()
-                .any(|(_, label)| label.ends_with(&format!("   {value}%")))
+                .any(|(b, label)| b[1] == 419. && *label == format!("{value}%"))
         );
     }
     let (_, keyboard) = frame(&mut v, &b);
@@ -220,6 +232,127 @@ fn keyboard_plot_and_pointer_inspect_the_same_raw_values() {
     v.leave();
     let (_, normal) = frame(&mut v, &b);
     assert!(normal.0.iter().any(|(_, s)| s == "1 小时剩余趋势"));
+}
+
+#[test]
+fn reset_column_survives_different_period_lengths_and_subminute_inspection() {
+    for en in [true, false] {
+        let mut b = quotas(2);
+        b.entries[0].series[0].reset = Some(AT + 42);
+        b.entries[0].series[1].label = "10 h".into();
+        let mut v = View::new(None, en);
+        let rows = frame(&mut v, &b).1;
+        let first = reset_after(42, en);
+        assert_eq!(
+            rows.bounds(&first)[0],
+            rows.bounds(&reset_after(300, en))[0]
+        );
+        click(&mut v, [245., 24.]);
+        let timeline = frame(&mut v, &b).1;
+        assert_eq!(timeline.bounds(&first)[1], 95.);
+    }
+}
+
+#[test]
+fn precision_and_long_labels_do_not_cover_reset_or_value() {
+    for en in [true, false] {
+        for count in [1, 2] {
+            let mut b = quotas(count);
+            let s = &mut b.entries[0].series[0];
+            s.label = "Window with a particularly long name".into();
+            s.value = Some("12.3456789012345678901234567".into());
+            s.reset = Some(AT + 12345);
+            let title = s.title(en);
+            let mut v = View::new(None, en);
+            let labels = frame(&mut v, &b).1;
+            let [a, b, w, h] = labels.bounds(&title);
+            let [c, d, u, v] = labels.bounds(&reset_after(12345, en));
+            let [x, y, _, _] = labels.bounds("12.3456789012345678901234567%");
+            assert!(a + w <= c || b + h <= d);
+            assert!(a + w <= x || b + h <= y);
+            assert!(c + u <= x || d + v <= y);
+        }
+    }
+}
+
+#[test]
+fn balances_keep_currency_when_a_reading_is_unavailable() {
+    let mut b = quotas(0);
+    for (unit, value) in [("CNY", Some("1.23".into())), ("USD", None)] {
+        b.entries[0].series.push(Series {
+            key: format!("Balance/{unit}"),
+            label: "Balance".into(),
+            unit: unit.into(),
+            value,
+            ..Default::default()
+        });
+    }
+    let mut v = View::new(None, false);
+    let labels = frame(&mut v, &b).1;
+    let cny = labels.bounds("CNY");
+    let usd = labels.bounds("USD");
+    assert_eq!(cny[0], usd[0]);
+    assert!(cny[1] < usd[1]);
+    for (text, unit) in [("1.23", cny), ("—", usd)] {
+        let [x, y, w, h] = labels.bounds(text);
+        assert!(x + w < unit[0] && (y..y + h).contains(&unit[1]));
+    }
+}
+
+#[test]
+fn masked_balances_never_prompt_for_more_samples_or_draw_a_curve() {
+    let mut b = quotas(0);
+    b.entries[0].series.push(Series {
+        key: "private".into(),
+        label: "Private".into(),
+        ..Default::default()
+    });
+    for en in [true, false] {
+        let mut v = View::new(None, en);
+        let rows = frame(&mut v, &b).1;
+        assert!(v.points.is_empty());
+        assert!(v.controls.iter().all(|(_, hit)| *hit != Hit::Plot));
+        assert!(
+            rows.0
+                .iter()
+                .any(|(_, s)| s == tr(en)("趋势已隐藏", "Trend hidden"))
+        );
+        assert!(
+            rows.0
+                .iter()
+                .all(|(_, s)| !s.contains("sample") && !s.contains("记录"))
+        );
+    }
+}
+
+#[test]
+fn relay_tabs_use_site_numbers_but_never_share_account_targets() {
+    let mut b = quotas(1);
+    for id in [42, 43] {
+        b.entries.push(Entry {
+            id: u64::MAX - id,
+            provider: "Custom",
+            mark: "CT",
+            series: vec![Series {
+                key: format!("relay/{id}"),
+                label: "Relay".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+    let mut v = View::new(None, true);
+    let rows = frame(&mut v, &b).1;
+    assert!(rows.0.iter().all(|(_, s)| !s.contains("184467440")));
+    assert!(rows.0.iter().any(|(_, s)| s == "Custom #42"));
+    click(&mut v, [330., 490.]);
+    assert_eq!(frame(&mut v, &b).0, Action::Details(42));
+    click(&mut v, [220., 75.]);
+    let rows = frame(&mut v, &b).1;
+    assert_eq!(v.account, Some(u64::MAX - 42));
+    assert_eq!(rows.bounds("#42")[1], 102.);
+    click(&mut v, [330., 490.]);
+    assert_eq!(frame(&mut v, &b).0, Action::Relay(42));
 }
 
 #[test]

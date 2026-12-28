@@ -462,6 +462,32 @@ fn notice_and_single_run_do_not_persist_anything() {
     assert!(!root.join("credentials").exists());
 }
 
+#[test]
+fn manual_check_rejects_expired_windows_even_with_credits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let exe = fake_codex(tmp.path());
+    let store = store_with(
+        tmp.path(),
+        180,
+        vec![account(1, Provider::Codex, "Work", true)],
+    );
+    let check = |now| {
+        run_codex_quota(
+            &store,
+            1,
+            exe.to_str().unwrap(),
+            &MockFactory::lines(&[init_response(), account_response(), limits_response()]),
+            &|_, _| true,
+            &|| now,
+        )
+    };
+    assert!(check(4_000_599_999).is_ok());
+    assert!(matches!(
+        check(4_000_600_000),
+        Err(QuotaError::Codex(CodexError::NoUsableData))
+    ));
+}
+
 fn list_names(dir: &Path) -> Vec<String> {
     let mut names: Vec<_> = fs::read_dir(dir)
         .unwrap()

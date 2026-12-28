@@ -106,8 +106,8 @@ Start-Process -FilePath .\agentmochi.exe -ArgumentList tray -WindowStyle Hidden
 
 ## 读数与位置
 
-- 摘要只列已启用账号。没有这类账号时，用量环模式保留双眼标志。标记 KM、DS、CL、OR、GL、CX 分别对应 Kimi、DeepSeek、Claude Code、OpenRouter、GLM 和 Codex。摘要不显示别名。
-- Claude Code 在未重置的窗口中选择剩余最低的一项。OpenRouter 有明确正上限时显示 Key 剩余百分比。DeepSeek 和 Kimi 显示带币种的金额。GLM 保留原始百分比含义。Codex 单次读数有时效，过期或退出后需要再次查询。
+- 摘要只列已启用账号。没有这类账号时，用量环模式保留双眼标志。中心使用服务图标，缺图时回退到服务缩写。摘要不显示别名。
+- Claude Code 在未重置的窗口中选择剩余最低的一项。OpenRouter 有明确正上限时显示 Key 剩余百分比。DeepSeek 和 Kimi 显示带币种的金额。GLM 保留原始百分比含义。Codex 自动监控会更新限额窗口，有可用窗口时附加积分不参与用量环和阈值判定。单次手动读数过期或退出后需要再次查询。
 - 风险阈值可在设置中调整。金额按币种分别判断，缺少分母时不换算成剩余百分比。
 - 任务栏摘要、账号详情、系统通知与精灵共用[风险判定](alerts.md)。预测结果依赖同周期样本或历史日均用量，账号详情会说明估算依据或无法估算的原因。
 - `!` 表示告急，`?` 表示旧读数。授权曾有效又失效时显示「!授权失效」。没有有效数据时不推算余额。默认显示偏好保存在 `%APPDATA%\AgentMochi\summary.json`（含模式、固定服务、轮播范围/间隔、活跃窗口）；旧配置缺少新字段时保留原可见性、格数、置顶和告急开关，并使用智能模式。文件损坏或新字段越界时隐藏摘要，可运行 `agentmochi summary show` 恢复默认显示。

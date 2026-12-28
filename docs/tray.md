@@ -16,7 +16,7 @@
 
 在空白仪表盘点击「添加账号」，或进入「设置 → 添加账号」。选择服务，填写本地显示名称。DeepSeek、Kimi、GLM 和 OpenRouter 还需要 API Key，提交后由 Windows DPAPI 加密保存。保存后打开「连接与授权」，确认目标再测试。添加成功只说明本地已保存，不验证密钥有效性，也不启用[后台采集](monitor.md)。
 
-Claude Code 需要配置状态栏桥接。Codex 和 GitHub Copilot 可在「设置 → 连接与授权」浏览本机程序，核对登录身份后单次查询。Cursor 与硅基流动中国站目前只能创建本地记录。详见[连接服务](getting-started.zh-CN.md#连接服务)。
+Claude Code 需要配置状态栏桥接。Codex 和 GitHub Copilot 可在「设置 → 连接与授权」核对本机程序和登录身份，选择开启后台监控或仅手动查询一次。Cursor 与硅基流动中国站目前只能创建本地记录。详见[连接服务](getting-started.zh-CN.md#连接服务)。
 
 ## 自动隐藏任务栏
 

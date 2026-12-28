@@ -1,6 +1,104 @@
 use super::*;
 
 #[test]
+#[ignore = "Opens and closes fifty native dashboards and a delayed loader"]
+fn desktop_dashboard_privacy_cycles() {
+    use std::time::{Duration, Instant};
+    unsafe {
+        let owner = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            windows_sys::core::w!("STATIC"),
+            null_mut(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null_mut()),
+            null_mut(),
+        );
+        assert!(!owner.is_null());
+        let stress = std::env::var_os("MOCHI_DASHBOARD_STRESS").is_some();
+        let cycles = if stress { 1000 } else { 50 };
+        let hold = Duration::from_millis(if stress { 32 } else { 120 });
+        // Dispatch queued activation and cleanup work even between popups,
+        // as the real tray does. Leaving it queued distorts resource readings.
+        let pump = |duration: Duration| {
+            let start = Instant::now();
+            let mut msg = MSG::default();
+            while start.elapsed() < duration {
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        for cycle in 0..=cycles {
+            let (alive, released) = mpsc::channel::<()>();
+            let (started, ready) = mpsc::channel();
+            let (resume, gate) = mpsc::channel();
+            let delayed = cycle == cycles;
+            let load = Box::new(move || {
+                let _keep_alive = &alive;
+                started.send(()).unwrap();
+                if delayed {
+                    gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                Board::default()
+            });
+            assert!(show(
+                owner,
+                Rc::new(RefCell::new(Vec::new())),
+                load,
+                None,
+                false,
+                true
+            ));
+            let hwnd = STATE.with(|s| s.borrow().as_ref().unwrap().hwnd);
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            if !delayed {
+                let start = Instant::now();
+                while STATE.with(|s| s.borrow().as_ref().unwrap().board.is_none()) {
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    SendMessageW(hwnd, WM_TIMER, 1, 0);
+                    std::thread::yield_now();
+                }
+                UpdateWindow(hwnd);
+                eprintln!("open {cycle}");
+                pump(hold);
+            }
+            close_unprotected(null_mut());
+            assert!(is_open(owner));
+            if cycle % 2 == 1 {
+                SendMessageW(hwnd, WM_CLOSE, 0, 0);
+            } else {
+                close_unprotected(owner);
+            }
+            assert_eq!(IsWindow(hwnd), 0);
+            if delayed {
+                resume.send(()).unwrap();
+            }
+            // The loader must exit promptly, even if its first result was late.
+            assert_eq!(
+                released.recv_timeout(Duration::from_secs(3)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            );
+            assert!(!is_open(owner));
+            eprintln!("closed {cycle}");
+            pump(hold);
+        }
+        if stress {
+            eprintln!("settle");
+            pump(Duration::from_secs(5));
+        }
+        DestroyWindow(owner);
+    }
+}
+
+#[test]
 #[ignore = "Switches activation between two temporary Windows popups"]
 fn desktop_dashboard_reactivation() {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};

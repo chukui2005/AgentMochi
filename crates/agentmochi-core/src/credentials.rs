@@ -1,7 +1,8 @@
 //! Local DPAPI storage. A caller must explicitly authorize each operation.
-use crate::{config::atomic_write, model::Account};
+use crate::{accounts::valid_api_key, config::atomic_write, model::Account};
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     ptr,
 };
@@ -19,7 +20,7 @@ pub enum CredentialError {
     Disabled,
     #[error("已取消，未访问凭据")]
     Cancelled,
-    #[error("无法读取输入或密钥为空")]
+    #[error("密钥输入无效，请使用不含空格的可见 ASCII 字符，最长 16 KiB")]
     Input,
     #[error("无法访问本地凭据文件")]
     Storage,
@@ -28,6 +29,10 @@ pub enum CredentialError {
 }
 
 type Result<T> = std::result::Result<T, CredentialError>;
+
+// Includes space for DPAPI metadata. Bound the read itself even if the file
+// is replaced or grows between validation and access.
+const MAX_SEALED_KEY_BYTES: usize = 64 * 1024;
 
 /// No filesystem access occurs until consent has been obtained.
 pub struct AuthorizedCredential {
@@ -59,17 +64,32 @@ impl AuthorizedCredential {
 
     pub fn save(&self, read: impl FnOnce() -> std::io::Result<String>) -> Result<()> {
         let secret = Zeroizing::new(read().map_err(|_| CredentialError::Input)?);
-        if secret.trim().is_empty() {
+        if !valid_api_key(secret.as_bytes()) {
             return Err(CredentialError::Input);
         }
         let sealed = dpapi(secret.as_bytes(), &self.binding, Operation::Protect)?;
+        if sealed.len() > MAX_SEALED_KEY_BYTES {
+            return Err(CredentialError::Protection);
+        }
         atomic_write(&self.file, &sealed).map_err(|_| CredentialError::Storage)
     }
 
     // Limit the lifetime of the plaintext to this callback.
     pub fn with_secret<T>(&self, use_secret: impl FnOnce(&[u8]) -> T) -> Result<T> {
-        let sealed = fs::read(&self.file).map_err(|_| CredentialError::Storage)?;
+        let mut sealed = Vec::new();
+        fs::File::open(&self.file)
+            .and_then(|file| {
+                file.take(MAX_SEALED_KEY_BYTES as u64 + 1)
+                    .read_to_end(&mut sealed)
+            })
+            .map_err(|_| CredentialError::Storage)?;
+        if sealed.len() > MAX_SEALED_KEY_BYTES {
+            return Err(CredentialError::Protection);
+        }
         let secret = dpapi(&sealed, &self.binding, Operation::Unprotect)?;
+        if !valid_api_key(&secret) {
+            return Err(CredentialError::Input);
+        }
         Ok(use_secret(&secret))
     }
 }
@@ -83,6 +103,19 @@ pub fn seal_relay(binding: &[u8], secret: &[u8]) -> Result<Vec<u8>> {
 }
 pub fn open_relay<T>(binding: &[u8], sealed: &[u8], apply: impl FnOnce(&[u8]) -> T) -> Result<T> {
     let mut scope = b"AgentMochi/relay/v1/".to_vec();
+    scope.extend_from_slice(binding);
+    let value = dpapi(sealed, &scope, Operation::Unprotect)?;
+    Ok(apply(&value))
+}
+
+/// Protect the confirmed executable and login binding separately from API keys.
+pub fn seal_runtime(binding: &[u8], value: &[u8]) -> Result<Vec<u8>> {
+    let mut scope = b"AgentMochi/runtime/v1/".to_vec();
+    scope.extend_from_slice(binding);
+    dpapi(value, &scope, Operation::Protect).map(|bytes| bytes.to_vec())
+}
+pub fn open_runtime<T>(binding: &[u8], sealed: &[u8], apply: impl FnOnce(&[u8]) -> T) -> Result<T> {
+    let mut scope = b"AgentMochi/runtime/v1/".to_vec();
     scope.extend_from_slice(binding);
     let value = dpapi(sealed, &scope, Operation::Unprotect)?;
     Ok(apply(&value))

@@ -61,6 +61,22 @@ pub(super) fn is_open(tray: HWND) -> bool {
     })
 }
 
+/// An open popup can still hold unredacted pixels or an in-flight load.
+/// Discard both immediately, without waiting for the next periodic reload.
+pub(super) fn close_unprotected(tray: HWND) {
+    let hwnd = STATE.with(|s| {
+        let state = s.try_borrow().ok()?;
+        let p = state.as_ref()?;
+        (p.tray == tray).then_some(p.hwnd)
+    });
+    if let Some(hwnd) = hwnd {
+        // WM_DESTROY releases STATE synchronously, outside the borrow above.
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+    }
+}
+
 pub(super) fn first_preferences(tray: HWND, account: Option<u64>, en: bool) {
     let changed = STATE.with(|state| {
         let mut slot = state.try_borrow_mut().ok()?;

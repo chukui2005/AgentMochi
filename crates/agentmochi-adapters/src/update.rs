@@ -14,8 +14,7 @@ use std::{
     time::Duration,
 };
 
-const FEED: &str = "https://github.com/chukui2005/AgentMochi/releases.atom";
-const TAG: &str = "https://github.com/chukui2005/AgentMochi/releases/tag/v";
+const FEED: &str = "https://api.github.com/repos/chukui2005/AgentMochi/releases/latest";
 const ASSETS: &str = "https://github.com/chukui2005/AgentMochi/releases/download";
 const MAX_FEED: u64 = 1_048_576;
 
@@ -25,9 +24,8 @@ fn location(url: &Url) -> bool {
         && url.username().is_empty()
         && url.password().is_none()
         && match url.domain() {
-            Some("github.com") => {
-                url.as_str() == FEED || url.as_str().starts_with(&format!("{ASSETS}/v"))
-            }
+            Some("api.github.com") => url.as_str() == FEED,
+            Some("github.com") => url.as_str().starts_with(&format!("{ASSETS}/v")),
             Some(
                 "release-assets.githubusercontent.com"
                 | "objects.githubusercontent.com"
@@ -66,7 +64,8 @@ fn request<T>(
         cancelled(cancel)?;
         if !location(&url)
             || url.fragment().is_some()
-            || (url.domain() == Some("github.com") && url.as_str() != location_str)
+            || (matches!(url.domain(), Some("github.com" | "api.github.com"))
+                && url.as_str() != location_str)
         {
             return Err(Issue::Location);
         }
@@ -83,7 +82,10 @@ fn request<T>(
                 }
                 return Ok(r);
             }
-            301 | 302 | 303 | 307 | 308 if location_str != FEED => {
+            301 | 302 | 303 | 307 | 308 => {
+                if location_str == FEED {
+                    return Err(Issue::Location);
+                }
                 let target = r.target.ok_or(Issue::Location)?;
                 url = url.join(&target).map_err(|_| Issue::Location)?;
             }
@@ -247,29 +249,31 @@ fn small(c: &Client, url: &str, max: u64, cancel: &AtomicBool) -> Result<Vec<u8>
     cancelled(cancel)?;
     Ok(data)
 }
-fn latest(feed: &str) -> Result<String> {
-    feed.split("<link ")
-        .skip(1)
-        .filter_map(|link| {
-            let start = link.split_once('>')?.0;
-            let url = start.split_once("href=\"")?.1.split('"').next()?;
-            let text = url.strip_prefix(TAG)?;
-            Some((version(text).ok()?, text))
-        })
-        .max_by_key(|item| item.0)
-        .map(|(_, s)| s.to_owned())
-        .ok_or(Issue::NotFound)
+fn latest(feed: &[u8]) -> Result<String> {
+    #[derive(serde::Deserialize)]
+    struct Latest {
+        tag_name: String,
+        draft: bool,
+        prerelease: bool,
+    }
+    let hint: Latest = serde_json::from_slice(feed).map_err(|_| Issue::Manifest)?;
+    if hint.draft || hint.prerelease {
+        return Err(Issue::NotFound);
+    }
+    let tag = hint.tag_name.strip_prefix('v').ok_or(Issue::Manifest)?;
+    version(tag)?;
+    Ok(tag.to_owned())
 }
 pub fn discover(cancel: &AtomicBool) -> Result<(String, Signed)> {
     let c = client()?;
     let data = small(&c, FEED, MAX_FEED, cancel)?;
-    let tag = latest(std::str::from_utf8(&data).map_err(|_| Issue::Manifest)?)?;
+    let tag = latest(&data)?;
     if version(&tag)? < version(CURRENT)? {
         return Err(Issue::Downgrade);
     }
     let base = format!("{ASSETS}/v{tag}");
-    let payload = small(&c, &format!("{base}/update.json"), MANIFEST_LIMIT, cancel)?;
-    let signature = small(&c, &format!("{base}/update.sig"), 64, cancel)?;
+    let payload = small(&c, &format!("{base}/stable.json"), MANIFEST_LIMIT, cancel)?;
+    let signature = small(&c, &format!("{base}/stable.sig"), 64, cancel)?;
     Ok((tag, Signed::new(payload, signature)?))
 }
 pub fn download(
@@ -467,11 +471,26 @@ mod tests {
         }
     }
     #[test]
-    fn feed_is_numeric_and_cannot_supply_asset_urls() {
-        let feed = format!(
-            r#"<entry><link rel="alternate" href="{TAG}0.0.9"/><link href="{TAG}0.0.23"/><link href="{TAG}9.0.0/other"/><link href="{TAG}0.0.999-rc"/><link href="https://example.org/9.0.0"/></entry>"#
-        );
-        assert_eq!(latest(&feed).unwrap(), "0.0.23");
-        assert_eq!(latest("<link href=\"untrusted\"/>"), Err(Issue::NotFound));
+    fn latest_release_must_be_public_stable_and_cannot_supply_asset_urls() {
+        let feed = br#"{"tag_name":"v0.1.0","prerelease":false,"draft":false,"assets_url":"https://example.org"}"#;
+        assert_eq!(latest(feed).unwrap(), "0.1.0");
+        for bad in [
+            r#"{"tag_name":"v9.0.1","draft":true,"prerelease":false}"#,
+            r#"{"tag_name":"v0.2.0","draft":false,"prerelease":true}"#,
+            r#"{"tag_name":"v1.0.0-rc","draft":false,"prerelease":false}"#,
+            r#"{"tag_name":"v1.0.0/other","draft":false,"prerelease":false}"#,
+            r#"{"tag_name":"v1.0.0"}"#,
+        ] {
+            assert!(latest(bad.as_bytes()).is_err());
+        }
+        assert!(!location(&Url::parse(&format!("{FEED}?other")).unwrap()));
+        assert!(matches!(
+            request(FEED, 100, 1, &AtomicBool::new(false), |_, _| empty(
+                302,
+                Some("https://release-assets.githubusercontent.com/other"),
+                None
+            )),
+            Err(Issue::Location)
+        ));
     }
 }

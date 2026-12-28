@@ -3,6 +3,7 @@ mod connections;
 mod onboarding;
 mod portraits;
 mod relays;
+mod search;
 mod sprites;
 mod statistics;
 mod subscriptions;
@@ -37,8 +38,8 @@ const PAGES: [(&str, &str, &str, &str); 10] = [
     (
         "通用",
         "General",
-        "选择界面语言，调整本机数据的更新与保留时间。",
-        "Language, startup and local data preferences.",
+        "设置语言、开机启动、隐私和数据刷新频率。",
+        "Manage language, startup, privacy and data refresh.",
     ),
     (
         "任务栏",
@@ -222,8 +223,8 @@ fn parse_minutes(raw: &str) -> Option<u16> {
 fn mode_hint(mode: SummaryMode, en: bool) -> &'static str {
     let (zh, eng) = match mode {
         SummaryMode::Ball => (
-            "一个图标显示当前服务。外环表示剩余额度，悬停查看准确读数。",
-            "One service at a time. The ring shows remaining quota. Hover for exact values.",
+            "中心图标代表当前服务。将鼠标放在用量环上，可查看剩余值和重置时间。",
+            "The icon identifies the service. Hover for remaining usage and reset times.",
         ),
         SummaryMode::Smart => (
             "根据置顶顺序和近期使用情况选择服务。",
@@ -326,6 +327,7 @@ pub struct Draft {
     updates: updates::Form,
     sprites: sprites::Form,
     skin_jobs: Vec<std::thread::JoinHandle<()>>,
+    query: String,
     form: SettingsForm,
     refresh: String,
     retention: String,
@@ -342,13 +344,20 @@ pub struct Draft {
     last_notice: String,
     error: bool,
     repair: Option<Repair>,
+    focus_repair: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Repair {
     Fixed,
     Carousel,
     Active,
-    Quiet,
+    QuietStart,
+    QuietEnd,
+    Refresh,
+    Retention,
+    Warning,
+    Emergency,
+    Cooldown,
     Other,
 }
 pub enum Command {
@@ -369,6 +378,50 @@ pub enum Command {
     UpdateFolder,
 }
 impl Draft {
+    fn clear_secrets(&mut self) {
+        self.connections.clear_key();
+        self.account.clear_key();
+        self.relays.clear();
+    }
+
+    fn sync_privacy(&mut self, enabled: bool) {
+        self.saved_privacy = enabled;
+        // Also update the editable copy: saving an unrelated field must
+        // not undo privacy enabled from a different window.
+        self.form.privacy = enabled;
+        if enabled {
+            self.clear_secrets();
+            self.sprites.hide_offer();
+        }
+    }
+
+    fn recall_page(&mut self, page: crate::settings_host::Page) {
+        use crate::settings_host::Page;
+        self.query.clear();
+        if matches!(page, Page::General) {
+            self.connections.clear_key();
+            return;
+        }
+        self.clear_secrets();
+        let private = self.form.privacy || self.saved_privacy;
+        match page {
+            Page::General => {}
+            Page::Add => self.page = 4,
+            Page::Connection(id) => {
+                self.page = 5;
+                if !private {
+                    self.connections.inspect(Some(id));
+                }
+            }
+            Page::Relay(id) => {
+                self.page = 6;
+                if !private {
+                    self.relays.open(Some(id));
+                }
+            }
+        }
+    }
+
     fn new(f: SettingsForm, notice: &str) -> Self {
         Self {
             account: Default::default(),
@@ -380,6 +433,7 @@ impl Draft {
             updates: Default::default(),
             sprites: Default::default(),
             skin_jobs: Vec::new(),
+            query: String::new(),
             refresh: f.refresh_seconds.to_string(),
             retention: f.history_retention_days.to_string(),
             warning: f.warning_percent.to_string(),
@@ -396,6 +450,7 @@ impl Draft {
             last_notice: notice.into(),
             error: false,
             repair: None,
+            focus_repair: false,
         }
     }
     fn validated(&self) -> Result<SettingsForm, (usize, &'static str, Repair)> {
@@ -415,7 +470,7 @@ impl Draft {
                     "刷新间隔需为 1–86400 秒。",
                     "Refresh interval must be 1–86400 seconds.",
                 ),
-                Repair::Other,
+                Repair::Refresh,
             ))?;
         f.history_retention_days = number(&self.retention, MIN_RETENTION_DAYS, MAX_RETENTION_DAYS)
             .ok_or((
@@ -424,12 +479,12 @@ impl Draft {
                     "历史保留期需为 1–3650 天。",
                     "Keep history for 1–3650 days.",
                 ),
-                Repair::Other,
+                Repair::Retention,
             ))?;
         f.warning_percent = number(&self.warning, 0, 100).ok_or((
             2,
             tr("警告阈值需为 0–100%。", "Warning must be 0–100%."),
-            Repair::Other,
+            Repair::Warning,
         ))?;
         f.emergency_percent = number(&self.emergency, 0, f.warning_percent).ok_or((
             2,
@@ -437,7 +492,7 @@ impl Draft {
                 "紧急阈值需在 0 与警告阈值之间。",
                 "Critical must be between 0 and the warning threshold.",
             ),
-            Repair::Other,
+            Repair::Emergency,
         ))?;
         f.cooldown_minutes = number(&self.cooldown, 0, MAX_COOLDOWN_MINUTES).ok_or((
             2,
@@ -445,20 +500,22 @@ impl Draft {
                 "同级提醒间隔需为 0–1440 分钟。",
                 "Cooldown must be 0–1440 minutes.",
             ),
-            Repair::Other,
+            Repair::Cooldown,
         ))?;
-        let hours = (
-            2,
-            tr(
-                "免打扰起止时间需不同，请按 HH:MM 填写。",
-                "Enter different start and end times in HH:MM format.",
-            ),
-            Repair::Quiet,
-        );
-        f.quiet_start_minute = parse_minutes(&self.start).ok_or(hours)?;
+        let hours = |field| {
+            (
+                2,
+                tr(
+                    "免打扰起止时间需不同，请按 HH:MM 填写。",
+                    "Enter different start and end times in HH:MM format.",
+                ),
+                field,
+            )
+        };
+        f.quiet_start_minute = parse_minutes(&self.start).ok_or(hours(Repair::QuietStart))?;
         f.quiet_end_minute = parse_minutes(&self.end)
             .filter(|m| *m != f.quiet_start_minute)
-            .ok_or(hours)?;
+            .ok_or(hours(Repair::QuietEnd))?;
         if (f.summary_mode == SummaryMode::Fixed || !self.fixed.is_empty())
             && (!(MIN_FIXED_SERVICES..=MAX_FIXED_SERVICES).contains(&self.fixed.len())
                 || self
@@ -504,6 +561,15 @@ impl Draft {
         }
         Ok(f)
     }
+
+    fn show_invalid(&mut self, (page, message, repair): (usize, &'static str, Repair)) {
+        self.query.clear();
+        self.page = page;
+        self.repair = Some(repair);
+        self.focus_repair = true;
+        self.error = true;
+        self.notice = message.into();
+    }
 }
 impl SettingsWindow {
     pub fn start_form(
@@ -527,24 +593,7 @@ impl SettingsWindow {
         self.recall(page);
     }
     pub fn recall(&self, page: crate::settings_host::Page) {
-        use crate::settings_host::Page;
-        match page {
-            Page::Add => self.state.borrow_mut().page = 4,
-            Page::General => {}
-            Page::Connection(id) => {
-                let mut draft = self.state.borrow_mut();
-                draft.account.clear_key();
-                draft.relays.clear();
-                draft.page = 5;
-                draft.connections.inspect(Some(id));
-            }
-            Page::Relay(id) => {
-                let mut draft = self.state.borrow_mut();
-                draft.account.clear_key();
-                draft.page = 6;
-                draft.relays.open(Some(id));
-            }
-        }
+        self.state.borrow_mut().recall_page(page);
         self.open();
     }
     pub fn finish_work(&self) {
@@ -589,13 +638,10 @@ impl SettingsWindow {
         self.redraw();
     }
     pub fn update_privacy(&self, enabled: bool) {
-        let mut draft = self.state.borrow_mut();
-        draft.saved_privacy = enabled;
+        self.state.borrow_mut().sync_privacy(enabled);
         if enabled {
-            draft.account.clear_key();
-            draft.relays.clear();
+            self.discard_surface();
         }
-        drop(draft);
         self.redraw();
     }
     pub fn update_notice(&self, notice: &str) {
@@ -645,6 +691,9 @@ fn choice<T: PartialEq>(ui: &mut Ui, current: &mut T, value: T, label: &str) {
 }
 
 fn field(ui: &mut Ui, name: &str, value: &mut String, width: f32) {
+    editor(ui, name, value, width, false);
+}
+fn editor(ui: &mut Ui, name: &str, value: &mut String, width: f32, focus: bool) {
     ui.horizontal(|u| {
         u.set_height(ROW);
         u.label(name);
@@ -655,7 +704,10 @@ fn field(ui: &mut Ui, name: &str, value: &mut String, width: f32) {
                     .char_limit(128)
                     .margin(Margin::symmetric(9, 5)),
             );
-            if r.gained_focus() {
+            if focus {
+                r.request_focus();
+                r.scroll_to_me(Some(Align::Center));
+            } else if r.gained_focus() {
                 r.scroll_to_me(None);
             }
         });
@@ -663,11 +715,17 @@ fn field(ui: &mut Ui, name: &str, value: &mut String, width: f32) {
 }
 impl Content for Draft {
     type Action = Command;
+    fn dismiss_filter(&mut self) -> bool {
+        let filtered = !self.query.is_empty();
+        self.query.clear();
+        filtered
+    }
     fn allow_close(&mut self) -> bool {
         if self.sprites.allow_close() {
             true
         } else {
             self.account.clear_key();
+            self.connections.clear_key();
             self.relays.clear();
             self.page = 3;
             false
@@ -676,7 +734,7 @@ impl Content for Draft {
     fn closing(&mut self) {
         self.sprites.cancel();
         self.updates.cancel();
-        self.account.clear_key()
+        self.clear_secrets();
     }
     const CLASS: &'static str = "AgentMochiSettings";
     fn title(&self) -> String {
@@ -692,7 +750,21 @@ impl Content for Draft {
         self.skin_jobs.retain(|job| !job.is_finished());
         self.sprites.poll(ui, private, !self.skin_jobs.is_empty());
         let recommendations = self.sprites.count();
-        sidebar(ui, if en { "Settings" } else { "设置" }, |u| {
+        let results = search::filter(ui, &mut self.query, en);
+        sidebar(ui, "", |u| {
+            if !results.visible.contains(&true) {
+                u.add_space(6.);
+                u.label(
+                    RichText::new(if en {
+                        "No settings found"
+                    } else {
+                        "没有匹配的设置"
+                    })
+                    .size(13.)
+                    .color(SUB),
+                );
+                return;
+            }
             let symbols = [
                 Symbol::General,
                 Symbol::Taskbar,
@@ -706,7 +778,10 @@ impl Content for Draft {
                 Symbol::Updates,
             ];
             for (i, ((zh, eng, ..), symbol)) in PAGES.iter().zip(symbols).enumerate() {
-                if i == 4 {
+                if !results.visible[i] {
+                    continue;
+                }
+                if i == 4 && self.query.trim().is_empty() {
                     u.add_space(6.);
                     let (r, _) = u.allocate_exact_size(
                         vec2(u.available_width(), 1.),
@@ -731,9 +806,18 @@ impl Content for Draft {
                 } else {
                     zh
                 };
-                if nav(u, title, i == self.page, Some(symbol)) && self.page != i {
+                let clicked = u
+                    .push_id(i, |u| nav(u, title, i == self.page, Some(symbol)))
+                    .inner;
+                if clicked || results.open == Some(i) {
+                    self.query.clear();
+                    u.ctx().request_repaint();
+                    if self.page == i {
+                        continue;
+                    }
                     self.account.clear_key();
                     if self.page == 5 {
+                        self.connections.clear_key();
                         self.sprites.hide_offer();
                     }
                     if self.page == 6 {
@@ -810,6 +894,12 @@ impl Content for Draft {
         if self.page == 6 {
             return self.relays.draw(ui, en);
         }
+        let focus = std::mem::take(&mut self.focus_repair)
+            .then_some(self.repair)
+            .flatten();
+        let number = |u: &mut Ui, title: &str, text: &mut String, field| {
+            editor(u, title, text, 100., focus == Some(field));
+        };
         body(ui, self.page, |u| {
             u.push_id(self.page, |u| match self.page {
                 0 => {
@@ -836,8 +926,8 @@ impl Content for Draft {
                         );
                     });
                     group(u, |u| {
-                        field(u, t.refresh, &mut self.refresh, 100.);
-                        field(u, t.retention, &mut self.retention, 100.);
+                        number(u, t.refresh, &mut self.refresh, Repair::Refresh);
+                        number(u, t.retention, &mut self.retention, Repair::Retention);
                     });
                 }
                 1 => {
@@ -878,27 +968,27 @@ impl Content for Draft {
                     if f.summary_mode == SummaryMode::Carousel || self.repair == Some(Repair::Carousel) {
                         group(u, |u| {
                             toggle(u, t.carousel_all, &mut f.carousel_all);
-                            field(u, t.carousel_interval, &mut self.carousel, 100.);
+                            number(u, t.carousel_interval, &mut self.carousel, Repair::Carousel);
                         });
                     }
                     if f.summary_mode == SummaryMode::Active || self.repair == Some(Repair::Active) {
                         group(u, |u| {
-                            field(u, t.active_window, &mut self.active, 100.);
+                            number(u, t.active_window, &mut self.active, Repair::Active);
                         });
                     }
                 }
                 2 => {
                     group(u, |u| {
                         toggle(u, t.toast, &mut f.toast_enabled);
-                        field(u, t.warning, &mut self.warning, 100.);
-                        field(u, t.emergency, &mut self.emergency, 100.);
-                        field(u, t.cooldown, &mut self.cooldown, 100.);
+                        number(u, t.warning, &mut self.warning, Repair::Warning);
+                        number(u, t.emergency, &mut self.emergency, Repair::Emergency);
+                        number(u, t.cooldown, &mut self.cooldown, Repair::Cooldown);
                     });
                     group(u, |u| {
                         toggle(u, t.quiet_enabled, &mut f.quiet_hours_enabled);
-                        if f.quiet_hours_enabled || self.repair == Some(Repair::Quiet) {
-                            field(u, t.quiet_start, &mut self.start, 100.);
-                            field(u, t.quiet_end, &mut self.end, 100.);
+                        if f.quiet_hours_enabled || matches!(self.repair, Some(Repair::QuietStart | Repair::QuietEnd)) {
+                            number(u, t.quiet_start, &mut self.start, Repair::QuietStart);
+                            number(u, t.quiet_end, &mut self.end, Repair::QuietEnd);
                         }
                     });
                 }
@@ -938,12 +1028,7 @@ impl Content for Draft {
                         drop(s);
                         w.send(Request::SaveSettings(Box::new(form)));
                     }
-                    Err((page, message, repair)) => {
-                        s.repair = Some(repair);
-                        s.page = page;
-                        s.error = true;
-                        s.notice = message.into();
-                    }
+                    Err(error) => s.show_invalid(error),
                 }
             }
             Command::Close => unsafe {
@@ -1164,7 +1249,7 @@ mod tests {
         draft.carousel = "40".into();
         draft.start = draft.end.clone();
         let (page, _, repair) = draft.validated().unwrap_err();
-        assert_eq!((page, repair), (2, Repair::Quiet));
+        assert_eq!((page, repair), (2, Repair::QuietEnd));
         draft.start = "16:47".into();
         draft.fixed = vec![Provider::Kimi];
         assert_eq!(draft.validated().unwrap_err().2, Repair::Fixed);

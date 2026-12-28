@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import subprocess as sp
 import tempfile
+import threading
 import time
 import winreg
 
@@ -106,7 +107,19 @@ def exercise(root, args):
     finally:
         kernel.CloseHandle(handle)
     if args.wrong_binary:
-        install(args.wrong_binary, 32)
+        # A brief exclusive reader must not turn a version mismatch (32)
+        # into a permanent 'app in use' error (31). A persistent one above
+        # must still fail before any replacement.
+        handle = create(str(exe), 0x80000000, 0, None, 3, 128, None)
+        if handle == win.HANDLE(-1).value:
+            raise ct.WinError(ct.get_last_error())
+        release = threading.Timer(0.5, kernel.CloseHandle, args=(handle,))
+        release.start()
+        try:
+            install(args.wrong_binary, 32)
+        finally:
+            release.join()
+        print('PASS brief file lock released before version validation', flush=True)
     install(args.fault, 32)
     require(all(digest(p) == h for p, h in original.items()) and not old.exists(),
             'failed upgrade did not restore previous files exactly')
@@ -120,6 +133,34 @@ def exercise(root, args):
     install(args.setup)
     check(args.version)
     require(digest(old) == original[exe], 'repair discarded rollback')
+    installed = {p: digest(p) for p in (exe, old, state, un)}
+    for path in (old, state):
+        held = create(str(path), 0x80000000, 0, None, 3, 128, None)
+        if held == win.HANDLE(-1).value:
+            raise ct.WinError(ct.get_last_error())
+        try:
+            invoke(un, f'/S /ROLLBACK _?={target}', env, 31)
+            invoke(un, f'/S _?={target}', env, 31)
+        finally:
+            kernel.CloseHandle(held)
+        require(all(digest(p) == h for p, h in installed.items()), 'lock altered installation')
+
+    for path in (old, exe):
+        saved = path.with_suffix('.owned')
+        path.rename(saved)
+        try:
+            if path == old:
+                invoke(un, f'/S /ROLLBACK _?={target}', env, 31)
+            path.write_bytes(b'unrelated binary')
+            install(args.setup, 31)
+            invoke(un, f'/S /ROLLBACK _?={target}', env, 31)
+            if path == exe:
+                invoke(un, f'/S _?={target}', env, 31)
+            require(path.read_bytes() == b'unrelated binary', 'replaced foreign contents')
+        finally:
+            saved.replace(path)
+        require(all(digest(p) == h for p, h in installed.items()), 'conflict changed installation')
+    print('PASS protected locked files, foreign executables and missing backups', flush=True)
     invoke(un, f'/S /ROLLBACK _?={target}', env)
     check(args.old_version)
     require(not old.exists() and digest(exe) == original[exe], 'rollback failed')
@@ -147,10 +188,25 @@ def exercise(root, args):
             break
         require(time.monotonic() < timeout, 'temporary uninstaller still active')
         time.sleep(0.1)
-    require(set(target.iterdir()) == {own}, 'uninstall incomplete or removed unrelated file')
+    require(own.is_file() and own.read_bytes() == b'outside the installer',
+            'uninstall removed or changed the unrelated file')
+    remaining = [p.name for p in (exe, old, un, state) if p.exists()]
+    require(not remaining, f'uninstall left application files: {remaining}')
+    require(set(target.iterdir()) == {own}, 'unexpected staging files after uninstall')
     require(config.read_bytes() == b'isolated example', 'profile changed')
     require(registration() == before, 'registration changed')
     print('PASS uninstall, retained user files, no change to HKCU registration', flush=True)
+
+    install(args.baseline)
+    install(args.setup)
+    old.write_bytes(b'foreign backup')
+    invoke(un, f'/S _?={target}', env)
+    require(set(target.iterdir()) == {own, un, old}, 'uninstall changed unrelated backup')
+    require(old.read_bytes() == b'foreign backup' and own.read_bytes() == b'outside the installer',
+            'uninstall modified unrelated content')
+    require(config.read_bytes() == b'isolated example' and registration() == before,
+            'uninstall changed profile or registration')
+    print('PASS in-place uninstall leaves foreign backup untouched', flush=True)
 
 
 if __name__ == '__main__':

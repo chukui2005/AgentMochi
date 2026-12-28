@@ -20,6 +20,9 @@ pub use theme::*;
 
 pub trait Content: Sized + 'static {
     type Action;
+    fn dismiss_filter(&mut self) -> bool {
+        false
+    }
     fn allow_close(&mut self) -> bool {
         true
     }
@@ -115,6 +118,10 @@ impl<T: Content> Window<T> {
             }
             SetForegroundWindow(self.hwnd);
         }
+    }
+    pub(super) fn discard_surface(&self) {
+        // Discard the old pixels, pending popups, and egui's edit history.
+        self.surface.replace(None);
     }
     pub fn redraw(&self) {
         let title = self.state.borrow().title();
@@ -276,6 +283,7 @@ fn key(w: usize) -> Option<Key> {
         46 => Key::Delete,
         65 => Key::A,
         67 => Key::C,
+        70 => Key::F,
         86 => Key::V,
         88 => Key::X,
         89 => Key::Y,
@@ -323,7 +331,8 @@ unsafe extern "system" fn proc<T: Content>(
                             .surface
                             .borrow()
                             .as_ref()
-                            .is_some_and(Surface::dismiss_popup))
+                            .is_some_and(Surface::dismiss_popup)
+                        || win.state.borrow_mut().dismiss_filter())
                 {
                     InvalidateRect(hwnd, null(), 0);
                     return 0;
@@ -335,7 +344,7 @@ unsafe extern "system" fn proc<T: Content>(
                 win.state.borrow_mut().closing();
                 ShowWindow(hwnd, SW_HIDE);
                 KillTimer(hwnd, 1);
-                win.surface.replace(None);
+                win.discard_surface();
                 // A synchronous WM_CLOSE can be dispatched from inside GetMessage.
                 // Wake the standalone editor loop so it can exit immediately.
                 if win.tray_hwnd.is_null() {

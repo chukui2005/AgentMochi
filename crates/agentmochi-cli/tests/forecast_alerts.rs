@@ -329,6 +329,56 @@ fn alerts_suppressed_while_fullscreen_muted_or_custom_quiet_hours_without_backfi
 }
 
 #[test]
+fn disabled_channels_consume_transitions_and_deepseek_exhaustion_shares_emergency_cooldown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ds = account(1, Provider::Deepseek, "测试");
+    let (store, root) = setup(tmp.path(), vec![ds.clone()]);
+    let settings = SettingsStore::new(&root);
+    settings
+        .update(|s| {
+            s.alerts.toast_enabled = false;
+            s.alerts.character_enabled = false;
+            s.alerts.currency_thresholds.insert(
+                "CNY".into(),
+                agentmochi_core::settings::CurrencyThreshold {
+                    warning: 10.into(),
+                    emergency: 5.into(),
+                },
+            );
+        })
+        .unwrap();
+    let sample = |offset: i64, amount: &str| {
+        let now = 2_000_000_000_i64 + offset;
+        write_snapshot(&root, &store, &ds, &balance_metric_json(amount), now);
+        risk::process_account_alert_at(&root, &ds, now, true, false, false)
+    };
+    assert!(sample(0, "30").is_empty());
+    assert!(sample(60, "4").is_empty());
+    let memory = risk::alert_memory(&root);
+    let record = memory.record(ds.provider, ds.id).unwrap();
+    assert_eq!(record.notifications.len(), 1);
+    assert_eq!(record.notifications[0].kind, EventKind::Wilted);
+
+    settings.update(|s| s.alerts.toast_enabled = true).unwrap();
+    assert!(sample(120, "4").is_empty());
+    assert!(sample(180, "0").is_empty());
+    assert!(sample(240, "4").is_empty());
+    assert_eq!(sample(300, "30")[0].kind, EventKind::Recovered);
+    assert!(sample(360, "0").is_empty());
+    assert_eq!(sample(420, "30")[0].kind, EventKind::Recovered);
+    settings
+        .update(|s| {
+            s.alerts.toast_enabled = false;
+            s.alerts.character_enabled = true;
+        })
+        .unwrap();
+    assert_eq!(sample(480, "8")[0].kind, EventKind::Sleepy);
+    assert_eq!(sample(540, "0")[0].kind, EventKind::Wilted);
+    assert!(sample(600, "4").is_empty());
+    assert_eq!(sample(660, "30")[0].kind, EventKind::Recovered);
+}
+
+#[test]
 fn query_error_is_separate_from_last_valid_state_and_network_recovery_is_silent() {
     let tmp = tempfile::tempdir().unwrap();
     let kimi = account(4, Provider::Kimi, "接口号");

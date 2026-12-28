@@ -232,10 +232,28 @@ fn add_key_requires_interactive_input_and_rejects_other_services() {
     assert!(!stderr.contains("fictional-secret"));
     assert!(!root.join("credentials").exists());
 
-    let out = binary(tmp.path(), &["add-key", "2"]);
+    for args in [
+        &["add-key", "2"][..],
+        &["credential", "set", "2"],
+        &["credential", "check", "2"],
+    ] {
+        let out = binary(tmp.path(), args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            String::from_utf8(out.stderr)
+                .unwrap()
+                .contains("不使用 API Key")
+        );
+        assert!(!root.join("credentials").exists());
+    }
+    let out = binary_with_stdin(
+        tmp.path(),
+        &["credential", "set", "1"],
+        "fictional-secret\n",
+    );
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(stderr.contains("不使用 API Key"));
+    assert!(stderr.contains("已取消") && !stderr.contains("fictional-secret"));
     assert!(!root.join("credentials").exists());
 
     let out = binary(tmp.path(), &["add-key", "3"]);

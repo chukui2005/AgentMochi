@@ -1,15 +1,15 @@
 # AgentMochi for Windows
 
-[Home](../README.md) · [简体中文](getting-started.zh-CN.md) · [All documentation](README.md) · [Download v0.0.21](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.21)
+[Home](../README.md) · [简体中文](getting-started.zh-CN.md) · [All documentation](README.md) · [Download v0.1.0](https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.0)
 
-AgentMochi runs on Windows 10 and 11 x64. The current build is a **development pre-release**. Use the provider's own account page to confirm a reading before making a purchase or planning a large job.
+**AgentMochi v0.1.0** is a stable release for Windows x64, tested on Windows 11. Use the provider's own account page to confirm a reading before making a purchase or planning a large job.
 
 ## Install and open
 
 | Choose | Start here | Keep in mind |
 | --- | --- | --- |
-| [Setup](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/AgentMochi-v0.0.21-windows-x64-setup.exe) | Install for your Windows user and open **AgentMochi** from Start | Includes an uninstaller |
-| [Portable ZIP](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/AgentMochi-v0.0.21-windows-x64.zip) | Extract to its own folder and double-click `agentmochi.exe` | Keep this folder in place if you enable sign-in startup |
+| [Setup](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64-setup.exe) | Install for your Windows user and open **AgentMochi** from Start | Includes an uninstaller |
+| [Portable ZIP](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64.zip) | Extract to its own folder and double-click `agentmochi.exe` | Keep this folder in place if you enable sign-in startup |
 
 Both editions read the same Windows user profile. Quit an older copy from its right-click menu before switching. Reopening the program brings the dashboard forward. Closing the dashboard leaves the tray app running.
 
@@ -25,31 +25,49 @@ To change the language, open **设置 → 通用** (Settings → General), selec
   <img src="releases/sprites-en.png" width="720" alt="Sprite settings showing recommendations, installs and previews with sample data." />
 </p>
 
-**What triggers an alert?** For monitored Claude Code, DeepSeek and Kimi accounts, check **Show sprites on alerts** and save. The first reading sets a baseline. The sprite appears when risk crosses a threshold or escalates. Full screen, mute and Do Not Disturb suppress alerts. Codex maps to ChatGPT for one-time checks. Grok, Gemini, Doubao and Qwen currently support manual previews.
+**What triggers an alert?** For monitored Claude Code, Codex, DeepSeek and Kimi accounts, check **Show sprites on alerts** and save. The first reading sets a baseline. The sprite appears when risk crosses a threshold or escalates. Full screen, mute and Do Not Disturb suppress alerts. Codex alerts use the ChatGPT sprite. Grok, Gemini, Doubao and Qwen currently support manual previews.
 
 Suggestions use valid local readings and disappear in privacy mode. Only an install, repair or retry requests a pack from GitHub. Its filename identifies the sprite. After an interruption, use **Retry failed** to keep completed packs. [See all eight packs and sizes](releases/v0.0.21.md).
 
 ## Connect a service
 
-Start with **Add account**. Choose the service, give the account a local name and save it. This records which account you want to see. Continue in **Settings → Connections** and select that account.
+Codex and DeepSeek have been verified with live accounts. Claude Code, GitHub Copilot, Kimi, GLM and OpenRouter have been tested with offline samples only.
+
+In **Add account**, choose a service, give the account a name and save. Codex and DeepSeek open the new account in **Connections**. For other services, select the account in **Settings → Connections**. Saving an account does not start a query.
 
 <p align="center">
-  <img src="assets/readme/connections-en.webp" width="720" alt="Connections for a sample DeepSeek account. Authorize test and Allow monitoring are separate controls." />
+  <img src="assets/readme/deepseek-en.png" width="720" alt="A sample DeepSeek account with separate controls for a one-time check and ongoing monitoring." />
 </p>
 
 | Service | First reading |
 | --- | --- |
-| **DeepSeek, Kimi, GLM, OpenRouter** | Supply the API key when adding the account. Verify the URL in Connections, then select **Authorize test**. Kimi reads Moonshot API balances. GLM reads the China personal Coding Plan. OpenRouter defaults to the key limit. A [separate CLI request](balance.md) can read account credits if permitted. |
-| **Claude Code** | Select **Copy bridge JSON** and merge it into Claude Code's `settings.json`. Preserve any existing `statusLine` command with a [wrapper](quota.md). The bridge is silent. After Claude Code sends a rate-limit sample, select **Authorize test** to read it. |
-| **OpenAI Codex** | Sign in to Codex first. Verify the full path to `codex.exe` or choose **Browse…**. Select **Authorize test**, confirm the current sign-in belongs to this local account, then **Confirm and run once**. Readings expire and are cleared on exit. |
-| **GitHub Copilot** | Use an installed, signed-in, compatible `copilot-runtime.exe`. Check its path and identity as above. A successful one-time SDK request saves a local usage snapshot. The runtime is supplied separately. |
+| **DeepSeek** | Enter your API key when adding the account. Verify `https://api.deepseek.com/user/balance` and choose **Allow one check**. Select **Allow monitoring** for automatic updates. |
+| **Kimi, GLM, OpenRouter** | Supply the API key when adding the account. Verify the URL in Connections, then select **Allow one check**. Use a Kimi China key for the available API balance. GLM reads the China personal Coding Plan. OpenRouter defaults to the key limit. A [separate CLI request](balance.md) can read account credits if permitted. |
+| **Claude Code** | Select **Copy bridge JSON** and merge it into Claude Code's `settings.json`. Preserve any existing `statusLine` command with a [wrapper](quota.md). The bridge is silent. After Claude Code sends a rate-limit sample, select **Read local sample**. |
+| **OpenAI Codex** | Sign in to Codex with ChatGPT. AgentMochi checks the desktop app, PATH and common npm locations. Review the full path to `codex.exe` or select **Browse…**. Enable monitoring or choose **Check once**. One-time readings stay in memory for up to two refresh intervals or until exit. |
+| **GitHub Copilot** | Install and sign in to a compatible `copilot-runtime.exe`. Verify the path and enable monitoring or choose **Check once**. Both save a local usage snapshot. |
 | **Cursor, SiliconFlow China** | You can organize accounts locally. These entries currently have no live quota source. |
 
 **For relays**, open **Settings → Relays → Add site**. Use a dedicated key and HTTPS URL. Review the destination and preview the units before saving. New API, One API, Sub2API and a [custom JSON mapping](releases/v0.0.17.md) are available. Refresh manually from **Manage site**. Keep keys out of URLs.
 
-**For recurring checks**, select **Allow monitoring** in Connections for a supported key-based account or Claude Code. Select **Revoke** to stop. A test alone leaves monitoring off. **Settings → General → Start when I sign in** controls the tray app independently.
+### Automatic refresh
+
+<p align="center">
+  <img src="releases/runtime-en.png" width="720" alt="Example Copilot connection with a 180-second interval and buttons to refresh, stop monitoring or view details." />
+</p>
+
+- **Codex and GitHub Copilot**. Select an account in **Connections**, verify the trusted local program and current sign-in, then choose **Enable monitoring → Confirm monitoring**. After the first successful reading, the tray app checks every three minutes by default. Choose **Refresh now** or **Stop monitoring** at any time.
+- **API keys and Claude Code**. Choose **Allow monitoring** on the same page. Select **Revoke** to stop. Claude Code needs fresh samples from its status line.
+
+A one-time check cannot enable or resume monitoring. **Start when I sign in** controls tray startup separately. Quitting the app pauses checks until you open it again.
+
+Codex and Copilot each support one monitored sign-in. A changed executable or a detected sign-in change pauses checks. Stop monitoring before switching accounts or workspaces, then approve the intended account. Older Codex versions may omit the workspace name. Workspaces with the same name and email may be indistinguishable. Use separate local accounts for separate histories.
+
+Windows DPAPI protects the approved path and login fingerprint. Usage history stays on this PC. Stopping monitoring removes the binding and leaves history subject to normal retention.
 
 ## Read the dashboard
+
+The center icon identifies the provider. Claude Code uses the orange burst and DeepSeek uses the blue whale. The outer ring changes with the reading.
 
 - **Hover** over the ring for remaining limits or the last known balance. A stale reading may need a new sample. A missing value does not imply zero.
 - **Click** to inspect the trend. Open **24h resets** to compare upcoming reset times in your local timezone. The pace indicator compares quota used with time elapsed at the last valid sample.
@@ -73,10 +91,10 @@ Windows DPAPI protects stored service and relay keys for the current user. Setti
 
 ## Verify a download
 
-Windows may show an unknown publisher because these files have no Authenticode certificate. Download [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/SHA256SUMS) alongside the file you chose. In PowerShell in that folder, run the commands below, replacing the filename for the ZIP.
+Windows may show an unknown publisher because these files have no Authenticode certificate. Download [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/SHA256SUMS) alongside the file you chose. In PowerShell in that folder, run the commands below, replacing the filename for the ZIP.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\AgentMochi-v0.0.21-windows-x64-setup.exe
+Get-FileHash -Algorithm SHA256 -LiteralPath .\AgentMochi-v0.1.0-windows-x64-setup.exe
 Get-Content -LiteralPath .\SHA256SUMS
 ```
 
@@ -84,7 +102,7 @@ Compare all 64 hexadecimal characters with the entry for that exact filename. St
 
 ## Update or go back
 
-Open **Settings → Updates → Check for updates**. Daily checks are off by default. The app verifies the signed update manifest, the downloaded file size and SHA-256. You decide when to download and run the installer. After upgrading between installed versions, use **Restore previous version** in Start to roll back once. For ZIP builds, keep the previous folder. When changing paths, turn off sign-in startup in the old copy first, then enable it in the new one.
+Open **Settings → Updates → Check for updates**. Daily checks are off by default. The Beta can download v0.1.0 directly. Stable builds offer stable updates only. The app verifies the signed update manifest, the downloaded file size and SHA-256. You decide when to download and run the installer. After upgrading between installed versions, use **Restore previous version** in Start to roll back once. For ZIP builds, keep the previous folder. When changing paths, turn off sign-in startup in the old copy first, then enable it in the new one.
 
 ## If something looks wrong
 
@@ -92,6 +110,10 @@ Open **Settings → Updates → Check for updates**. Daily checks are off by def
 | --- | --- |
 | The account exists but shows no reading | Check that it is enabled. Run a test in Connections and check the selected account and its source. |
 | Claude Code is waiting or stale | Wait for a fresh quota event from Claude Code. Rereading the previous sample preserves its timestamp. |
+| A rejected key paused monitoring | In **Connections**, use **Update key** to save a new key for the same account. Choose **Allow one check** to verify it, then **Reauthorize** to resume. If monitoring is active, revoke it before changing the key. |
+| Codex or Copilot paused after an update or sign-in change | Stop monitoring, verify the local file and sign-in, then enable monitoring again. |
+| Codex returns no limits | Check the program version and sign in with ChatGPT. An API key alone cannot show subscription limits. |
+| DeepSeek reports an unavailable API or an unconfirmed balance | Totals include grants and top-ups. Each currency is separate. A reported balance can remain visible if the API is unavailable. Retry later if a total is missing. |
 | Codex or Copilot is missing | Use **Browse…** to choose the correct local executable. Verify the full path and the signed-in account before confirming. |
 | Settings are obscured | Disable privacy mode under General, then save. |
 | The icon is missing | Expand the primary taskbar, check hidden icons, or reopen AgentMochi to bring up the dashboard. |

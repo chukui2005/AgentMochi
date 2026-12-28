@@ -16,6 +16,17 @@ pub enum Provider {
 }
 
 impl Provider {
+    pub fn uses_api_key(self) -> bool {
+        matches!(
+            self,
+            Self::Deepseek | Self::Kimi | Self::Openrouter | Self::Glm
+        )
+    }
+
+    pub fn local_only(self) -> bool {
+        matches!(self, Self::Cursor | Self::Siliconflow)
+    }
+
     pub const ALL: [Provider; 9] = [
         Provider::ClaudeCode,
         Provider::Codex,

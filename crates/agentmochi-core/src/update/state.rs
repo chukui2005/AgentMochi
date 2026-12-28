@@ -56,19 +56,22 @@ fn read(root: &Path) -> Result<State> {
     Ok(s)
 }
 fn info(s: &State) -> Result<Info> {
+    info_with(s, &decode(PIN.trim())?)
+}
+fn info_with(s: &State, public: &[u8]) -> Result<Info> {
     let mut current = Info {
         automatic: s.automatic,
         checked: s.checked,
         failed: s.attempted.is_some() && s.attempted > s.checked,
         ..Default::default()
     };
-    if let Some(raw) = &s.offer {
-        let r = raw.verified()?;
-        if version(r.version())? >= version(CURRENT)? {
-            current.installer_bytes = r.size(Artifact::Installer);
-            current.portable_bytes = r.size(Artifact::Portable);
-            current.latest = Some(r.version().to_owned());
-        }
+    if let Some(raw) = &s.offer
+        && let Some(r) = raw.cached_with(public)?
+        && version(r.version())? >= version(CURRENT)?
+    {
+        current.installer_bytes = r.size(Artifact::Installer);
+        current.portable_bytes = r.size(Artifact::Portable);
+        current.latest = Some(r.version().to_owned());
     }
     Ok(current)
 }
@@ -177,4 +180,30 @@ pub fn check(
         s.offer = Some(raw);
         Ok(())
     })
+}
+
+#[test]
+fn signed_beta_offer_for_this_build_preserves_consent_without_becoming_a_stable_offer() {
+    for automatic in [false, true] {
+        let (legacy, key, _) = super::tests::signed_for(CURRENT, "development");
+        let mut state = State {
+            automatic,
+            attempted: Some(100),
+            checked: Some(100),
+            offer: Some(legacy),
+        };
+        let view = info_with(&state, &key).unwrap();
+        assert_eq!(view.automatic, automatic);
+        assert!(view.latest.is_none());
+        assert_eq!(view.installer_bytes, 0);
+        assert_eq!(due(&state, 100 + DAY), automatic);
+        state.offer.as_mut().unwrap().signature[0] ^= 1;
+        assert_eq!(info_with(&state, &key), Err(Issue::Signature));
+        let (stable, key, _) = super::tests::signed_for(CURRENT, "stable");
+        state.offer = Some(stable);
+        assert_eq!(
+            info_with(&state, &key).unwrap().latest.as_deref(),
+            Some(CURRENT)
+        );
+    }
 }

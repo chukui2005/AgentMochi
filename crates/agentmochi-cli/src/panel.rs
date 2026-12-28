@@ -45,7 +45,7 @@ pub fn build_panel_with_settings(
     notice: &str,
     settings: &Settings,
 ) -> Panel {
-    build_panel_internal(root, now_unix, notice, settings, None, None).0
+    build_panel_internal(root, now_unix, notice, settings, None, None, None).0
 }
 
 /// 指定轮播页生成面板；用于测试和可注入时间验证。
@@ -56,7 +56,7 @@ pub fn build_panel_with_settings_and_page(
     settings: &Settings,
     carousel_page: Option<usize>,
 ) -> Panel {
-    build_panel_internal(root, now_unix, notice, settings, carousel_page, None).0
+    build_panel_internal(root, now_unix, notice, settings, carousel_page, None, None).0
 }
 
 /// 托盘后台使用轮播时钟生成面板：悬停暂停，移开后重新计满间隔。
@@ -67,7 +67,28 @@ pub fn build_panel_with_clock(
     settings: &Settings,
     clock: &mut CarouselClock,
 ) -> Panel {
-    build_panel_internal(root, now_unix, notice, settings, None, Some(clock)).0
+    build_panel_internal(root, now_unix, notice, settings, None, Some(clock), None).0
+}
+
+/// 仅供常驻摘要线程复用历史。轮播、到期判断、风险和面板每次重新计算。
+pub(crate) fn build_panel_with_clock_and_cache(
+    root: &Path,
+    now_unix: i64,
+    notice: &str,
+    settings: &Settings,
+    clock: &mut CarouselClock,
+    cache: &mut risk::ForecastCache,
+) -> Panel {
+    build_panel_internal(
+        root,
+        now_unix,
+        notice,
+        settings,
+        None,
+        Some(clock),
+        Some(cache),
+    )
+    .0
 }
 
 fn ring_style(local: &LocalAccount, settings: &Settings, now: i64) -> RingStyle {
@@ -96,16 +117,11 @@ fn ring_style(local: &LocalAccount, settings: &Settings, now: i64) -> RingStyle 
         LocalData::Snapshot(s) if local.account.provider == Provider::Codex => {
             for m in &s.metrics {
                 if let SafeMetric::Cli(CliMetric::Quota {
-                    duration_minutes,
-                    remaining_percent,
-                    expired,
-                    reset_at_unix,
-                    ..
+                    duration_minutes, ..
                 }) = m
-                    && *expired != Some(true)
-                    && reset_at_unix.is_none_or(|r| r > now)
+                    && let Some(Value::Percent(remaining)) = crate::summary::metric_value(m, now)
                 {
-                    windows.push((*duration_minutes, *remaining_percent));
+                    windows.push((*duration_minutes, Some(remaining)));
                 }
             }
         }
@@ -157,6 +173,7 @@ fn build_panel_internal(
     settings: &Settings,
     explicit_page: Option<usize>,
     clock: Option<&mut CarouselClock>,
+    forecast_cache: Option<&mut risk::ForecastCache>,
 ) -> (Panel, usize) {
     let preferences = load_preferences(root);
     let store = ConfigStore::new(root);
@@ -172,20 +189,23 @@ fn build_panel_internal(
         })
         .unwrap_or_default();
     let sprite_links = if let Some(cfg) = &config {
-        let expiry =
-            crate::summary::apply_session(root, &mut locals, now_unix, cfg.refresh_seconds);
+        crate::summary::apply_session(root, &mut locals, now_unix, cfg.refresh_seconds);
         if settings.privacy {
             Default::default()
         } else {
-            crate::sprites::links::collect(root, &locals, now_unix, cfg.refresh_seconds, expiry)
+            crate::sprites::links::collect(root, &locals, now_unix, cfg.refresh_seconds)
         }
     } else {
         Default::default()
     };
-    let risks = config
-        .as_ref()
-        .map(|config| risk::assess_locals(root, config, &locals, settings, now_unix))
-        .unwrap_or_default();
+    let risks = if let Some(config) = &config {
+        risk::assess_locals_with_cache(root, config, &locals, settings, now_unix, forecast_cache)
+    } else {
+        if let Some(cache) = forecast_cache {
+            *cache = risk::ForecastCache::default();
+        }
+        Default::default()
+    };
     let mut ball_account = None;
     let (mut summary, pages) = if preferences.visible {
         let overrides = risk::summary_overrides(&risks);
@@ -343,13 +363,13 @@ fn refresh_guidance(provider: Provider, language: Language) -> String {
     match provider {
         Provider::Codex => localized(
             language,
-            "点击「连接与授权」，核对 Codex 登录和本机程序后查询一次。",
-            "Open Connections and verify the Codex sign-in and executable for a one-time check.",
+            "可在「连接与授权」中查询 Codex 用量或管理自动监控。",
+            "Open Connections to check Codex usage or manage automatic monitoring.",
         ),
         Provider::GithubCopilot => localized(
             language,
-            "点击「连接与授权」，核对 Copilot 登录并选择 copilot-runtime.exe。",
-            "Open Connections and verify the current Copilot sign-in and copilot-runtime.exe.",
+            "可在「连接与授权」中选择 copilot-runtime.exe，查询用量或管理自动监控。",
+            "Open Connections to select copilot-runtime.exe, check usage or manage automatic monitoring.",
         ),
         Provider::Cursor => localized(
             language,
@@ -379,7 +399,8 @@ fn detail_for(
         language,
         "状态",
         "Status",
-        state_label(local.observation.state, language),
+        deepseek_notice(local, language)
+            .unwrap_or_else(|| state_label(local.observation.state, language)),
     ));
     lines.push(match local.observation.last_success_unix {
         Some(sampled) => {
@@ -405,9 +426,13 @@ fn detail_for(
     ));
     match &local.data {
         LocalData::Claude(sample) => push_claude_lines(&mut lines, sample, now_unix, language),
-        LocalData::Snapshot(snapshot) => {
-            push_snapshot_lines(&mut lines, snapshot, now_unix, language)
-        }
+        LocalData::Snapshot(snapshot) => push_snapshot_lines(
+            &mut lines,
+            local.account.provider,
+            snapshot,
+            now_unix,
+            language,
+        ),
         LocalData::None => {
             if confirmation.is_some() {
                 if local.account.provider == Provider::ClaudeCode {
@@ -459,6 +484,15 @@ fn detail_for(
         },
         lines,
         confirmation: if settings.privacy { None } else { confirmation },
+    }
+}
+
+fn deepseek_notice(local: &LocalAccount, language: Language) -> Option<String> {
+    use crate::summary::DeepseekBalance;
+    match crate::summary::deepseek_issue(local)? {
+        DeepseekBalance::Unavailable => Some(localized(language, "API 不可用", "API unavailable")),
+        DeepseekBalance::Pending => Some(localized(language, "余额待确认", "Balance unconfirmed")),
+        _ => None,
     }
 }
 
@@ -604,6 +638,7 @@ fn push_claude_lines(
 
 fn push_snapshot_lines(
     lines: &mut Vec<String>,
+    provider: Provider,
     snapshot: &cache::Snapshot,
     now_unix: i64,
     language: Language,
@@ -612,10 +647,14 @@ fn push_snapshot_lines(
         lines.push(localized(language, "尚无有效指标", "No readings available"));
         return;
     }
+    let mut api_usable = None;
     for metric in &snapshot.metrics {
         match metric {
             SafeMetric::Balance(BalanceMetric::Balance(amount)) => {
-                push_balance_lines(lines, amount, language);
+                if provider == Provider::Deepseek {
+                    api_usable = api_usable.or(amount.usable);
+                }
+                push_balance_lines(lines, provider, amount, language);
             }
             SafeMetric::Balance(BalanceMetric::KeyLimit(info)) => {
                 push_key_limit_lines(lines, info, language);
@@ -663,6 +702,14 @@ fn push_snapshot_lines(
             ),
         }
     }
+    if let Some(usable) = api_usable {
+        lines.push(reading(
+            language,
+            "API 可用",
+            "API available",
+            yes_no(language, usable),
+        ));
+    }
 }
 
 fn reading(language: Language, zh: &str, en: &str, value: impl std::fmt::Display) -> String {
@@ -682,28 +729,43 @@ fn yes_no(language: Language, value: bool) -> &'static str {
     }
 }
 
-fn push_balance_lines(lines: &mut Vec<String>, amount: &BalanceAmount, language: Language) {
+fn push_balance_lines(
+    lines: &mut Vec<String>,
+    provider: Provider,
+    amount: &BalanceAmount,
+    language: Language,
+) {
     let currency = amount.currency.code();
-    let available = amount
-        .available
-        .map(|v| money(currency, v))
-        .unwrap_or_else(|| localized(language, "未知", "unknown"));
-    lines.push(reading(
-        language,
-        "可用余额",
-        "Available balance",
-        available,
-    ));
+    let available = match amount.available {
+        Some(v) => money(currency, v),
+        None if provider == Provider::Deepseek => {
+            format!("{currency} {}", localized(language, "未知", "unknown"))
+        }
+        None => localized(language, "未知", "unknown"),
+    };
+    let (label_zh, label_en) = if provider == Provider::Deepseek && amount.usable == Some(false) {
+        ("账面余额", "Reported balance")
+    } else {
+        ("可用余额", "Available balance")
+    };
+    lines.push(reading(language, label_zh, label_en, available));
     for (value, zh, en) in [
         (amount.granted, "赠金", "Granted"),
         (amount.topped_up, "充值金", "Top-ups"),
     ] {
         if let Some(value) = value {
+            if provider == Provider::Deepseek && amount.available.is_none() {
+                lines.push(reading(language, zh, en, money(currency, value)));
+                continue;
+            }
             let amount = money(currency, value);
             lines.push(if language.is_en() {
-                format!("{en}: {amount} (included in available balance)")
+                format!(
+                    "{en}: {amount} (included in {})",
+                    label_en.to_ascii_lowercase()
+                )
             } else {
-                format!("{zh}：{amount}（已含在可用余额内）")
+                format!("{zh}：{amount}（已含在{label_zh}内）")
             });
         }
     }
@@ -721,14 +783,6 @@ fn push_balance_lines(lines: &mut Vec<String>, amount: &BalanceAmount, language:
             "代金券余额",
             "Voucher balance",
             money(currency, value),
-        ));
-    }
-    if let Some(usable) = amount.usable {
-        lines.push(reading(
-            language,
-            "服务标记可用",
-            "Usable according to provider",
-            yes_no(language, usable),
         ));
     }
 }

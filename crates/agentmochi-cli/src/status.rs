@@ -1,7 +1,7 @@
 //! `status --json`：绝对只读，不联网、不读取凭据、不启动进程。
 //!
-//! Claude 实时重读本地样本；Codex 不缓存，固定显示等待；余额与 GLM 读取
-//! `refresh` 写入的按账号与服务隔离的最新快照，超过两个刷新周期标记 stale。
+//! Claude 重读本地样本，其余已支持的服务读取按账号隔离的最新快照。
+//! Codex 仅读取已授权的自动监控快照，手动查询不会写入此处。
 
 use agentmochi_core::{
     config::ConfigStore,
@@ -13,7 +13,10 @@ use crate::{
     cache::{self, SnapshotStatus},
     claude::read_claude_quota,
     refresh::{EMPTY_HINT, load_config},
-    report::{AccountReport, CommandError, Report, quota_metrics, unsupported_reason},
+    report::{
+        AccountReport, CliMetric, CommandError, Report, SafeMetric, quota_metrics,
+        unsupported_reason,
+    },
 };
 
 pub fn run_status(
@@ -37,6 +40,28 @@ pub fn run_status(
     Ok(Report::new(accounts))
 }
 
+/// Mark each elapsed window independently. A valid longer window remains usable.
+fn all_windows_expired(metrics: &mut [SafeMetric], now: i64) -> bool {
+    let mut expired_any = false;
+    let mut active = false;
+    for metric in metrics {
+        if let SafeMetric::Cli(CliMetric::Quota {
+            reset_at_unix,
+            expired,
+            ..
+        }) = metric
+        {
+            if *expired == Some(true) || reset_at_unix.is_some_and(|at| at <= now) {
+                *expired = Some(true);
+                expired_any = true;
+            } else {
+                active = true;
+            }
+        }
+    }
+    expired_any && !active
+}
+
 fn status_account(
     root: &Path,
     store: &ConfigStore,
@@ -58,15 +83,18 @@ fn status_account(
             ),
             Err(_) => AccountReport::new(account, "error", false, None, Vec::new()),
         },
-        Provider::Codex => AccountReport::new(account, "waiting", false, None, Vec::new()),
-        Provider::Deepseek
+        Provider::Codex
+        | Provider::Deepseek
         | Provider::Kimi
         | Provider::Openrouter
         | Provider::Glm
         | Provider::GithubCopilot => {
             match cache::read_snapshot(root, account.provider, account.id) {
-                Some(snapshot) => {
+                Some(mut snapshot) => {
+                    let expired = account.provider == Provider::Codex
+                        && all_windows_expired(&mut snapshot.metrics, now_unix);
                     let (status, stale) = match snapshot.status {
+                        SnapshotStatus::Ok if expired => ("expired", true),
                         SnapshotStatus::Ok => (
                             "ok",
                             cache::is_stale(

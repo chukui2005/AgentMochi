@@ -145,7 +145,20 @@ fn map_contrast(pixels: &mut [u8], bg: [u8; 4], fg: [u8; 4]) {
         // The desktop palette uses luma 247 for the canvas and 230 for borders.
         // Keep the canvas flat and reserve a visible middle tone for outlines
         // and progress tracks, well apart from both the canvas and the text.
-        let coverage = if v >= 230 {
+        // White glyphs blended onto the blue primary action would otherwise
+        // collapse into the same foreground as the button at small sizes.
+        // Their blue-red separation scales linearly with the remaining fill.
+        let [b, _, r, _] = agentmochi_ui::palette::BLUE.to_le_bytes();
+        let chroma = i32::from(b - r);
+        // Only pixels on the accent-to-white line qualify. The neutral
+        // border is also blue-shifted, but must keep its middle tone.
+        let on_accent = (i32::from(255 - p[0]) * i32::from(255 - r)
+            - i32::from(255 - p[2]) * i32::from(255 - b))
+        .abs()
+            <= 255;
+        let coverage = if on_accent && p[0] >= b && p[0] > p[1] && p[1] > p[2] {
+            (i32::from(p[0] - p[2]) * 100 / chroma).min(100)
+        } else if v >= 230 {
             (246 - v).max(0) * 3
         } else {
             (48 + 230 - v).min(100)
@@ -154,6 +167,18 @@ fn map_contrast(pixels: &mut [u8], bg: [u8; 4], fg: [u8; 4]) {
             p[2 - i] = ((bg[i] as i32 * (100 - coverage) + fg[i] as i32 * coverage) / 100) as u8;
         }
         p[3] = 255;
+    }
+}
+
+#[test]
+fn contrast_retains_antialiasing_on_primary_actions() {
+    for (bg, fg) in [(0, 255), (255, 0)] {
+        let mut samples = [[235, 99, 37, 255], [247, 194, 170, 255], [255; 4]];
+        map_contrast(samples.as_flattened_mut(), [bg; 4], [fg; 4]);
+        assert_eq!(samples[0][0], fg);
+        assert_eq!(samples[2][0], bg);
+        assert!(samples[1][0].abs_diff(fg) > 140);
+        assert!(samples[1][0].abs_diff(bg) > 65);
     }
 }
 

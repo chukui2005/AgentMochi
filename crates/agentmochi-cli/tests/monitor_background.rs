@@ -214,6 +214,70 @@ fn background_rate_limit_pause_and_reauth_recovery() {
 }
 
 #[test]
+fn one_off_key_tests_do_not_resume_monitoring_or_bypass_retry_after() {
+    let tmp = tempfile::tempdir().unwrap();
+    let kimi = account(1, Provider::Kimi);
+    let (store, root) = store_with(tmp.path(), vec![kimi.clone()]);
+    save_secret(&root, &kimi, "secret-1");
+    enable_at(&root, &store, 1, 1_000);
+    let mock = Mock::new([
+        (401, None, "{}"),
+        (200, None, KIMI_OK),
+        (500, None, "{}"),
+        (429, Some(600), "{}"),
+        (200, None, KIMI_OK),
+    ]);
+    let config = store.load().unwrap();
+    let manual = |time| {
+        query_key_account(KeyQueryContext {
+            root: &root,
+            store: &store,
+            config: &config,
+            account: &kimi,
+            transport: &mock,
+            authorization: QueryAuthorization::Manual(&|_| true),
+            now: &|| time,
+            // 每次手动点击均在前一次请求完成后，排除系统时钟精度导致的并发复用。
+            arrived_ns: u64::MAX,
+        })
+        .result
+        .status
+    };
+    let schedule = || coordination::load_schedule(&root, Provider::Kimi, 1).unwrap();
+    assert_eq!(
+        tick(&mock, &root, &|| 1_000),
+        vec![(1, "needs_auth".to_owned())]
+    );
+    let generation = schedule().generation;
+    assert_eq!(manual(1_100), "ok");
+    assert_eq!(schedule().last_success_unix, Some(1_100));
+    assert!(schedule().paused_until_reauth);
+    assert!(tick(&mock, &root, &|| 1_400).is_empty());
+    assert_eq!(mock.calls(), 2);
+
+    assert_eq!(manual(1_500), "error");
+    assert!(schedule().paused_until_reauth);
+    assert!(tick(&mock, &root, &|| 1_900).is_empty());
+    assert_eq!(mock.calls(), 3);
+
+    assert_eq!(manual(2_000), "error");
+    let limited = schedule();
+    assert_eq!(limited.generation, generation);
+    assert!(limited.paused_until_reauth);
+    assert_eq!(limited.manual_rate_limit_wait(2_010), Some(590));
+    assert_eq!(manual(2_010), "error");
+    assert_eq!(mock.calls(), 4);
+    enable_at(&root, &store, 1, 2_100);
+    assert!(schedule().generation > generation);
+    assert!(!schedule().paused_until_reauth);
+    assert!(tick(&mock, &root, &|| 2_599).is_empty());
+    assert_eq!(manual(2_599), "error");
+    assert_eq!(mock.calls(), 4);
+    assert_eq!(tick(&mock, &root, &|| 2_600), vec![(1, "ok".to_owned())]);
+    assert_eq!(mock.calls(), 5);
+}
+
+#[test]
 fn background_network_failure_backoff_is_bounded_and_resets_on_success() {
     let tmp = tempfile::tempdir().unwrap();
     let kimi = account(1, Provider::Kimi);

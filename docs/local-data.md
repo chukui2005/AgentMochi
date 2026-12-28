@@ -49,6 +49,8 @@ $mochi = ".\target\release\agentmochi.exe"
 
 从 0.0.4 起，只有手动配置 [Claude Code 桥接](quota.md) 后才会产生该服务的样本。停用桥接并等命令退出后，可删除对应 ID 的 JSON 和锁文件。删除后下次查询显示等待数据。Codex 的单次查询不在此目录保存限额或客户端路径。
 
+v0.0.23 起，Codex 和 Copilot 启用监控后会在 `monitor/runtimes/<账号 ID>.bin` 保存由 Windows DPAPI 保护的程序路径、程序摘要和登录指纹。程序按本地账号记录用量历史。停止监控会清理绑定及 Codex 自动快照。历史与限流记录按原规则保留。详见[后台监控](monitor.md)。
+
 ## 离线试用
 
 当前通过编辑 config.json 添加账号。下面是一个完整的虚构示例。已有配置只需在 accounts 中追加账号。ID 必须是唯一正整数，不能将旧 ID 分配给新账号。省略 enabled 时默认禁用。

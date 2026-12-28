@@ -4,17 +4,17 @@
 
 <h1 align="center">AgentMochi</h1>
 
-<p align="center">
-  <strong>See how much AI quota you have left and when it resets, right on the Windows taskbar.</strong>
-</p>
+<p align="center"><strong>An open-source AI usage monitor for the Windows taskbar.</strong></p>
 
-<p align="center">English · <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center">Hover over the ring to check your remaining quota. A sprite appears when you’re running low. Click the ring to see usage trends and reset times across accounts.</p>
+
+<p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/AgentMochi-v0.0.21-windows-x64-setup.exe"><strong>Download for Windows x64</strong></a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/AgentMochi-v0.0.21-windows-x64.zip">Portable ZIP</a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.21">v0.0.21&nbsp;pre-release</a>
-  · <a href="docs/getting-started.md">Quick start</a>
+  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64-setup.exe"><strong>Windows x64 installer</strong></a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64.zip">Portable ZIP</a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.0">v0.1.0 Stable</a>
+  · <a href="docs/getting-started.md">User guide</a>
 </p>
 
 <p align="center">
@@ -22,67 +22,62 @@
     <source media="(max-width: 600px) and (prefers-reduced-motion: no-preference)" srcset="docs/assets/readme/workflow-mobile-en.webp" />
     <source media="(max-width: 600px)" srcset="docs/assets/readme/dashboard-en.webp" />
     <source media="(prefers-reduced-motion: no-preference)" srcset="docs/assets/readme/workflow-en.webp" />
-    <img src="docs/assets/readme/overview-en.webp" width="920" alt="Claude Code has 15% left in its five-hour window. A sprite yawns beside the taskbar readout. The demo shows usage trends, reset times and three more sprite alerts." />
+    <img src="docs/assets/readme/overview-en.webp" width="920" alt="The ring around the orange Claude icon shows the top arc dropping from 72% to 15% while the bottom stays at 49%. A Claude sprite yawns in the lower right. Clicking the ring opens a usage chart in the dashboard." />
   </picture>
 </p>
 
 <p align="center">
-  <sub>A sprite appears in the bottom-right corner for five seconds when an alert fires.</sub><br />
-  <sub>Sample data · <a href="docs/getting-started.md#try-a-sprite">Install any of eight sprites in the app</a> · <a href="docs/assets/readme/workflow-en.webp">Watch the demo</a> · <a href="docs/assets/readme/overview-en.webp">Still image</a></sub>
+  <sub>Sample data · Claude Code’s five-hour quota drops from 72% to 15% while its weekly quota stays at 49%. <a href="docs/assets/readme/overview-en.webp">View still image</a></sub>
 </p>
 
-Before a long coding session, hover over the ring to check your limits. Click to switch between **Claude Code**, **OpenAI Codex** and **GitHub Copilot**, or check a **DeepSeek API** balance. AgentMochi is a Windows utility built in Rust with egui.
+## Read the ring
+
+- **Taskbar.** The center icon identifies the service. The shorter the arc, the less quota remains. For Claude Code, the top arc shows the five-hour window and the bottom arc shows the weekly window.
+- **Sprite alerts.** When your quota runs low, a sprite pops up in the lower-right corner, yawns and disappears after five seconds.
+- **Dashboard.** Click the ring to compare accounts. Open **24h resets** to see which account resets first, in your local time.
+
+## Download and install
+
+On Windows x64, run the [installer](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64-setup.exe) and open AgentMochi from Start. For the [portable version](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64.zip), extract the ZIP and double-click `agentmochi.exe`. Quit the old tray app before upgrading.
+
+Upgrading from the Beta? Open **Settings → Updates**. This release was tested on Windows 11 and only offers stable updates.
+
+Windows may show an “Unknown publisher” warning because the installer and app have no Authenticode certificate. [Verify your download](docs/getting-started.md#verify-a-download).
+
+If the app opens in Chinese, go to **设置 → 通用**, choose **English** and save.
+
+## Connect an account
+
+Choose a service and name it in **Settings → Add account**. Saving a Codex or DeepSeek account opens its **Connections** page. Verify the source and choose a one-time check or automatic monitoring.
+
+| Service | What you can check | How to connect |
+| --- | --- | --- |
+| Claude Code | Five-hour and weekly limits, reset times | Set up the `statusLine` bridge to read quota from Claude Code |
+| OpenAI Codex | Remaining quota by window, available credits | Sign in to Codex with ChatGPT and review the suggested `codex.exe` path |
+| GitHub Copilot | Plan allowances, reset date | Select a compatible, signed-in `copilot-runtime.exe` |
+| DeepSeek | Balance by currency and API availability | Enter the API key and select **Allow one check** or **Allow monitoring** |
+| Kimi (Moonshot AI) | API balance | Enter your API key when adding the account |
+| Zhipu GLM | Personal Coding Plan usage in China | Enter your API key when adding the account |
+| OpenRouter | Limit on an individual key | Enter your API key when adding the account |
+
+Codex and DeepSeek have been checked with live accounts. The other services in the table have been tested with offline samples. Cursor and SiliconFlow China support local records only. [See connection details](docs/getting-started.md#connect-a-service).
+
+### Monitor Codex or Copilot automatically
+
+Verify the full program path and signed-in account, then choose **Enable monitoring** and confirm. After the first successful reading, AgentMochi refreshes every three minutes by default. Choose **Refresh now** for an immediate reading. If you only want to try it, choose **Check once** instead of enabling monitoring.
+
+You can monitor one sign-in per service. Stop monitoring before switching accounts or workspaces, then authorize the new sign-in. If the executable changes, stop monitoring and approve the new file.
+
+[Connection instructions for each service and relay](docs/getting-started.md#connect-a-service)
 
 ## Try a sprite
 
-Open **Settings → Sprites**, choose a character and click **Install**. No account is required. Pick a yawn, slump or startle under **Preview**. Each animation disappears after five seconds.
+Open **Settings → Sprites**, install any of the eight packs and choose **Preview**. You can try **Yawn**, **Slump** and **Startle** before adding an account.
 
-Use **Select packs** to choose several and see the total download size. With a fresh reading, AgentMochi can suggest a matching sprite locally. Installing a pack leaves your monitoring preferences unchanged. [See which services trigger alerts](docs/getting-started.md#try-a-sprite) · [View the settings screen](docs/releases/sprites-en.png)
+For automatic alerts, enable monitoring for the account, turn on **Show sprites on alerts** and save. **Claude Code, Codex, DeepSeek and Kimi** support sprite alerts. Codex uses the ChatGPT sprite. The other four packs are available for preview.
 
-## Get your first reading
+## Screen sharing
 
-1. Quit any earlier tray instance. Run **Setup** (4.33 MiB) and open AgentMochi from Start, or extract the **ZIP** (5.63 MiB) and open `agentmochi.exe`.
-2. For English, open **设置 → 通用**, select **English** and save. Select **Add account**, pick a service and give it a local name, such as `Work`. Enter a key only for a key-based service.
-3. Open **Settings → Connections**. Check the destination or signed-in app, then authorize one test. Enable background monitoring separately where available.
+Usage history stays on your PC. Before sharing your screen, enable [privacy mode](docs/getting-started.md#share-your-screen-safely) in **Settings → General** to hide account names and amounts on the dashboard and in new alerts.
 
-**Development pre-release.** The provider integrations have been tested with offline samples. [Live account checks](docs/providers.md) are at **0 of 9**. Windows may show an unknown publisher. Compare your download with [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.21/SHA256SUMS) using the [verification guide](docs/getting-started.md#verify-a-download).
-
-## What you can check
-
-| Source | Reading | How it updates |
-| --- | --- | --- |
-| Claude Code | Five-hour and weekly limits, reset times | Configure the `statusLine` bridge, then read local samples |
-| OpenAI Codex | Quota windows and available credits | One-time check with your signed-in `codex.exe` |
-| GitHub Copilot | Plan allowances and reset date | One-time check with a compatible `copilot-runtime.exe` |
-| DeepSeek · Kimi (Moonshot AI) | API balances by currency | Test a saved key or opt in to monitoring |
-| Zhipu GLM | Personal Coding Plan usage in China | Read the plan's reported units with a saved key |
-| OpenRouter | Key limit, with account credits queried separately | Key limit by default, account query via CLI |
-| New API · One API · Sub2API · Custom HTTPS | Relay balance or quota in the site's units | Review the destination and refresh manually |
-
-Cursor and SiliconFlow China support local entries only. [Connection instructions and limitations](docs/getting-started.md#connect-a-service)
-
-## Plan the next session
-
-- **Find the next reset.** The 24-hour timeline puts upcoming resets in local time. Compare quota spent with time elapsed in each window.
-- **Track token usage.** Import a `ccusage` daily JSON report for 7- and 30-day totals. Missing days and zero-use days stay distinct. [See a report](docs/assets/readme/usage-en.webp)
-- **Keep track of renewals.** Record monthly or yearly subscriptions, see costs by currency and get a reminder before renewal.
-- **Share your screen.** Privacy mode hides account names and amounts in the dashboard, taskbar and new alerts.
-
-## Control what runs
-
-**Settings → General → Start when I sign in** starts the tray app. Background queries and daily update checks each have their own permission. Windows DPAPI protects saved keys for your user account. Setup and ZIP share a local profile. Switching the displayed account leaves the provider's login and billing unchanged.
-
-Public builds show service initials on the ring. Sprite animations download on demand. AgentMochi is an independent project with no affiliation to the listed providers.
-
-## Documentation and development
-
-[User guide](docs/getting-started.md) · [Install, update and roll back](docs/releases/distribution.md) · [Documentation index](docs/README.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md)
-
-On Windows x64 with the Rust stable MSVC toolchain, Visual Studio C++ Build Tools and the Windows SDK, run the following from the repository root.
-
-```powershell
-cargo build --release --workspace --locked --features agentmochi-windows/text-marks
-.\target\release\agentmochi.exe --version
-```
-
-[Build and test](docs/build.md) · [Report a problem](https://github.com/chukui2005/AgentMochi/issues) · [Apache-2.0 license](LICENSE) · [Third-party notices](docs/licenses.md)
+[User guide](docs/getting-started.md) · [Report a problem](https://github.com/chukui2005/AgentMochi/issues) · [Apache-2.0 license](LICENSE) · [Third-party notices](docs/licenses.md)

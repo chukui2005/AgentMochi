@@ -23,7 +23,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, Weak},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 /// 历史数据库文件名。
@@ -40,7 +40,7 @@ pub const MIN_RETENTION_DAYS: u32 = 1;
 pub const MAX_RETENTION_DAYS: u32 = 3650;
 /// 单次查询返回条数上限。
 pub const MAX_QUERY_LIMIT: usize = 500;
-/// 预测内部回放允许读取更多样本（七天按 3 分钟刷新约 3360 条）。
+/// 批量返回的区间回放上限。预测改用有界流式读取，不能在日中截断。
 pub const MAX_RANGE_SAMPLES: usize = 12_000;
 /// 单条指标 JSON 的最大字节数。
 pub const MAX_METRICS_BYTES: usize = 64 * 1024;
@@ -288,8 +288,8 @@ impl HistoryStore {
             .latest_samples(provider, account_id, limit, now_unix)
     }
 
-    /// Reuse one read-only handle for one dashboard load. No transaction survives
-    /// an individual query, so rendering and metric parsing cannot block writers.
+    /// Reuse a read-only handle within a dashboard load or a risk assessment.
+    /// Each query owns its transaction and releases it before rendering.
     pub fn reader(&self) -> Result<HistoryReader, HistoryError> {
         Ok(HistoryReader {
             conn: self.open_read()?,
@@ -302,6 +302,36 @@ pub struct HistoryReader {
     conn: Option<Connection>,
     options: HistoryOptions,
 }
+
+/// 短时缓存的失效提示，同一目录下比较。文件时间精度取决于文件系统。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryChangeToken {
+    database: Option<(u64, SystemTime)>,
+    wal: Option<(u64, SystemTime)>,
+}
+
+impl HistoryStore {
+    /// 仅读文件元数据，不打开连接、不创建文件。回滚日志存在时跳过缓存。
+    pub fn change_token(&self) -> Result<HistoryChangeToken, HistoryError> {
+        fn stamp(path: &Path) -> Result<Option<(u64, SystemTime)>, HistoryError> {
+            match fs::metadata(path) {
+                Ok(meta) if meta.is_file() => Ok(Some((meta.len(), meta.modified()?))),
+                Ok(_) => Err(HistoryError::UnknownDatabase),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        }
+        let path = self.path();
+        if stamp(&self.root.join(format!("{HISTORY_FILE_NAME}-journal")))?.is_some() {
+            return Err(HistoryError::Busy);
+        }
+        Ok(HistoryChangeToken {
+            database: stamp(&path)?,
+            wal: stamp(&self.root.join(format!("{HISTORY_FILE_NAME}-wal")))?,
+        })
+    }
+}
+
 impl HistoryReader {
     pub fn latest_samples(
         &mut self,
@@ -349,10 +379,89 @@ impl HistoryReader {
         }
         Ok(samples)
     }
+
+    /// 在保留期和预测窗口内按 (采样秒，写入顺序) 扫描，避免先收集整个区间。
+    /// 最多八天，支持每秒采集，另留一批同秒更正。超限时调用方必须丢弃
+    /// 已访问的样本，不能用残缺数据预测。回调仅做本地计算。
+    pub fn visit_forecast_samples(
+        &mut self,
+        provider: Provider,
+        account_id: u64,
+        since_unix: i64,
+        now_unix: i64,
+        mut visit: impl FnMut(Sample),
+    ) -> Result<(), HistoryError> {
+        validate_account(account_id)?;
+        validate_time(since_unix)?;
+        validate_time(now_unix)?;
+        let span = now_unix.saturating_sub(since_unix);
+        if !(0..=8 * SECONDS_PER_DAY).contains(&span) {
+            return Err(HistoryError::Invalid);
+        }
+        let rows = span as usize + 1 + MAX_RANGE_SAMPLES;
+        self.visit_range(
+            provider,
+            account_id,
+            since_unix..=now_unix,
+            now_unix,
+            rows,
+            |sample| {
+                visit(sample);
+                true
+            },
+        )
+    }
+
+    fn visit_range(
+        &mut self,
+        provider: Provider,
+        account_id: u64,
+        range: std::ops::RangeInclusive<i64>,
+        now_unix: i64,
+        mut row_budget: usize,
+        mut visit: impl FnMut(Sample) -> bool,
+    ) -> Result<(), HistoryError> {
+        let Some(conn) = &mut self.conn else {
+            return Ok(());
+        };
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(map_sqlite_error)?;
+        if matches!(inspect_schema(&tx)?, SchemaState::Empty) {
+            return Ok(());
+        }
+        let cutoff = retention_cutoff(now_unix, self.options.history_retention_days());
+        let start = (*range.start()).max(cutoff);
+        let end = (*range.end()).min(now_unix);
+        if start > end {
+            return Ok(());
+        }
+        let mut statement = tx
+            .prepare_cached(
+                "SELECT provider, account_id, sampled_unix, metrics_json FROM samples \
+                 WHERE provider = ?1 AND account_id = ?2 AND sampled_unix >= ?3 AND sampled_unix <= ?4 \
+                 ORDER BY sampled_unix ASC, id ASC",
+            )
+            .map_err(map_sqlite_error)?;
+        let key = provider_key(provider);
+        let account = account_id.to_string();
+        let mut rows = statement
+            .query(params![key, account, start, end])
+            .map_err(map_sqlite_error)?;
+        while let Some(row) = rows.next().map_err(map_sqlite_error)? {
+            row_budget = row_budget.checked_sub(1).ok_or(HistoryError::Invalid)?;
+            if let Some(sample) = read_sample(row, provider, account_id)
+                && !visit(sample)
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
 }
 impl HistoryStore {
     /// 按账号读取 `[since_unix, until_unix]` 内保留期的有效样本，按时间升序。
-    /// 用于风险预测回放；缺库或尚未初始化时返回空且不创建文件。
+    /// 最多返回 MAX_RANGE_SAMPLES 条；缺库或尚未初始化时返回空且不创建文件。
     pub fn range_samples(
         &self,
         provider: Provider,
@@ -369,43 +478,19 @@ impl HistoryStore {
         if since_unix > until_unix || limit == 0 {
             return Ok(Vec::new());
         }
-        let Some(mut conn) = self.open_read()? else {
-            return Ok(Vec::new());
-        };
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Deferred)
-            .map_err(map_sqlite_error)?;
-        if matches!(inspect_schema(&tx)?, SchemaState::Empty) {
-            return Ok(Vec::new());
-        }
-        let limit = limit.min(MAX_RANGE_SAMPLES);
-        let cutoff = retention_cutoff(now_unix, self.options.history_retention_days());
-        let start = since_unix.max(cutoff);
-        let end = until_unix.min(now_unix);
-        if start > end {
-            return Ok(Vec::new());
-        }
-        let mut statement = tx
-            .prepare(
-                "SELECT provider, account_id, sampled_unix, metrics_json FROM samples \
-                 WHERE provider = ?1 AND account_id = ?2 AND sampled_unix >= ?3 AND sampled_unix <= ?4 \
-                 ORDER BY sampled_unix ASC, id ASC",
-            )
-            .map_err(map_sqlite_error)?;
-        let key = provider_key(provider);
-        let account = account_id.to_string();
-        let mut rows = statement
-            .query(params![key, account, start, end])
-            .map_err(map_sqlite_error)?;
         let mut samples = Vec::new();
-        while samples.len() < limit {
-            let Some(row) = rows.next().map_err(map_sqlite_error)? else {
-                break;
-            };
-            if let Some(sample) = read_sample(row, provider, account_id) {
+        let limit = limit.min(MAX_RANGE_SAMPLES);
+        self.reader()?.visit_range(
+            provider,
+            account_id,
+            since_unix..=until_unix,
+            now_unix,
+            usize::MAX,
+            |sample| {
                 samples.push(sample);
-            }
-        }
+                samples.len() < limit
+            },
+        )?;
         Ok(samples)
     }
 

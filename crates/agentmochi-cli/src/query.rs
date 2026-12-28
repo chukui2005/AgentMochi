@@ -5,7 +5,7 @@
 //! 授权与配置在提交前于监控短锁下复核，旧代次结果不写回任何数据。
 
 use agentmochi_adapters::{
-    BalanceError, Scope, Transport,
+    BalanceError, Scope, Transport, TransportError,
     endpoint::{BalanceTarget, GLM_QUOTA_URL, endpoint},
     fetch_balance, fetch_glm_quota,
 };
@@ -100,12 +100,45 @@ pub struct KeyQueryContext<'a> {
 pub struct KeyQueryOutcome {
     pub result: QueryResult,
     pub failed: bool,
+    // Transient UI detail only. Keep the CLI, cache and shared marker schema stable.
+    pub(crate) issue: Option<KeyIssue>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum KeyIssue {
+    Credential,
+    Forbidden,
+    Rejected,
+    Timeout,
+    Limited,
+    Network,
+    NoReading,
+}
+
+fn key_issue(error: &BalanceError) -> Option<KeyIssue> {
+    Some(match error {
+        BalanceError::InvalidSecret | BalanceError::Unauthorized => KeyIssue::Credential,
+        BalanceError::Forbidden => KeyIssue::Forbidden,
+        BalanceError::BusinessFailure { .. } => KeyIssue::Rejected,
+        BalanceError::Transport(TransportError::Timeout) => KeyIssue::Timeout,
+        BalanceError::Transport(TransportError::InvalidBody | TransportError::ResponseTooLarge) => {
+            KeyIssue::NoReading
+        }
+        BalanceError::RateLimited { .. } => KeyIssue::Limited,
+        BalanceError::Transport(_) => KeyIssue::Network,
+        BalanceError::MalformedResponse | BalanceError::NoUsableData => KeyIssue::NoReading,
+        _ => return None,
+    })
 }
 
 impl KeyQueryOutcome {
     fn result(result: QueryResult) -> Self {
         let failed = result.status != "ok";
-        Self { result, failed }
+        Self {
+            result,
+            failed,
+            issue: None,
+        }
     }
 }
 
@@ -365,7 +398,10 @@ pub fn query_key_account(ctx: KeyQueryContext<'_>) -> KeyQueryOutcome {
                     "账号 #{} 限流等待中（还需 {wait} 秒），未读取凭据且未发起请求",
                     account.id
                 );
-                return KeyQueryOutcome::result(failure_result(ctx.root, account, "error"));
+                let mut outcome =
+                    KeyQueryOutcome::result(failure_result(ctx.root, account, "error"));
+                outcome.issue = Some(KeyIssue::Limited);
+                return outcome;
             }
         }
         QueryAuthorization::Background { .. } => {
@@ -393,6 +429,11 @@ pub fn query_key_account(ctx: KeyQueryContext<'_>) -> KeyQueryOutcome {
     let existing = cache::read_snapshot(ctx.root, account.provider, account.id);
     let outcome = credential.with_secret(|secret| plan.query.fetch(ctx.transport, secret));
     let completed_now = (ctx.now)();
+    let issue = match &outcome {
+        Err(_) => Some(KeyIssue::Credential),
+        Ok(Err(error)) => key_issue(error),
+        Ok(Ok(_)) => None,
+    };
     let (failure_status, new_metrics, schedule_outcome) = match outcome {
         Err(error) => {
             eprintln!("账号 #{} 本机凭据不可用：{error}", account.id);
@@ -538,6 +579,10 @@ pub fn query_key_account(ctx: KeyQueryContext<'_>) -> KeyQueryOutcome {
             );
             write_marker(ctx.root, account, generation, &fingerprint, &result);
         }
-        KeyQueryOutcome::result(result)
+        let mut outcome = KeyQueryOutcome::result(result);
+        if committed {
+            outcome.issue = issue;
+        }
+        outcome
     }
 }

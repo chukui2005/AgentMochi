@@ -6,7 +6,7 @@ mod software;
 #[cfg(test)]
 mod tests;
 
-use super::{Action, Board, Entry, Series, brand_parts, palette, prompt, range, reset_in, time};
+use super::{Action, Board, Entry, Series, brand_parts, palette, prompt, range, reset_after, time};
 use egui::Key;
 use palette::{BACKGROUND as BASE, BLUE, BORDER, CARD, SECONDARY as SUB, TEXT as INK};
 pub use software::{MaskLoader, draw_mark};
@@ -48,6 +48,16 @@ fn tr(en: bool) -> impl Fn(&'static str, &'static str) -> &'static str {
 }
 fn inside([x, y, w, h]: Bounds, p: Point) -> bool {
     p[0] >= x && p[0] < x + w && p[1] >= y && p[1] < y + h
+}
+
+fn relay_id(s: &Series) -> Option<u64> {
+    s.key.strip_prefix("relay/")?.parse().ok()
+}
+
+// A relay's internal entry ID is allocated backwards from u64::MAX to keep
+// selection unambiguous. Only present the ID the user sees in site settings.
+fn display_id(e: &Entry) -> u64 {
+    e.series.first().and_then(relay_id).unwrap_or(e.id)
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]

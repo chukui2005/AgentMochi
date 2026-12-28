@@ -150,7 +150,7 @@ impl Signed {
             signature: sig,
         })
     }
-    fn verified_with(&self, public: &[u8]) -> Result<Release> {
+    fn authenticated_with(&self, public: &[u8]) -> Result<Manifest> {
         if self.payload.len() as u64 > MANIFEST_LIMIT {
             return Err(Issue::Manifest);
         }
@@ -159,7 +159,7 @@ impl Signed {
             .map_err(|_| Issue::Signature)?;
         let data: Manifest = serde_json::from_str(&self.payload).map_err(|_| Issue::Manifest)?;
         version(&data.version)?;
-        if data.schema != 1 || data.platform != "windows-x64" || data.channel != "development" {
+        if data.schema != 1 || data.platform != "windows-x64" {
             return Err(Issue::Manifest);
         }
         for item in [&data.installer, &data.portable] {
@@ -168,7 +168,19 @@ impl Signed {
                 return Err(Issue::Manifest);
             }
         }
-        Ok(Release(data))
+        Ok(data)
+    }
+    fn verified_with(&self, public: &[u8]) -> Result<Release> {
+        Release::from_manifest(self.authenticated_with(public)?)
+    }
+    fn cached_with(&self, public: &[u8]) -> Result<Option<Release>> {
+        let data = self.authenticated_with(public)?;
+        // A Beta can have just downloaded this very build. Its valid compatibility
+        // signature must neither grant a stable download nor disable future checks.
+        if data.channel == "development" {
+            return Ok(None);
+        }
+        Release::from_manifest(data).map(Some)
     }
     pub fn verified(&self) -> Result<Release> {
         self.verified_with(&decode(PIN.trim())?)
@@ -178,6 +190,17 @@ impl Signed {
 #[derive(Debug)]
 pub struct Release(Manifest);
 impl Release {
+    fn from_manifest(data: Manifest) -> Result<Self> {
+        let channel = if version(&data.version)? < [0, 1, 0] {
+            "development"
+        } else {
+            "stable"
+        };
+        if data.channel != channel {
+            return Err(Issue::Manifest);
+        }
+        Ok(Self(data))
+    }
     pub fn version(&self) -> &str {
         &self.0.version
     }
@@ -284,11 +307,17 @@ fn read_small(path: &Path, limit: u64) -> Result<Vec<u8>> {
 }
 /// Explicit offline verification. No download or execution.
 pub fn verify_directory(dir: &Path) -> Result<String> {
+    let has_stable = |file: &str| dir.join(file).try_exists().map_err(|_| Issue::Storage);
+    let stable = has_stable("stable.json")? || has_stable("stable.sig")?;
+    let stem = if stable { "stable" } else { "update" };
     let package = Signed::new(
-        read_small(&dir.join("update.json"), MANIFEST_LIMIT)?,
-        read_small(&dir.join("update.sig"), 64)?,
+        read_small(&dir.join(format!("{stem}.json")), MANIFEST_LIMIT)?,
+        read_small(&dir.join(format!("{stem}.sig")), 64)?,
     )?
     .verified()?;
+    if stable != (package.0.channel == "stable") {
+        return Err(Issue::Manifest);
+    }
     for kind in Artifact::BOTH {
         package.verify_file(
             kind,

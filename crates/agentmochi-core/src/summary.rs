@@ -358,7 +358,7 @@ pub fn tone_for_percent(remaining: Decimal) -> Tone {
     }
 }
 
-/// 原创短服务标记，不使用厂商全名或 logo。
+/// 稳定的服务标识。界面用它查找厂商图标，缺图时显示缩写。
 pub fn provider_mark(provider: Provider) -> &'static str {
     match provider {
         Provider::ClaudeCode => "CL",

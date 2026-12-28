@@ -1,4 +1,6 @@
-# Claude Code 与 Codex 额度读取（0.0.4）
+# Claude Code 与 Codex 额度读取
+
+如果希望用量球定时刷新，见[设置中的自动监控](monitor.md#codex-与-github-copilot)。以下为手动命令说明，Codex 的单次查询适用于没有绑定自动监控的账号。
 
 [图形界面接入指南](getting-started.zh-CN.md#连接服务) · [连接与授权](settings.md) · [服务核验表](providers.md)
 
@@ -249,7 +251,7 @@ Codex 示例（虚构数据，含积分单列）：
 - Claude Code 只能被动等待 statusLine 事件：没有新事件时显示 `waiting` 或 `expired`，不会主动请求额度、刷新时间戳或发起推理。`statusLine` 需要用户手动配置；本工具不修改 Claude Code 配置。
 - Claude 样本每次有效事件整体替换窗口，因此一个只有 5 小时窗口的事件会让周窗口暂时显示未知，直到下一条包含周窗口的事件到达。
 - Codex 需要本机已安装并已登录的官方客户端，且 app-server 协议与预期版本匹配；`apiKey` 登录不支持，需要重新登录的账号显示 `needs_auth`。本工具不猜测当前登录身份，账号归属由用户在确认时判断。
-- 不读取凭据或日志，不保存 Codex 路径或响应；不轮询、不写历史、不提供图形界面或后台常驻，其他服务暂不支持 `quota`。
+- 单次 `quota` 不读取登录文件或日志，不保存 Codex 路径、响应和用量历史。收到限流时会记录等待时间。已绑定自动监控的账号请用设置中的「立即刷新」。
 - 离线测试使用模拟传输/模拟连接和临时目录，不启动真实 Codex 或 Claude Code，也不联网。
 
 ## 6. 离线验证

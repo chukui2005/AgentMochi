@@ -2,7 +2,7 @@
 use crate::{
     records,
     report::{CliMetric, SafeMetric},
-    summary::{LocalData, local_accounts},
+    summary::{DeepseekBalance, LocalData, deepseek_issue, local_accounts},
 };
 use agentmochi_adapters::{BalanceMetric, Decimal};
 use agentmochi_core::{config::ConfigStore, model::Provider, summary::DataState};
@@ -62,9 +62,9 @@ fn metric(m: &SafeMetric) -> Series {
             limit_id,
             duration_minutes,
             remaining_percent,
+            used_percent,
             reset_at_unix,
             expired,
-            ..
         }) => {
             let label = match duration_minutes {
                 Some(10080) => "7 d".into(),
@@ -79,20 +79,32 @@ fn metric(m: &SafeMetric) -> Series {
                 if *expired == Some(true) {
                     None
                 } else {
-                    *remaining_percent
+                    remaining_percent
+                        .or_else(|| used_percent.and_then(|v| Decimal::ONE_HUNDRED.checked_sub(v)))
                 },
                 *reset_at_unix,
             )
         }
         SafeMetric::Cli(CliMetric::CodexCredits {
-            limit_id, balance, ..
-        }) => make(
-            format!("credits/{limit_id}"),
-            "Credits".into(),
-            "",
-            *balance,
-            None,
-        ),
+            limit_id,
+            balance,
+            state,
+            unlimited,
+            ..
+        }) => {
+            let unlimited =
+                *state == agentmochi_adapters::CreditsState::Unlimited || *unlimited == Some(true);
+            Series {
+                unlimited,
+                ..make(
+                    format!("credits/{limit_id}"),
+                    "Credits".into(),
+                    "",
+                    if unlimited { None } else { *balance },
+                    None,
+                )
+            }
+        }
         SafeMetric::Balance(b) => {
             let (kind, currency, value, used) = match b {
                 BalanceMetric::Balance(v) => ("Balance", v.currency, v.available, None),
@@ -164,21 +176,43 @@ pub fn load(root: &Path, urgent: &[agentmochi_core::model::Account]) -> Board {
         crate::settings::history_store(root).reader().ok()
     };
     for local in locals {
+        let issue = deepseek_issue(&local);
         let a = local.account;
         let mut series: Vec<_> = match local.data {
-            LocalData::Snapshot(s) => s
-                .metrics
-                .iter()
-                .map(|m| {
-                    let mut item = metric(m);
-                    if matches!(m, SafeMetric::Cli(CliMetric::Quota { .. }))
-                        && item.reset.is_some_and(|t| t <= now)
-                    {
-                        item.value = None;
-                    }
-                    item
-                })
-                .collect(),
+            LocalData::Snapshot(mut s) => {
+                if a.provider == Provider::Deepseek {
+                    // Prefer funded currencies without comparing or converting their amounts.
+                    s.metrics.sort_by_key(|m| match m {
+                        SafeMetric::Balance(BalanceMetric::Balance(b)) => match b.available {
+                            Some(v) if v > Decimal::ZERO => 0,
+                            Some(_) => 1,
+                            None => 2,
+                        },
+                        _ => 2,
+                    });
+                }
+                s.metrics
+                    .iter()
+                    .map(|m| {
+                        let mut item = metric(m);
+                        if matches!(m, SafeMetric::Cli(CliMetric::Quota { .. }))
+                            && item.reset.is_some_and(|t| t <= now)
+                        {
+                            item.value = None;
+                        }
+                        match issue {
+                            Some(DeepseekBalance::Unavailable) => {
+                                item.label = "API unavailable".into()
+                            }
+                            Some(DeepseekBalance::Pending) => {
+                                item.label = "Balance unconfirmed".into()
+                            }
+                            _ => {}
+                        }
+                        item
+                    })
+                    .collect()
+            }
             LocalData::Claude(c) => c
                 .windows
                 .iter()
@@ -217,7 +251,7 @@ pub fn load(root: &Path, urgent: &[agentmochi_core::model::Account]) -> Board {
             alias: a.alias,
             series,
             updated: local.observation.last_success_unix,
-            stale: local.observation.state != DataState::Ok,
+            stale: local.observation.state != DataState::Ok && issue.is_none(),
             history_error,
             renewal_days: None,
         });
