@@ -30,6 +30,7 @@
 | [v0.0.22](docs/releases/v0.0.22.md) | 任务栏用量环内置厂商图标 | [验收记录](docs/reviews/v0.0.22.md) |
 | [v0.0.23](docs/releases/v0.0.23.md) | Codex 和 GitHub Copilot 后台监控 | [授权与刷新](docs/reviews/v0.0.23.md) |
 | [v0.0.24](docs/releases/v0.0.24.md) | Codex 和 DeepSeek 首次接入、连接提示、多币种余额和提醒 | [OpenSpec 任务](openspec/changes/improve-codex-deepseek-onboarding/tasks.md) · [验收记录](docs/reviews/v0.0.24.md) |
+| [v0.0.25](docs/releases/v0.0.25.md) | 预警和精灵联动 | [OpenSpec 任务](openspec/changes/harden-alert-delivery/tasks.md) · [验收记录](docs/reviews/v0.0.25.md) |
 | v0.1.0 | 联合验收、兼容性与契约冻结 | 8.1–8.3 |
 
 ## 验收边界

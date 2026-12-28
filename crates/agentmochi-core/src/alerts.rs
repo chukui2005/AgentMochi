@@ -225,6 +225,14 @@ impl Suppression {
             || self.quiet_hours_active
             || self.muted_until_unix.is_some_and(|until| until > now_unix)
     }
+
+    fn active_for(&self, record: &AccountAlertRecord, now_unix: i64) -> bool {
+        // AlertStore 在同一把写锁内检查静音，避免预读状态与后续静音请求交错。
+        self.active(now_unix)
+            || record
+                .muted_until_unix
+                .is_some_and(|until| until > now_unix)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -277,6 +285,64 @@ fn notification_stamp(
     }
 }
 
+// DeepSeek 的正余额按币种判定，耗尽则是全账号状态。进入或离开耗尽
+// 时不要因为主指标键切换而再发一次同级提醒。
+fn same_deepseek_emergency(provider: Provider, tier: AlertTier, a: &str, b: &str) -> bool {
+    provider == Provider::Deepseek
+        && tier == AlertTier::Emergency
+        && (a == "balance:all" || b == "balance:all")
+        && a.starts_with("balance:")
+        && b.starts_with("balance:")
+}
+
+// Codex 同一窗口的重置秒数可能相差 1 秒。仅复用已记录的周期，不随
+// 每次采样滑动锚点。原始快照及界面仍使用服务实际返回的时间。
+fn anchor_codex_period(
+    record: &AccountAlertRecord,
+    valid: &mut ValidObservation,
+    sampled_unix: i64,
+) {
+    if record.provider != Provider::Codex {
+        return;
+    }
+    let Some((window, duration)) = valid.metric_key.rsplit_once(':') else {
+        return;
+    };
+    let Some((limit, reset)) = valid.period_key.rsplit_once(":reset:") else {
+        return;
+    };
+    if !window.starts_with("quota:")
+        || window != limit
+        || !matches!(duration.parse::<u32>(), Ok(1..))
+    {
+        return;
+    }
+    let Ok(reset) = reset.parse::<i64>() else {
+        return;
+    };
+    let last = record
+        .last_valid
+        .iter()
+        .map(|v| (&v.metric_key, &v.period_key));
+    let stamps = record
+        .notifications
+        .iter()
+        .rev()
+        .map(|s| (&s.metric_key, &s.period_key));
+    for (metric, period) in last.chain(stamps) {
+        if metric == &valid.metric_key
+            && let Some((id, anchor)) = period.rsplit_once(":reset:")
+            && id == limit
+            && let Ok(anchor) = anchor.parse::<i64>()
+            && anchor.min(reset) > sampled_unix
+            && anchor.abs_diff(reset) <= 1
+        {
+            valid.period_key.clone_from(period);
+            break;
+        }
+    }
+}
+
 fn recently_notified(
     record: &AccountAlertRecord,
     metric_key: &str,
@@ -287,9 +353,9 @@ fn recently_notified(
 ) -> bool {
     let cooldown = cooldown_seconds.max(0);
     record.notifications.iter().any(|stamp| {
-        stamp.metric_key == metric_key
-            && stamp.period_key == period_key
-            && stamp.tier == tier
+        stamp.tier == tier
+            && ((stamp.metric_key == metric_key && stamp.period_key == period_key)
+                || same_deepseek_emergency(record.provider, tier, &stamp.metric_key, metric_key))
             && now_unix.saturating_sub(stamp.unix) < cooldown
     })
 }
@@ -309,7 +375,7 @@ fn emit(
         event.kind,
         policy.now_unix,
     );
-    if policy.suppression.active(policy.now_unix) {
+    if policy.suppression.active_for(record, policy.now_unix) {
         update.suppressed_events.push(event);
     } else {
         update.events.push(event);
@@ -335,6 +401,8 @@ pub fn observe(
             record.last_error = Some(error);
             return update;
         }
+        let escalation = record.last_error == Some(ObservationError::Error)
+            && error == ObservationError::AuthFailed;
         let changed = record.last_error != Some(error);
         record.last_error = Some(error);
         if !changed {
@@ -349,17 +417,19 @@ pub fn observe(
                 && ignored.tier == AlertTier::Error
                 && ignored.kind == kind
         });
-        if ignored {
+        if ignored && !escalation {
             return update;
         }
-        if recently_notified(
-            record,
-            &metric_key,
-            &period_key,
-            AlertTier::Error,
-            policy.now_unix,
-            policy.cooldown_seconds,
-        ) {
+        if !escalation
+            && recently_notified(
+                record,
+                &metric_key,
+                &period_key,
+                AlertTier::Error,
+                policy.now_unix,
+                policy.cooldown_seconds,
+            )
+        {
             return update;
         }
         let event = AlertEvent {
@@ -374,19 +444,27 @@ pub fn observe(
         emit(record, event, AlertTier::Error, policy, &mut update);
         return update;
     }
-    let Some(valid) = &observation.valid else {
+    let Some(mut valid) = observation.valid.clone() else {
         return update;
     };
     let record = memory.record_mut(provider, account_id);
+    anchor_codex_period(record, &mut valid, observation.sampled_unix);
     // 错误后重新拿到有效读数：清除错误记录；是否播放恢复只看上次有效额度状态。
     record.last_error = None;
+    if record
+        .ignored
+        .as_ref()
+        .is_some_and(|ignored| ignored.tier == AlertTier::Error)
+    {
+        record.ignored = None;
+    }
     if !record.baseline_established || record.last_valid.is_none() {
         record.baseline_established = true;
-        record.last_valid = Some(valid.clone());
+        record.last_valid = Some(valid);
         record.ignored = None;
         return update;
     }
-    let previous = record.last_valid.clone().expect("checked above");
+    let previous = record.last_valid.as_ref().expect("checked above");
     let previous_tier = tier_for(previous.level);
     let new_tier = tier_for(valid.level);
     if new_tier.is_none() {
@@ -402,14 +480,14 @@ pub fn observe(
                 predicted_panic: false,
             };
             // 恢复不受同级冷却限制，但仍受全屏/勿扰/静音/时段抑制且不补发。
-            if policy.suppression.active(policy.now_unix) {
+            if policy.suppression.active_for(record, policy.now_unix) {
                 update.suppressed_events.push(event);
             } else {
                 update.events.push(event);
             }
         }
         record.ignored = None;
-        record.last_valid = Some(valid.clone());
+        record.last_valid = Some(valid);
         return update;
     }
     let new_tier = new_tier.expect("urgent level has tier");
@@ -417,7 +495,14 @@ pub fn observe(
     let downgrade = previous_tier.is_some_and(|prev| prev > new_tier);
     let same_metric_period =
         previous.metric_key == valid.metric_key && previous.period_key == valid.period_key;
-    let key_changed = !same_metric_period;
+    let key_changed = !(same_metric_period
+        || (previous_tier == Some(new_tier)
+            && same_deepseek_emergency(
+                provider,
+                new_tier,
+                &previous.metric_key,
+                &valid.metric_key,
+            )));
     let kind = if valid.predicted_panic && valid.level == RiskLevel::Emergency {
         EventKind::Panic
     } else if new_tier == AlertTier::Emergency {
@@ -461,10 +546,10 @@ pub fn observe(
         };
         emit(record, event, new_tier, policy, &mut update);
     }
-    if !same_metric_period {
+    if !same_metric_period || previous_tier != Some(new_tier) {
         record.ignored = None;
     }
-    record.last_valid = Some(valid.clone());
+    record.last_valid = Some(valid);
     update
 }
 
@@ -492,11 +577,14 @@ pub fn acknowledge_current(
     account_id: u64,
     event: &AlertEvent,
 ) {
+    if (provider, account_id) != (event.provider, event.account_id) {
+        return;
+    }
     let record = memory.record_mut(provider, account_id);
-    if let Some(tier) = tier_for(event.level).or(match event.kind {
+    if let Some(tier) = match event.kind {
         EventKind::Error => Some(AlertTier::Error),
-        _ => None,
-    }) {
+        _ => tier_for(event.level),
+    } {
         record.ignored = Some(IgnoredEvent {
             metric_key: event.metric_key.clone(),
             period_key: event.period_key.clone(),
@@ -965,6 +1053,156 @@ mod tests {
             &policy(1_180),
         );
         assert_eq!(upgrade.events[0].kind, EventKind::Wilted);
+    }
+
+    #[test]
+    fn suppression_is_persisted_without_backfill_and_does_not_block_escalation() {
+        use RiskLevel::{Emergency, Normal, Warning};
+        let off = Suppression::default();
+        for blocked in [
+            Suppression {
+                fullscreen: true,
+                ..off
+            },
+            Suppression {
+                system_dnd: true,
+                ..off
+            },
+            Suppression {
+                quiet_hours_active: true,
+                ..off
+            },
+            off, // 仅在持久化状态中静音，不向策略重复传入。
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let sample = |t, level, suppression| {
+                AlertStore::new(tmp.path())
+                    .observe(
+                        &at(valid(level, false, 10_000), t),
+                        &AlertPolicy {
+                            suppression,
+                            ..policy(t)
+                        },
+                    )
+                    .unwrap()
+            };
+            assert!(sample(1_000, Normal, off).events.is_empty());
+            if blocked == off {
+                AlertStore::new(tmp.path())
+                    .mute(Provider::ClaudeCode, 1, 1_000, 120)
+                    .unwrap();
+            }
+            let warning = sample(1_060, Warning, blocked);
+            assert!(warning.events.is_empty());
+            assert_eq!(warning.suppressed_events[0].kind, EventKind::Sleepy);
+            assert!(sample(1_120, Warning, off).events.is_empty());
+            assert_eq!(
+                sample(1_180, Emergency, off).events[0].kind,
+                EventKind::Wilted
+            );
+
+            if blocked == off {
+                AlertStore::new(tmp.path())
+                    .mute(Provider::ClaudeCode, 1, 1_200, 100)
+                    .unwrap();
+            }
+            let recovered = sample(1_240, Normal, blocked);
+            assert!(recovered.events.is_empty());
+            assert_eq!(recovered.suppressed_events[0].kind, EventKind::Recovered);
+            assert!(sample(1_300, Normal, off).events.is_empty());
+            // 被抑制的警告也计入冷却。恢复后恰好满 30 分钟才能再次警告。
+            assert!(sample(1_360, Warning, off).events.is_empty());
+            sample(1_420, Normal, off);
+            assert_eq!(
+                sample(2_860, Warning, off).events[0].kind,
+                EventKind::Sleepy
+            );
+        }
+    }
+
+    #[test]
+    fn codex_reset_rounding_is_scoped_and_never_moves_the_anchor() {
+        use RiskLevel::{Normal, Warning};
+        let mut memory = AlertMemory::default();
+        let mut sample = |provider, account_id, limit: &str, duration, reset, level| {
+            let mut obs = at(valid(level, false, reset), 1_000);
+            obs.provider = provider;
+            obs.account_id = account_id;
+            let value = obs.valid.as_mut().unwrap();
+            value.metric_key = format!("quota:{limit}:{duration}");
+            value.period_key = format!("quota:{limit}:reset:{reset}");
+            observe(&mut memory, &obs, &policy(1_000)).events
+        };
+        let codex = Provider::Codex;
+        assert!(sample(codex, 1, "a", 300, 10_000, Normal).is_empty());
+        assert_eq!(sample(codex, 1, "a", 300, 10_000, Warning).len(), 1);
+        assert!(sample(codex, 1, "a", 300, 9_999, Warning).is_empty());
+        assert!(sample(codex, 1, "a", 300, 10_001, Warning).is_empty());
+        assert_eq!(sample(codex, 1, "a", 300, 10_002, Warning).len(), 1);
+        assert_eq!(sample(codex, 1, "a", 10_080, 10_003, Warning).len(), 1);
+        assert_eq!(sample(codex, 1, "b", 10_080, 10_003, Warning).len(), 1);
+        // 切回第一个指标时也应沿用通知记录里的冷却周期。
+        assert!(sample(codex, 1, "a", 300, 9_999, Warning).is_empty());
+        assert!(sample(codex, 2, "a", 300, 10_001, Normal).is_empty());
+        assert_eq!(
+            sample(codex, 2, "a", 300, 10_001, Warning)[0].period_key,
+            "quota:a:reset:10001"
+        );
+        let claude = Provider::ClaudeCode;
+        assert!(sample(claude, 1, "a", 300, 10_000, Warning).is_empty());
+        assert_eq!(sample(claude, 1, "a", 300, 10_001, Warning).len(), 1);
+    }
+
+    #[test]
+    fn ignored_network_error_does_not_hide_auth_failure_or_future_errors() {
+        let mut memory = AlertMemory::default();
+        let provider = Provider::ClaudeCode;
+        let warning = valid(RiskLevel::Warning, false, 10_000);
+        observe(&mut memory, &at(warning.clone(), 1_000), &policy(1_000));
+        let network = AlertObservation {
+            provider,
+            account_id: 1,
+            sampled_unix: 1_060,
+            valid: None,
+            error: Some(ObservationError::Error),
+        };
+        let event = &observe(&mut memory, &network, &policy(1_060)).events[0];
+        acknowledge_current(&mut memory, provider, 2, event);
+        assert!(memory.record(provider, 2).is_none());
+        acknowledge_current(&mut memory, provider, 1, event);
+        assert_eq!(
+            memory
+                .record(provider, 1)
+                .unwrap()
+                .ignored
+                .as_ref()
+                .unwrap()
+                .tier,
+            AlertTier::Error
+        );
+        let auth = AlertObservation {
+            error: Some(ObservationError::AuthFailed),
+            sampled_unix: 1_120,
+            ..network.clone()
+        };
+        assert_eq!(
+            observe(&mut memory, &auth, &policy(1_120)).events[0].level,
+            RiskLevel::Emergency
+        );
+        assert!(
+            observe(&mut memory, &auth, &policy(1_130))
+                .events
+                .is_empty()
+        );
+        assert!(
+            observe(&mut memory, &at(warning, 1_180), &policy(1_180))
+                .events
+                .is_empty()
+        );
+        assert_eq!(
+            observe(&mut memory, &at(network, 3_000), &policy(3_000)).events[0].kind,
+            EventKind::Error
+        );
     }
 
     #[test]

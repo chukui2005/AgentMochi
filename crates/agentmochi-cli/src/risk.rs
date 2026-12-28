@@ -179,7 +179,7 @@ fn quota_metric_from_safe(
             used_percent,
             remaining_percent,
             expired,
-        }) if id == limit_id && (*duration_minutes == duration || duration.is_none()) => {
+        }) if id == limit_id && *duration_minutes == duration => {
             let reset_passed = reset_at_unix.is_some_and(|reset| reset <= now_unix);
             if *expired == Some(true) || reset_passed {
                 return None;
@@ -227,6 +227,7 @@ fn quota_series_from_history(
     limit_id: &str,
     duration: Option<u32>,
     now_unix: i64,
+    codex_reset: Option<i64>,
 ) -> Vec<QuotaPoint> {
     let mut points = Vec::new();
     for hp in history {
@@ -234,6 +235,10 @@ fn quota_series_from_history(
             if let Some((remaining, Some(reset), _)) =
                 quota_metric_from_safe(metric, limit_id, duration, now_unix)
             {
+                // 同一 Codex 窗口以本次读数为锚，仅在预测副本中消除 1 秒取整差异。
+                let reset = codex_reset
+                    .filter(|anchor| matches!(duration, Some(1..)) && anchor.abs_diff(reset) <= 1)
+                    .unwrap_or(reset);
                 upsert_quota(&mut points, hp.sampled, remaining, reset);
             }
         }
@@ -491,6 +496,8 @@ fn build_metrics(
                                     limit_id,
                                     *duration_minutes,
                                     now_unix,
+                                    reset_at_unix
+                                        .filter(|_| local.account.provider == Provider::Codex),
                                 );
                                 if let (Some(reset), Some(sampled)) = (reset_at_unix, snapshot_time)
                                 {
@@ -574,6 +581,7 @@ fn build_metrics(
                             &window.limit_id,
                             window.duration_minutes,
                             now_unix,
+                            None,
                         );
                         if let Some(reset) = window.reset_at_unix {
                             upsert_quota(&mut series, sample.observed_at_unix, remaining, reset);
@@ -1326,12 +1334,13 @@ pub(crate) fn observe_account_alerts_with(
         _ => return Vec::new(),
     };
     let store = AlertStore::new(root);
-    let memory = store.load_or_default();
-    let muted = memory.muted_until(local.account.provider, local.account.id);
+    // 即使两个渠道都关闭也要消耗状态变化，重新打开时不补发。
+    let emit = emit && (settings.alerts.toast_enabled || settings.alerts.character_enabled);
     let suppression = if emit {
+        // 账号静音由 AlertStore 在同一把写锁下检查。
         suppression_for(
             settings,
-            muted,
+            None,
             fullscreen,
             system_dnd,
             local_minute_of_day(),
@@ -1475,4 +1484,47 @@ pub(crate) fn summary_with_risk(
     )
     .0;
     (summary, risks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_forecast_only_joins_matching_windows_with_reset_rounding() {
+        let now = 20_000;
+        let reset = now + 3_600;
+        let point = |sampled, remaining: u32, end| HistoryPoint {
+            sampled,
+            metrics: vec![SafeMetric::Cli(CliMetric::Quota {
+                limit_id: "codex".into(),
+                duration_minutes: Some(300),
+                reset_at_unix: Some(end),
+                used_percent: None,
+                remaining_percent: Some(remaining.into()),
+                expired: None,
+            })],
+        };
+        let history = [point(now - 600, 80, reset + 1), point(now - 300, 70, reset)];
+        let series =
+            |id, duration, anchor| quota_series_from_history(&history, id, duration, now, anchor);
+        assert!(series("other", Some(300), Some(reset)).is_empty());
+        assert!(series("codex", Some(10_080), Some(reset)).is_empty());
+        assert!(series("codex", None, Some(reset)).is_empty());
+        let forecast = |anchor| {
+            let mut points = series("codex", Some(300), anchor);
+            upsert_quota(&mut points, now, 60.into(), anchor.unwrap_or(reset));
+            forecast_quota(&points, now, 600)
+        };
+        assert!(
+            matches!(forecast(Some(reset)), QuotaForecast::Estimate(e) if e.exhausts_before_reset)
+        );
+        // 不向更远的重置时刻扩散，也不改变使用严格周期的其他服务。
+        for anchor in [Some(reset - 1), None] {
+            assert_eq!(
+                forecast(anchor),
+                QuotaForecast::Unavailable(ForecastBlocker::CrossPeriod)
+            );
+        }
+    }
 }

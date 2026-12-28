@@ -3,6 +3,7 @@
 //! 只有在设置或命令行显式授权的已启用账号才会被后台读取或联网。
 //! 授权文件与调度状态位于 %APPDATA% 私有目录，按服务与内部账号隔离。
 
+mod alert_queue;
 pub(crate) mod runtime;
 
 use agentmochi_adapters::{
@@ -731,7 +732,7 @@ pub struct MonitorService {
     refresh_pending: Arc<Mutex<HashSet<u64>>>,
     settings: Arc<RwLock<Settings>>,
     refresh_seconds: Arc<RwLock<u32>>,
-    events: Arc<Mutex<Vec<UiEvent>>>,
+    events: Arc<alert_queue::Pending>,
     carousel: Option<Sender<(bool, i64)>>,
 }
 
@@ -772,7 +773,7 @@ impl MonitorService {
             refresh_pending: Arc::new(Mutex::new(HashSet::new())),
             settings: Arc::new(RwLock::new(Settings::default())),
             refresh_seconds: Arc::new(RwLock::new(180)),
-            events: Arc::new(Mutex::new(Vec::new())),
+            events: Arc::new(alert_queue::Pending::default()),
             carousel: None,
         }
     }
@@ -937,7 +938,7 @@ impl MonitorService {
                                     if task_stop.load(Ordering::SeqCst)
                                         || tick.status == "skipped"
                                         || (runtime::supports(account.provider)
-                                            && tick.status != "ok")
+                                            && !matches!(tick.status.as_str(), "ok" | "needs_auth"))
                                         || coordination::generation_for(
                                             &task_root,
                                             account.provider,
@@ -950,7 +951,7 @@ impl MonitorService {
                                         &task_root, &account, true,
                                     );
                                     if !events.is_empty() {
-                                        push_events(&task_events, events);
+                                        task_events.push(events);
                                     }
                                 }
                                 account.id
@@ -1018,7 +1019,7 @@ impl MonitorService {
                         }
                         let events = crate::risk::process_account_alert(&root, &account, true);
                         if !events.is_empty() {
-                            push_events(&events_slot, events);
+                            events_slot.push(events);
                         }
                         message
                     }
@@ -1041,13 +1042,25 @@ impl MonitorService {
         let stop = Arc::clone(&self.settings_stop);
         let notice = Arc::clone(&self.notice);
         let wake = self.summary_wake.clone();
+        let events = Arc::clone(&self.events);
         self.settings_tx = Some(tx);
         self.settings_done = Some(done_rx);
         self.settings_handle = Some(std::thread::spawn(move || {
             while !stop.load(Ordering::SeqCst) {
                 // stop() drops the sole sender, waking this thread without idle polling.
                 let Ok(action) = rx.recv() else { break };
+                let muted = match &action {
+                    Action::MuteAlerts {
+                        provider,
+                        account_id,
+                        ..
+                    } => Some((*provider, *account_id)),
+                    _ => None,
+                };
                 let message = apply_setting(&root, action);
+                if let Some((provider, id)) = muted {
+                    events.dismiss(provider, id);
+                }
                 publish_notice(&notice, wake.as_ref(), message);
             }
             let _ = done_tx.send(());
@@ -1411,8 +1424,22 @@ impl agentmochi_windows::TrayBackground for MonitorService {
             let Some(tx) = self.settings_tx.as_ref() else {
                 return false;
             };
+            let muted = match &action {
+                Action::MuteAlerts {
+                    provider,
+                    account_id,
+                    ..
+                } => Some((*provider, *account_id)),
+                _ => None,
+            };
             match tx.try_send(action) {
-                Ok(()) => true,
+                Ok(()) => {
+                    // Drop even if the tray drains before the settings worker writes the mute.
+                    if let Some((provider, id)) = muted {
+                        self.events.dismiss(provider, id);
+                    }
+                    true
+                }
                 Err(TrySendError::Full(_)) => {
                     self.set_notice("设置队列已满，请稍后再试".to_owned());
                     false
@@ -1469,17 +1496,7 @@ impl agentmochi_windows::TrayBackground for MonitorService {
     }
 
     fn take_events(&self) -> Vec<UiEvent> {
-        match self.events.lock() {
-            Ok(mut events) => std::mem::take(&mut *events),
-            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
-        }
-    }
-}
-
-fn push_events(slot: &Mutex<Vec<UiEvent>>, events: Vec<UiEvent>) {
-    match slot.lock() {
-        Ok(mut queue) => queue.extend(events),
-        Err(poisoned) => poisoned.into_inner().extend(events),
+        self.events.take()
     }
 }
 
