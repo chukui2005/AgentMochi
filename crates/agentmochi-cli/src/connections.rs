@@ -4,6 +4,7 @@ use crate::{codex, coordination, copilot, monitor, query, quota::now_unix, refre
 use agentmochi_adapters::HttpTransport;
 use agentmochi_core::{
     config::{Config, ConfigStore},
+    credentials::AuthorizedCredential,
     model::{Account, Provider},
 };
 use agentmochi_windows::connections::{Connector, Entry, Job, Report, State};
@@ -59,6 +60,43 @@ fn bridge(exe: &Path, id: u64) -> Option<String> {
     Some(serde_json::json!({"statusLine":{"type":"command","command":command}}).to_string())
 }
 
+fn paused(root: &Path, auth: &coordination::Authorization) -> bool {
+    coordination::load_schedule(root, auth.provider, auth.account_id)
+        .is_some_and(|s| s.generation == auth.generation && s.paused_until_reauth)
+}
+
+// Key input stays inside the settings process. Do not replace a credential
+// while another process can use that change for unattended requests.
+fn save_key(
+    root: &Path,
+    store: &ConfigStore,
+    account: &Account,
+    key: &mut String,
+) -> Result<(), State> {
+    if !account.provider.uses_api_key() {
+        return Err(State::Unsupported);
+    }
+    if key.is_empty() || key.chars().any(char::is_whitespace) {
+        return Err(State::Auth);
+    }
+    let _account = crate::cache::lock_account(root, account.provider, account.id)
+        .map_err(|_| State::Failed)?;
+    let _monitor = coordination::lock_monitor(root).map_err(|_| State::Failed)?;
+    let auth = coordination::load_authorizations_strict(root).ok_or(State::Failed)?;
+    if auth
+        .iter()
+        .any(|a| a.account_id == account.id && !paused(root, a))
+        || !store.load().is_ok_and(|c| c.accounts.contains(account))
+    {
+        return Err(State::Changed);
+    }
+    AuthorizedCredential::request(root, account, |_| true)
+        .and_then(|cred| cred.save(|| Ok(std::mem::take(key))))
+        .map_err(|_| State::Failed)?;
+    coordination::remove_marker(root, account.provider, account.id);
+    Ok(())
+}
+
 fn inspect(root: &Path, store: &ConfigStore) -> Result<Report, State> {
     let config = refresh::load_config(store)
         .map_err(|_| State::Failed)?
@@ -70,23 +108,21 @@ fn inspect(root: &Path, store: &ConfigStore) -> Result<Report, State> {
     };
     for account in config.accounts {
         let provider = account.provider;
-        let monitoring = auth
+        let binding = auth
             .iter()
-            .any(|a| a.provider == provider && a.account_id == account.id);
+            .find(|a| a.provider == provider && a.account_id == account.id);
         let target = query::key_plan(provider).map(|plan| plan.url().to_owned());
         let bridge = if provider == Provider::ClaudeCode {
             env::current_exe().ok().and_then(|p| bridge(&p, account.id))
         } else {
             None
         };
-        let runtime_path = auth
-            .iter()
-            .find(|a| a.provider == provider && a.account_id == account.id)
-            .and_then(|a| monitor::runtime::approved_path(root, a));
+        let runtime_path = binding.and_then(|a| monitor::runtime::approved_path(root, a));
         report.entries.push(Entry {
             runtime_path,
             account,
-            monitoring,
+            monitoring: binding.is_some(),
+            paused: provider.uses_api_key() && binding.is_some_and(|a| paused(root, a)),
             target,
             bridge,
         });
@@ -128,10 +164,13 @@ fn codex_failure(error: crate::quota::QuotaError) -> State {
     }
 }
 
-fn key_state(result: &query::KeyQueryOutcome) -> State {
+pub(crate) fn key_state(result: &query::KeyQueryOutcome) -> State {
     use query::KeyIssue;
     match result.issue {
         Some(KeyIssue::Credential) => State::Auth,
+        Some(KeyIssue::Forbidden) => State::Forbidden,
+        Some(KeyIssue::Rejected) => State::Rejected,
+        Some(KeyIssue::Timeout) => State::Timeout,
         Some(KeyIssue::Network) => State::Network,
         Some(KeyIssue::NoReading) => State::NoReading,
         Some(KeyIssue::Limited) => State::Limited,
@@ -178,7 +217,7 @@ fn test(
             if !local_path(Path::new(path)) || copilot::validate_runtime_path(path).is_err() {
                 return Err(State::InvalidPath);
             }
-            copilot::refresh_account(
+            return copilot::refresh_account_with_state(
                 root,
                 store,
                 config,
@@ -187,8 +226,9 @@ fn test(
                 &copilot::SdkCopilotRuntime,
                 &confirm,
                 &now_unix,
-                now,
             )
+            .1
+            .map(|()| None);
         }
         Provider::ClaudeCode => refresh::refresh_validated_account(
             root, store, config, account, None, &same, &now_unix, now,
@@ -233,6 +273,7 @@ fn run(root: &Path, job: Job) -> Result<Report, State> {
     let config = store.load().map_err(|_| State::Changed)?;
     let account = match &job {
         Job::Test(a, _)
+        | Job::SaveKey(a, _)
         | Job::RefreshRuntime(a, _)
         | Job::Enable(a, _)
         | Job::EnableRuntime(a, _, _)
@@ -243,15 +284,19 @@ fn run(root: &Path, job: Job) -> Result<Report, State> {
         return Err(State::Changed);
     }
     let mut session = None;
-    let state = match &job {
-        Job::EnableRuntime(_, interval, path) => {
-            if config.refresh_seconds != *interval {
+    let state = match job {
+        Job::SaveKey(ref a, mut key) => {
+            save_key(root, &store, a, &mut key)?;
+            State::KeySaved
+        }
+        Job::EnableRuntime(_, interval, ref path) => {
+            if config.refresh_seconds != interval {
                 return Err(State::Changed);
             }
             monitor::runtime::enable(root, &store, &config, account, path.trim(), &now_unix)?;
             State::Enabled
         }
-        Job::RefreshRuntime(_, path) => {
+        Job::RefreshRuntime(_, ref path) => {
             let result =
                 monitor::runtime::refresh_now(root, &store, &config, account, path, &now_unix)?;
             if result.status == "needs_auth" {
@@ -260,18 +305,31 @@ fn run(root: &Path, job: Job) -> Result<Report, State> {
                 classify(&result.status)
             }
         }
-        Job::Test(_, path) => {
+        Job::Test(_, ref path) => {
             if monitor::runtime::supports(account.provider)
                 && coordination::generation_for(root, account.provider, account.id).is_some()
             {
                 return Err(State::RuntimeConflict);
             }
-            session = test(root, &store, &config, account, path.trim())?;
-            State::Success
+            match test(root, &store, &config, account, path.trim()) {
+                Ok(reading) => {
+                    session = reading;
+                    State::Success
+                }
+                // A one-off key check can pause an existing authorization.
+                // Return the fresh row along with the transient failure.
+                Err(state) if account.provider.uses_api_key() => state,
+                Err(state) => return Err(state),
+            }
         }
         Job::Enable(_, interval) => {
-            if config.refresh_seconds != *interval {
+            if config.refresh_seconds != interval {
                 return Err(State::Changed);
+            }
+            if account.provider.uses_api_key() {
+                AuthorizedCredential::request(root, account, |_| true)
+                    .and_then(|cred| cred.with_secret(|_| ()))
+                    .map_err(|_| State::Auth)?;
             }
             let notice =
                 monitor::monitor_notice(account, &config).map_err(|_| State::Unsupported)?;
@@ -282,7 +340,12 @@ fn run(root: &Path, job: Job) -> Result<Report, State> {
                 &|a, text| a == account && text == notice,
                 &now_unix,
             )
-            .map_err(|_| State::Changed)?;
+            .map_err(|e| match e {
+                monitor::MonitorError::Io
+                | monitor::MonitorError::CorruptAuth
+                | monitor::MonitorError::Config(_) => State::Failed,
+                _ => State::Changed,
+            })?;
             State::Enabled
         }
         Job::Disable(_) => {
@@ -367,6 +430,7 @@ mod tests {
             .save(|| Ok("offline-placeholder".into()))
             .unwrap();
         assert_eq!(check(&Stub(401)), State::Auth);
+        assert_eq!(check(&Stub(403)), State::Forbidden);
         assert_eq!(check(&Stub(200)), State::NoReading);
         assert_eq!(check(&Stub(429)), State::Limited);
         assert_eq!(check(&Stub(200)), State::Limited);
@@ -378,6 +442,78 @@ mod tests {
                 .unwrap()
                 .contains("never-save")
         );
+    }
+
+    #[test]
+    fn catalog_matches_the_nine_connection_paths() {
+        for provider in Provider::ALL {
+            assert_eq!(provider.uses_api_key(), query::key_plan(provider).is_some());
+            assert_eq!(
+                provider.local_only(),
+                !provider.uses_api_key()
+                    && provider != Provider::ClaudeCode
+                    && !monitor::runtime::supports(provider)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replacing_a_key_is_local_and_does_not_reauthorize_or_bypass_limits() {
+        use agentmochi_core::scheduler::AttemptOutcome;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = ConfigStore::new(root);
+        let a = accounts::add(root, &store, Provider::Kimi, "Work", true).unwrap();
+        let other = accounts::add(root, &store, Provider::Cursor, "Local", true).unwrap();
+        let interval = store.load().unwrap().refresh_seconds;
+        let enable = || run(root, Job::Enable(a.clone(), interval));
+        let replace = |key: &str| run(root, Job::SaveKey(a.clone(), String::from(key).into()));
+        let schedule = || coordination::load_schedule(root, a.provider, a.id).unwrap();
+        let snapshot = || inspect(root, &store).unwrap().entries.remove(0);
+        assert_eq!(enable().err(), Some(State::Auth));
+        assert_eq!(
+            run(root, Job::SaveKey(other, String::from("dummy").into())).err(),
+            Some(State::Unsupported)
+        );
+        assert_eq!(replace("invalid key").err(), Some(State::Auth));
+        assert_eq!(replace("offline-a").unwrap().state, State::KeySaved);
+        assert!(!snapshot().monitoring);
+        assert!(enable().unwrap().entries[0].monitoring);
+        assert_eq!(replace("active").err(), Some(State::Changed));
+
+        let now = now_unix();
+        let mut s = schedule();
+        s.record(now, AttemptOutcome::AuthFailure, 0);
+        let generation = s.generation;
+        s.generation += 1;
+        coordination::save_schedule(root, a.provider, a.id, &s).unwrap();
+        assert!(!snapshot().paused);
+        s.generation = generation;
+        s.record(
+            now,
+            AttemptOutcome::RateLimited {
+                retry_after_seconds: Some(300),
+            },
+            0,
+        );
+        coordination::save_schedule(root, a.provider, a.id, &s).unwrap();
+        let saved = replace("offline-b").unwrap();
+        assert!(saved.entries[0].paused && saved.entries[0].monitoring);
+        assert!(!saved.entries[1].paused && !saved.entries[1].monitoring);
+        assert_eq!(schedule().generation, generation);
+        assert!(
+            AuthorizedCredential::request(root, &a, |_| true)
+                .unwrap()
+                .with_secret(|secret| secret == b"offline-b")
+                .unwrap()
+        );
+        assert!(crate::cache::read_snapshot(root, a.provider, a.id).is_none());
+        let report = enable().unwrap();
+        assert!(!report.entries[0].paused && report.entries[0].monitoring);
+        assert_ne!(schedule().generation, generation);
+        assert_eq!(schedule().next_attempt_unix, Some(now + 300));
+        assert!(!run(root, Job::Disable(a)).unwrap().entries[0].monitoring);
     }
 
     #[test]

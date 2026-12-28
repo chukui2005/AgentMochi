@@ -40,8 +40,8 @@ In **Add account**, choose a service, give the account a name and save. Codex an
 | Service | First reading |
 | --- | --- |
 | **DeepSeek** | Enter your API key when adding the account. Verify `https://api.deepseek.com/user/balance` and choose **Allow one check**. Select **Allow monitoring** for automatic updates. |
-| **Kimi, GLM, OpenRouter** | Supply the API key when adding the account. Verify the URL in Connections, then select **Authorize test**. Kimi reads Moonshot API balances. GLM reads the China personal Coding Plan. OpenRouter defaults to the key limit. A [separate CLI request](balance.md) can read account credits if permitted. |
-| **Claude Code** | Select **Copy bridge JSON** and merge it into Claude Code's `settings.json`. Preserve any existing `statusLine` command with a [wrapper](quota.md). The bridge is silent. After Claude Code sends a rate-limit sample, select **Authorize test** to read it. |
+| **Kimi, GLM, OpenRouter** | Supply the API key when adding the account. Verify the URL in Connections, then select **Allow one check**. Use a Kimi China key for the available API balance. GLM reads the China personal Coding Plan. OpenRouter defaults to the key limit. A [separate CLI request](balance.md) can read account credits if permitted. |
+| **Claude Code** | Select **Copy bridge JSON** and merge it into Claude Code's `settings.json`. Preserve any existing `statusLine` command with a [wrapper](quota.md). The bridge is silent. After Claude Code sends a rate-limit sample, select **Read local sample**. |
 | **OpenAI Codex** | Sign in to Codex with ChatGPT. AgentMochi checks the desktop app, PATH and common npm locations. Review the full path to `codex.exe` or select **Browse…**. Enable monitoring or choose **Check once**. One-time readings stay in memory for up to two refresh intervals or until exit. |
 | **GitHub Copilot** | Install and sign in to a compatible `copilot-runtime.exe`. Verify the path and enable monitoring or choose **Check once**. Both save a local usage snapshot. |
 | **Cursor, SiliconFlow China** | You can organize accounts locally. These entries currently have no live quota source. |
@@ -57,7 +57,7 @@ In **Add account**, choose a service, give the account a name and save. Codex an
 - **Codex and GitHub Copilot**. Select an account in **Connections**, verify the trusted local program and current sign-in, then choose **Enable monitoring → Confirm monitoring**. After the first successful reading, the tray app checks every three minutes by default. Choose **Refresh now** or **Stop monitoring** at any time.
 - **API keys and Claude Code**. Choose **Allow monitoring** on the same page. Select **Revoke** to stop. Claude Code needs fresh samples from its status line.
 
-A one-time check leaves monitoring off. **Start when I sign in** controls tray startup separately. Quitting the app pauses checks until you open it again.
+A one-time check cannot enable or resume monitoring. **Start when I sign in** controls tray startup separately. Quitting the app pauses checks until you open it again.
 
 Codex and Copilot each support one monitored sign-in. A changed executable or a detected sign-in change pauses checks. Stop monitoring before switching accounts or workspaces, then approve the intended account. Older Codex versions may omit the workspace name. Workspaces with the same name and email may be indistinguishable. Use separate local accounts for separate histories.
 
@@ -108,7 +108,8 @@ Open **Settings → Updates → Check for updates**. Daily checks are off by def
 | --- | --- |
 | The account exists but shows no reading | Check that it is enabled. Run a test in Connections and check the selected account and its source. |
 | Claude Code is waiting or stale | Wait for a fresh quota event from Claude Code. Rereading the previous sample preserves its timestamp. |
-| Monitoring paused after an update or sign-in change | Stop monitoring, verify the local file and sign-in, then enable monitoring again. |
+| A rejected key paused monitoring | In **Connections**, use **Update key** to save a new key for the same account. Choose **Allow one check** to verify it, then **Reauthorize** to resume. If monitoring is active, revoke it before changing the key. |
+| Codex or Copilot paused after an update or sign-in change | Stop monitoring, verify the local file and sign-in, then enable monitoring again. |
 | Codex returns no limits | Check the program version and sign in with ChatGPT. An API key alone cannot show subscription limits. |
 | DeepSeek reports an unavailable API or an unconfirmed balance | Totals include grants and top-ups. Each currency is separate. A reported balance can remain visible if the API is unavailable. Retry later if a total is missing. |
 | Codex or Copilot is missing | Use **Browse…** to choose the correct local executable. Verify the full path and the signed-in account before confirming. |

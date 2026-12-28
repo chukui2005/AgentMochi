@@ -30,7 +30,7 @@ const KIMI_OK: &str = r#"{"code":0,"status":true,"data":
     {"available_balance":10,"voucher_balance":10,"cash_balance":-2}}"#;
 
 struct Mock {
-    replies: Mutex<VecDeque<(u16, Option<u64>, &'static str)>>,
+    replies: Mutex<VecDeque<Result<TransportResponse, TransportError>>>,
     calls: Mutex<Vec<String>>,
     hook: Option<Box<dyn Fn() + Send + Sync>>,
 }
@@ -38,7 +38,18 @@ struct Mock {
 impl Mock {
     fn new(replies: impl IntoIterator<Item = (u16, Option<u64>, &'static str)>) -> Self {
         Self {
-            replies: Mutex::new(replies.into_iter().collect()),
+            replies: Mutex::new(
+                replies
+                    .into_iter()
+                    .map(|(status, retry_after_seconds, body)| {
+                        Ok(TransportResponse {
+                            status,
+                            retry_after_seconds,
+                            body: body.to_owned(),
+                        })
+                    })
+                    .collect(),
+            ),
             calls: Mutex::new(Vec::new()),
             hook: None,
         }
@@ -60,14 +71,11 @@ impl Transport for Mock {
         if let Some(hook) = &self.hook {
             hook();
         }
-        match self.replies.lock().unwrap().pop_front() {
-            Some((status, retry_after_seconds, body)) => Ok(TransportResponse {
-                status,
-                retry_after_seconds,
-                body: body.to_owned(),
-            }),
-            None => Err(TransportError::Network),
-        }
+        self.replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Err(TransportError::Network))
     }
 }
 
@@ -851,6 +859,75 @@ fn claude_refresh_reads_local_sample_without_transport() {
 }
 
 #[test]
+fn key_refresh_notices_show_safe_remedies_without_changing_cli_json() {
+    use agentmochi_windows::connections::State;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let accounts = [
+        account(1, Provider::Deepseek, "private-1", true),
+        account(2, Provider::Openrouter, "private-2", true),
+        account(3, Provider::Kimi, "private-3", true),
+        account(4, Provider::Glm, "private-4", true),
+    ];
+    let (store, root) = store_with(tmp.path(), accounts.to_vec());
+    for item in &accounts {
+        save_secret(&root, item, "fictional-secret");
+    }
+    let mock = Arc::new(Mock::new([
+        (401, None, "private-response"),
+        (403, None, "private-response"),
+        (
+            200,
+            None,
+            r#"{"status":false,"message":"private-response"}"#,
+        ),
+        (200, None, "private-response"),
+    ]));
+    mock.replies
+        .lock()
+        .unwrap()
+        .push_back(Err(TransportError::Timeout));
+    let mut service = MonitorService::with_transport(root.clone(), mock.clone());
+    TrayBackground::start(&mut service);
+    for (item, prefix, state) in [
+        (&accounts[0], "需要重新授权", State::Auth),
+        (&accounts[1], "刷新失败", State::Forbidden),
+        (&accounts[2], "刷新失败", State::Rejected),
+        (&accounts[3], "刷新失败", State::NoReading),
+        (&accounts[3], "刷新失败", State::Timeout),
+        (&accounts[3], "刷新失败", State::Network),
+    ] {
+        assert!(service.dispatch(Action::Refresh(item.clone())));
+        let expected = format!("账号 #{} {prefix}。{}", item.id, state.label(false));
+        assert!(wait_for(
+            || service.panel().notice == expected,
+            Duration::from_secs(5)
+        ));
+    }
+    service.stop();
+    assert_eq!(mock.calls().len(), 6);
+    assert!(coordination::load_authorizations(&root).is_empty());
+
+    let outcome = agentmochi_cli::refresh::run_refresh(
+        &root,
+        &store,
+        Some(2),
+        None,
+        &Mock::new([(403, None, "private-response")]),
+        &|_| true,
+        &|_, _| false,
+        &agentmochi_cli::codex::StdCodexFactory,
+        &now_unix,
+    )
+    .unwrap();
+    let report = serde_json::to_value(&outcome.report).unwrap();
+    let row = &report["accounts"][0];
+    assert_eq!(row["status"], "error");
+    assert!(row.get("reason").is_none());
+    assert!(row.get("issue").is_none());
+}
+
+#[test]
 fn refresh_does_not_bypass_persisted_rate_limit() {
     let tmp = tempfile::tempdir().unwrap();
     let kimi = account(1, Provider::Kimi, "一", true);
@@ -864,7 +941,10 @@ fn refresh_does_not_bypass_persisted_rate_limit() {
         Action::Refresh(kimi.clone())
     ));
     assert!(wait_for(
-        || TrayBackground::panel(&service).notice.contains("刷新失败"),
+        || {
+            let notice = TrayBackground::panel(&service).notice;
+            notice.contains("刷新失败") && notice.contains("限流")
+        },
         Duration::from_secs(5)
     ));
     let schedule = coordination::load_schedule(&root, Provider::Kimi, 1).unwrap();

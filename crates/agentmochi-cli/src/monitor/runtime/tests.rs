@@ -1,7 +1,8 @@
 use super::*;
 use crate::report::{CliMetric, SafeMetric};
-use crate::runtime_reading::failed;
-use agentmochi_adapters::{CopilotMetricKind, CopilotQuotaLimit};
+use crate::runtime_reading::{LoginCheck, failed};
+use agentmochi_adapters::{CopilotMetricKind, CopilotQuotaLimit, CreditsState};
+use agentmochi_windows::connections::Job;
 use std::cell::Cell;
 
 fn reading(p: Provider, at: i64, used: i32) -> Reading {
@@ -210,6 +211,104 @@ fn late_results_after_revocation_are_discarded() {
             assert!(coordination::load_authorizations(r.root).is_empty());
         });
     }
+}
+
+#[test]
+fn paused_login_cannot_be_reactivated_by_a_test_or_manual_refresh() {
+    for p in [Provider::Codex, Provider::GithubCopilot] {
+        fixture(p, |r, path, clock| {
+            let auth = grant(r, path);
+            clock.set(2000);
+            let stale = r
+                .refresh(auth.generation, false, |_, _, _| failed("needs_auth"))
+                .unwrap();
+            assert_eq!(stale.status, "needs_auth");
+            assert!(stale.stale && stale.last_success_unix == Some(1000));
+            let service = crate::connections::service(r.root.to_owned());
+            assert!(matches!(
+                service(Job::Test(r.account.clone(), path.into())),
+                Err(State::RuntimeConflict)
+            ));
+            assert!(matches!(
+                service(Job::RefreshRuntime(r.account.clone(), path.into())),
+                Err(State::RuntimeChanged)
+            ));
+            let schedule = coordination::load_schedule(r.root, p, r.account.id).unwrap();
+            assert!(schedule.paused_until_reauth);
+            assert!(due_accounts_now(r.root, &|| 50000).is_empty());
+            disable(r.root, r.store, r.account.id).unwrap();
+            let next = grant(r, path);
+            assert!(next.generation > auth.generation);
+            assert_eq!(approved_path(r.root, &next).as_deref(), Some(path));
+        });
+    }
+}
+
+fn verified(p: Provider, metrics: Vec<SafeMetric>, observed: i64) -> Reading {
+    let mut login = LoginCheck::new(p, None);
+    for _ in 0..2 {
+        assert!(login.matches(Some("fictional"), None));
+    }
+    login.finish(metrics, observed)
+}
+
+#[test]
+fn expired_codex_windows_cannot_enroll_or_replace_a_good_reading() {
+    let p = Provider::Codex;
+    let mut metrics = reading(p, 99999, 100).0.metrics;
+    let credits = SafeMetric::Cli(CliMetric::CodexCredits {
+        limit_id: "codex".into(),
+        state: CreditsState::Zero,
+        has_credits: Some(true),
+        unlimited: Some(false),
+        balance: Some(0.into()),
+    });
+    assert_eq!(verified(p, vec![credits.clone()], 99999).0.status, "ok");
+    metrics.push(credits);
+    assert_eq!(verified(p, metrics.clone(), 99998).0.status, "ok");
+    assert_eq!(verified(p, metrics.clone(), 99999), failed("no_reading"));
+    fixture(p, |r, path, clock| {
+        clock.set(99999);
+        assert_eq!(
+            r.enroll(path, |_, _, _| verified(p, metrics.clone(), clock.get())),
+            Err(State::NoReading)
+        );
+        assert!(coordination::load_authorizations(r.root).is_empty());
+        clock.set(1000);
+        let auth = grant(r, path);
+        clock.set(99999);
+        let stale = r
+            .refresh(auth.generation, false, |_, _, _| {
+                verified(p, metrics.clone(), clock.get())
+            })
+            .unwrap();
+        assert_eq!(stale.status, "no_reading");
+        assert!(stale.stale && stale.last_success_unix == Some(1000));
+        assert_eq!(stale.metrics, reading(p, 1000, 10).0.metrics);
+        assert_eq!(approved_path(r.root, &auth).as_deref(), Some(path));
+    });
+}
+
+#[test]
+fn copilot_keeps_explicit_usage_and_only_trusts_future_resets() {
+    let p = Provider::GithubCopilot;
+    let metrics = reading(p, 99999, 0).0.metrics;
+    let current = verified(p, metrics.clone(), 99998).0;
+    assert_eq!(current.metrics, metrics);
+    let mut result = verified(p, metrics, 99999).0;
+    assert_eq!(result.status, "ok");
+    let SafeMetric::Copilot(limit) = &mut result.metrics[0] else {
+        unreachable!()
+    };
+    assert_eq!(limit.reset_at_unix, None);
+    assert_eq!(limit.used_requests, Some(0));
+    limit.remaining_percentage = None;
+    assert_eq!(verified(p, result.metrics.clone(), 99999).0.status, "ok");
+    let SafeMetric::Copilot(limit) = &mut result.metrics[0] else {
+        unreachable!()
+    };
+    limit.used_requests = None;
+    assert_eq!(verified(p, result.metrics, 99999), failed("no_reading"));
 }
 
 #[test]

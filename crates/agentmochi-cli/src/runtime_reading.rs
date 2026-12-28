@@ -1,6 +1,10 @@
 //! Only sanitized quota data and a provider-scoped digest leave a monitored runtime.
 //! The caller owns the protected authorization, locking and scheduling.
-use crate::{cache, coordination::QueryResult, report::SafeMetric};
+use crate::{
+    cache,
+    coordination::QueryResult,
+    report::{CliMetric, SafeMetric},
+};
 use agentmochi_core::model::Provider;
 use ring::digest;
 
@@ -69,12 +73,36 @@ impl LoginCheck {
         true
     }
 
-    pub(crate) fn finish(self, metrics: Vec<SafeMetric>, observed: i64) -> Reading {
+    pub(crate) fn finish(self, mut metrics: Vec<SafeMetric>, observed: i64) -> Reading {
         if self.checks != 2 {
             return failed("identity_changed");
         }
-        if observed < 0 || metrics.is_empty() || !cache::metrics_valid(self.provider, &metrics) {
+        if observed < 0 || !cache::metrics_valid(self.provider, &metrics) {
             return failed("error");
+        }
+        // Some Copilot runtimes return the request timestamp as resetDate.
+        // Keep explicit counts but never forecast using a nonfuture reset.
+        for metric in &mut metrics {
+            if let SafeMetric::Copilot(limit) = metric {
+                limit.reset_at_unix = limit.reset_at_unix.filter(|reset| *reset > observed);
+            }
+        }
+        // An expired subscription window cannot be replaced by add-on credits.
+        // Keep partial rows for details only when a current reading exists.
+        let has_windows = metrics
+            .iter()
+            .any(|metric| matches!(metric, SafeMetric::Cli(CliMetric::Quota { .. })));
+        let usable = metrics.iter().any(|metric| match metric {
+            SafeMetric::Copilot(limit) => {
+                limit.unlimited
+                    || limit.remaining_percentage.is_some()
+                    || limit.used_requests.is_some()
+            }
+            SafeMetric::Cli(CliMetric::CodexCredits { .. }) if has_windows => false,
+            _ => crate::summary::metric_value(metric, observed).is_some(),
+        });
+        if !usable {
+            return failed("no_reading");
         }
         (
             QueryResult {

@@ -9,6 +9,7 @@ use agentmochi_core::{
     model::{Account, Provider},
     scheduler::AttemptOutcome,
 };
+use agentmochi_windows::connections::State;
 use serde_json::{Map, Value};
 use std::{
     error::Error,
@@ -289,6 +290,7 @@ fn monitor_result(
         Err(CopilotError::AuthRequired) => failed("needs_auth"),
         Err(CopilotError::TimedOut) => failed("timeout"),
         Err(CopilotError::RateLimited { .. }) => failed("rate_limited"),
+        Err(CopilotError::InvalidResponse) => failed("no_reading"),
         Err(_) => failed("error"),
     }
 }
@@ -317,9 +319,10 @@ fn static_status(status: &str) -> &'static str {
     }
 }
 
-fn classify_failure(error: &CopilotError) -> (&'static str, AttemptOutcome) {
+fn classify_failure(error: &CopilotError) -> (&'static str, AttemptOutcome, State) {
+    let other = |state| ("error", AttemptOutcome::OtherFailure, state);
     match error {
-        CopilotError::AuthRequired => ("needs_auth", AttemptOutcome::AuthFailure),
+        CopilotError::AuthRequired => ("needs_auth", AttemptOutcome::AuthFailure, State::Auth),
         CopilotError::RateLimited {
             retry_after_seconds,
         } => (
@@ -327,9 +330,17 @@ fn classify_failure(error: &CopilotError) -> (&'static str, AttemptOutcome) {
             AttemptOutcome::RateLimited {
                 retry_after_seconds: *retry_after_seconds,
             },
+            State::Limited,
         ),
-        CopilotError::TimedOut => ("error", AttemptOutcome::NetworkFailure),
-        _ => ("error", AttemptOutcome::OtherFailure),
+        CopilotError::TimedOut => ("error", AttemptOutcome::NetworkFailure, State::Timeout),
+        CopilotError::InvalidPath
+        | CopilotError::RelativePath
+        | CopilotError::NotRuntimeExe
+        | CopilotError::NotFile => other(State::InvalidPath),
+        CopilotError::Cancelled => other(State::Changed),
+        CopilotError::IdentityChanged => other(State::Auth),
+        CopilotError::InvalidResponse => other(State::NoReading),
+        CopilotError::Unavailable => other(State::Failed),
     }
 }
 
@@ -362,6 +373,31 @@ pub fn refresh_account(
     now: &dyn Fn() -> i64,
     _arrived_ns: u64,
 ) -> (AccountReport, bool) {
+    let (report, result) = refresh_account_with_state(
+        root,
+        store,
+        config,
+        account,
+        runtime_raw,
+        factory,
+        confirm,
+        now,
+    );
+    (report, result.is_err())
+}
+
+/// 设置页保留本次查询的失败原因。CLI 报告和磁盘快照仍使用原有状态集合。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn refresh_account_with_state(
+    root: &Path,
+    store: &ConfigStore,
+    config: &Config,
+    account: &Account,
+    runtime_raw: &str,
+    factory: &dyn CopilotRuntimeFactory,
+    confirm: &dyn Fn(&Account, &Path) -> bool,
+    now: &dyn Fn() -> i64,
+) -> (AccountReport, Result<(), State>) {
     if !account.enabled
         || config
             .accounts
@@ -371,31 +407,32 @@ pub fn refresh_account(
     {
         return (
             AccountReport::new(account, "disabled", false, None, Vec::new()),
-            true,
+            Err(State::Changed),
         );
     }
     if account.provider != Provider::GithubCopilot {
         return (
             AccountReport::new(account, "error", false, None, Vec::new()),
-            true,
+            Err(State::Unsupported),
         );
     }
+    let failed = |state| (failure_result(root, account, "error"), Err(state));
     if runtime_bound(root, account) {
         eprintln!("账号 #{}：{BOUND_RUNTIME_HINT}", account.id);
-        return (failure_result(root, account, "error"), true);
+        return failed(State::RuntimeConflict);
     }
     let runtime = match validate_runtime_path(runtime_raw) {
         Ok(path) => path,
         Err(error) => {
             eprintln!("账号 #{} Copilot Runtime 路径无效：{error}", account.id);
-            return (failure_result(root, account, "error"), true);
+            return failed(State::InvalidPath);
         }
     };
     if !confirm(account, &runtime) {
         eprintln!("账号 #{} 已取消 Copilot 查询，未启动 runtime", account.id);
         return (
             AccountReport::new(account, "cancelled", false, None, Vec::new()),
-            true,
+            Err(State::Changed),
         );
     }
     let config_unchanged =
@@ -405,24 +442,24 @@ pub fn refresh_account(
             "账号 #{} 配置在确认期间变化，未启动 Copilot runtime 且未写入数据",
             account.id
         );
-        return (failure_result(root, account, "error"), true);
+        return failed(State::Changed);
     }
     let _lock = match cache::lock_account(root, account.provider, account.id) {
         Ok(lock) => lock,
         Err(_) => {
             eprintln!("账号 #{} 无法获取本地快照锁", account.id);
-            return (failure_result(root, account, "error"), true);
+            return failed(State::Failed);
         }
     };
     if !config_unchanged(store) {
         eprintln!("账号 #{} 配置已变化，未启动 Copilot runtime", account.id);
-        return (failure_result(root, account, "error"), true);
+        return failed(State::Changed);
     }
     // A one-off query only checks that GitHub is signed in. It must never
     // replace a snapshot, schedule, or history tied to a verified login.
     if runtime_bound(root, account) {
         eprintln!("账号 #{}：{BOUND_RUNTIME_HINT}", account.id);
-        return (failure_result(root, account, "error"), true);
+        return failed(State::RuntimeConflict);
     }
     let now_before = now();
     if let Some(wait) = coordination::load_schedule(root, account.provider, account.id)
@@ -432,7 +469,7 @@ pub fn refresh_account(
             "账号 #{} 限流等待中（还需 {wait} 秒），未启动 Copilot runtime",
             account.id
         );
-        return (failure_result(root, account, "error"), true);
+        return failed(State::Limited);
     }
     let outcome = factory.fetch_quota(&runtime, Duration::from_secs(COPILOT_TOTAL_TIMEOUT_SECONDS));
     let completed = now();
@@ -441,7 +478,7 @@ pub fn refresh_account(
             "账号 #{} 配置或授权在查询期间变化，已丢弃迟到结果且未写入快照",
             account.id
         );
-        return (failure_result(root, account, "error"), true);
+        return failed(State::Changed);
     }
     match outcome {
         Ok(report) => {
@@ -483,7 +520,7 @@ pub fn refresh_account(
                     );
                     (
                         AccountReport::new(account, "ok", false, Some(completed), metrics),
-                        false,
+                        Ok(()),
                     )
                 }
                 Ok(WriteOutcome::ConfigChanged) => {
@@ -491,11 +528,11 @@ pub fn refresh_account(
                         "账号 #{} 配置在刷新期间变化，已丢弃迟到结果且未写入快照",
                         account.id
                     );
-                    (failure_result(root, account, "error"), true)
+                    failed(State::Changed)
                 }
                 Err(_) => {
                     eprintln!("账号 #{} 无法写入本地快照", account.id);
-                    (failure_result(root, account, "error"), true)
+                    failed(State::Failed)
                 }
             }
         }
@@ -513,8 +550,8 @@ fn commit_failure(
     account: &Account,
     completed: i64,
     error: CopilotError,
-) -> (AccountReport, bool) {
-    let (status, schedule_outcome) = classify_failure(&error);
+) -> (AccountReport, Result<(), State>) {
+    let (status, schedule_outcome, state) = classify_failure(&error);
     let existing = cache::read_snapshot(root, account.provider, account.id);
     let old_success = existing.as_ref().and_then(|s| s.last_success_unix);
     let old_metrics = existing
@@ -531,8 +568,9 @@ fn commit_failure(
         last_attempt_unix: completed,
         metrics: old_metrics.clone(),
     };
-    match cache::write_snapshot_locked(store, root, config, account.provider, account.id, snapshot)
-    {
+    let written =
+        cache::write_snapshot_locked(store, root, config, account.provider, account.id, snapshot);
+    let state = match written {
         Ok(WriteOutcome::Written) => {
             record_schedule(root, config, account, completed, schedule_outcome);
             let diagnostic = match schedule_outcome {
@@ -548,12 +586,17 @@ fn commit_failure(
                 _ => agentmochi_core::history::DiagnosticOutcome::Error,
             };
             records::record_diagnostic(root, account.provider, account.id, completed, diagnostic);
+            state
         }
         Ok(WriteOutcome::ConfigChanged) => {
             eprintln!("账号 #{} 配置在刷新期间变化，未记录失败状态", account.id);
+            State::Changed
         }
-        Err(_) => eprintln!("账号 #{} 无法写入失败状态快照", account.id),
-    }
+        Err(_) => {
+            eprintln!("账号 #{} 无法写入失败状态快照", account.id);
+            State::Failed
+        }
+    };
     (
         AccountReport::new(
             account,
@@ -562,7 +605,7 @@ fn commit_failure(
             old_success,
             old_metrics,
         ),
-        true,
+        Err(state),
     )
 }
 
@@ -660,6 +703,14 @@ mod tests {
     }
 
     #[test]
+    fn copilot_monitor_without_quota_is_not_a_zero_reading() {
+        let empty = serde_json::json!({"quotaSnapshots": {}});
+        let result = parse_copilot_quota(&empty).map_err(|_| CopilotError::InvalidResponse);
+        let login = LoginCheck::new(Provider::GithubCopilot, None);
+        assert_eq!(monitor_result(result, login, &|| 0), failed("no_reading"));
+    }
+
+    #[test]
     fn copilot_deadline_works_in_a_scheduler_blocking_task() {
         let scheduler = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -679,6 +730,69 @@ mod tests {
             .await
             .unwrap();
         });
+    }
+
+    #[test]
+    fn manual_copilot_reports_specific_remedies_without_changing_cli_status_or_monitoring() {
+        struct Stub(CopilotError);
+        impl CopilotRuntimeFactory for Stub {
+            fn fetch_quota(
+                &self,
+                _: &Path,
+                _: Duration,
+            ) -> Result<CopilotQuotaReport, CopilotError> {
+                Err(self.0.clone())
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let exe = root.join("copilot-runtime.exe");
+        fs::write(&exe, b"fictional").unwrap();
+        let account = Account {
+            id: 5,
+            provider: Provider::GithubCopilot,
+            alias: "fictional".into(),
+            enabled: true,
+        };
+        let store = ConfigStore::new(root);
+        store.init().unwrap();
+        store
+            .update(|cfg| cfg.accounts.push(account.clone()))
+            .unwrap();
+        let config = store.load().unwrap();
+        let check = |error| {
+            refresh_account_with_state(
+                root,
+                &store,
+                &config,
+                &account,
+                exe.to_str().unwrap(),
+                &Stub(error),
+                &|_, _| true,
+                &|| 1_700_000_000,
+            )
+        };
+        for (error, expected, cli) in [
+            (CopilotError::AuthRequired, State::Auth, "needs_auth"),
+            (CopilotError::TimedOut, State::Timeout, "error"),
+            (CopilotError::InvalidResponse, State::NoReading, "error"),
+            (CopilotError::Unavailable, State::Failed, "error"),
+            (
+                CopilotError::RateLimited {
+                    retry_after_seconds: Some(60),
+                },
+                State::Limited,
+                "error",
+            ),
+            // During the wait, the stored limit must win over the fake response.
+            (CopilotError::TimedOut, State::Limited, "error"),
+        ] {
+            let (report, result) = check(error);
+            assert_eq!(result, Err(expected));
+            assert_eq!(report.status, cli);
+            assert!(report.stale);
+            assert!(!runtime_bound(root, &account));
+        }
     }
 
     #[test]

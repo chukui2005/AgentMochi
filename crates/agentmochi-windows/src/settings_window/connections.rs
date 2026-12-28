@@ -1,6 +1,10 @@
+use super::onboarding::access_note;
 use super::*;
 use crate::connections::{Connector, Job, Report, State};
+use agentmochi_core::model::Account;
+use agentmochi_ui::egui::Key;
 use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
+use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Consent {
@@ -15,6 +19,33 @@ enum Destination {
 
 fn connection_message(state: State, provider: Option<Provider>, en: bool) -> &'static str {
     let (zh, eng) = match (provider, state) {
+        (Some(Provider::Kimi), State::Auth) => {
+            ("请使用 Kimi 国内站 API Key。", "Use a Kimi China API key.")
+        }
+        (Some(Provider::Glm), State::Auth | State::Forbidden | State::Rejected) => (
+            "请检查智谱个人 Coding Plan 和密钥权限。",
+            "Check your GLM plan and key permissions.",
+        ),
+        (Some(Provider::Openrouter), State::Auth) => (
+            "请检查当前 OpenRouter API Key。",
+            "Check this OpenRouter API key.",
+        ),
+        (Some(Provider::GithubCopilot), State::InvalidPath) => (
+            "请选择本机的 copilot-runtime.exe。",
+            "Select copilot-runtime.exe on this PC.",
+        ),
+        (Some(Provider::GithubCopilot), State::Auth) => (
+            "请登录 GitHub Copilot 后重试。",
+            "Sign in to GitHub Copilot and retry.",
+        ),
+        (Some(Provider::GithubCopilot), State::NoReading) => (
+            "请检查 Copilot 套餐和运行时版本。",
+            "Check the Copilot plan and runtime version.",
+        ),
+        (Some(Provider::ClaudeCode), State::Expired | State::Waiting) => (
+            "请检查 Claude Code 状态栏配置，等待新样本。",
+            "Check the Claude Code status line and wait for a new sample.",
+        ),
         (Some(Provider::Codex), State::Auth | State::Unsupported) => (
             "请在 Codex 中使用 ChatGPT 登录后重试。",
             "Sign in to Codex with ChatGPT and retry.",
@@ -55,9 +86,14 @@ pub(super) struct Form {
     manual_path: bool,
     confirm: Option<Consent>,
     detecting: bool,
+    replacement: Option<Zeroizing<String>>,
 }
 
 impl Form {
+    pub fn clear_key(&mut self) {
+        self.replacement = None;
+    }
+
     pub fn set_path(&mut self, path: String) {
         self.path = path;
         self.manual_path = !self.path.trim().is_empty();
@@ -73,6 +109,7 @@ impl Form {
         if self.pending.is_some() {
             return;
         }
+        self.clear_key();
         self.detecting = matches!(job, Job::Inspect);
         self.confirm = None;
         if self.detecting {
@@ -142,6 +179,7 @@ impl Form {
         }
     }
     fn choose(&mut self, id: Option<u64>) {
+        self.clear_key();
         self.selected = id;
         self.manual_path = false;
         self.path = self
@@ -200,16 +238,8 @@ impl Form {
                         match self.report.state {
                             State::Success if row.account.enabled => sprites.connected(p),
                             State::Enabled if row.runtime_path.is_some() => sprites.connected(p),
-                            State::Disabled
-                            | State::RuntimeChanged
-                            | State::Auth
-                            | State::NoReading
-                            | State::Network
-                            | State::Timeout
-                            | State::Changed
-                            | State::Expired
-                            | State::Waiting => sprites.invalidate(p),
-                            _ => {}
+                            State::Ready | State::Enabled => {}
+                            _ => sprites.invalidate(p),
                         }
                     }
                     if let Some(next) = self.queued.take() {
@@ -439,6 +469,42 @@ impl Form {
         }
         (action, job)
     }
+    fn key_editor(&mut self, u: &mut Ui, a: &Account, en: bool) -> Option<Job> {
+        let tr = |zh, eng| if en { eng } else { zh };
+        let key = self.replacement.as_mut()?;
+        u.add(Label::new(RichText::new(tr(
+            "请输入同一账号的新密钥。保存会替换本机密钥，不会查询或开启监控。",
+            "Use a new key for this account. Saving replaces the local key without querying or enabling monitoring."
+        )).size(13.).color(SUB)).wrap());
+        let mut save = false;
+        let mut cancel = false;
+        u.horizontal(|u| {
+            u.set_height(ROW);
+            let mut out = TextEdit::singleline(&mut **key)
+                .id_salt(("replace-key", a.id))
+                .password(true)
+                .hint_text("API Key")
+                .desired_width((u.available_width() - 190.).max(96.))
+                .margin(Margin::symmetric(9, 5))
+                .show(u);
+            out.state.clear_undoer();
+            let valid = !key.is_empty() && !key.chars().any(char::is_whitespace);
+            save = u
+                .add_enabled_ui(valid, |u| primary(u, tr("保存密钥", "Save key")).clicked())
+                .inner;
+            cancel =
+                u.button(tr("取消", "Cancel")).clicked() || u.input(|i| i.key_pressed(Key::Escape));
+        });
+        if cancel {
+            self.clear_key();
+        } else if save {
+            return self
+                .replacement
+                .take()
+                .map(|key| Job::SaveKey(a.clone(), key));
+        }
+        None
+    }
     pub fn draw(&mut self, ui: &mut Ui, en: bool, sprites: &mut sprites::Form) -> Option<Command> {
         self.poll(ui, sprites);
         let tr = |zh, eng| if en { eng } else { zh };
@@ -466,6 +532,7 @@ impl Form {
                     let p = a.provider;
                     let runtime = matches!(p, Provider::Codex | Provider::GithubCopilot);
                     let supported = runtime || p == Provider::ClaudeCode || row.target.is_some();
+                    let editing = self.replacement.is_some();
                     let name = |e: &crate::connections::Entry| {
                         let alias: String = e.account.alias.chars().take(18).collect();
                         format!("{}   {}   #{}", service_name(e.account.provider), alias, e.account.id)
@@ -491,7 +558,7 @@ impl Form {
                         } else if !a.enabled {
                             u.label(tr("账号已停用，请先启用。", "This account is disabled."));
                         } else if p == Provider::ClaudeCode {
-                            u.label(tr("仅读取 Claude Code 主动传入的额度。", "Read quota supplied by Claude Code only."));
+                            u.add(Label::new(access_note(p, en)).wrap());
                             if let Some(bridge) = &row.bridge {
                                 u.label(
                                     RichText::new(tr(
@@ -506,25 +573,27 @@ impl Form {
                                 }
                             }
                         } else if let Some(target) = &row.target {
-                            let info = if p == Provider::Deepseek {
-                                tr("使用本机保存的 API Key 查询余额。单次查询不会改变监控设置。", "Check your balance using the saved API key. A one-time check leaves monitoring unchanged.")
-                            } else {
-                                tr("使用本机保存的密钥，只读查询以下地址。", "Use the saved key for a read-only request to")
-                            };
-                            u.add(Label::new(info).wrap());
-                            u.label(RichText::new(target).size(13.).color(SUB));
+                            u.add(Label::new(access_note(p, en)).wrap());
+                            u.add(Label::new(RichText::new(target).size(13.).color(SUB)).wrap());
+                            if editing {
+                                job = self.key_editor(u, a, en);
+                            }
                         } else {
-                            u.label(State::Unsupported.label(en));
+                            u.add(Label::new(access_note(p, en)).wrap());
+                            if u.button(tr("查看详情", "View details")).clicked() {
+                                action = Some(Command::Details(a.id))
+                            }
                         }
-                        if !runtime && supported && a.enabled {
+                        if !runtime && supported && a.enabled && !editing {
                             u.horizontal(|u| {
-                                let test = if p == Provider::Deepseek {
-                                    tr("授权查询一次", "Allow one check")
-                                } else {
-                                    tr("授权并测试", "Authorize test")
-                                };
+                                let test = if row.target.is_some() { tr("授权查询一次", "Allow one check") } else { tr("读取本地样本", "Read local sample") };
                                 if primary(u, test).clicked() {
                                     job = Some(Job::Test(a.clone(), String::new()))
+                                }
+                                if row.target.is_some() && (!row.monitoring || row.paused)
+                                    && u.button(tr("更新密钥", "Update key")).clicked() {
+                                    self.replacement = Some(Zeroizing::new(String::new()));
+                                    self.report.state = State::Ready;
                                 }
                                 if u.button(tr("查看详情", "View details")).clicked() {
                                     action = Some(Command::Details(a.id))
@@ -532,7 +601,8 @@ impl Form {
                             });
                         }
                     });
-                    if a.enabled {sprites.inline_row(u,p,en);}
+                    if editing { return; }
+                    if a.enabled && supported && !row.paused {sprites.inline_row(u,p,en);}
                     if !runtime && (row.monitoring || (a.enabled && supported)) {
                         group(u, |u| {
                             u.horizontal(|u| {
@@ -542,6 +612,9 @@ impl Form {
                                     if row.monitoring {
                                         if u.button(tr("撤销授权", "Revoke")).clicked() {
                                             job = Some(Job::Disable(a.clone()))
+                                        }
+                                        if row.paused && a.enabled && u.button(tr("重新授权", "Reauthorize")).clicked() {
+                                            job = Some(Job::Enable(a.clone(), self.report.interval))
                                         }
                                     } else if u.button(tr("授权并开启", "Allow monitoring")).clicked() {
                                         job = Some(Job::Enable(a.clone(), self.report.interval))
@@ -556,7 +629,13 @@ impl Form {
                             } else {
                                 tr("使用本机密钥联网查询", "query with the stored key")
                             };
-                            let text = if row.monitoring {
+                            let text = if row.paused {
+                                if en {
+                                    format!("Paused. Reauthorize to check every {seconds}s. One check won’t resume monitoring.")
+                                } else {
+                                    format!("已暂停。重新授权后每 {seconds} 秒查询一次。单次查询不会恢复监控。")
+                                }
+                            } else if row.monitoring {
                                 if en {
                                     format!("On. Every {seconds}s, {kind} until revoked.")
                                 } else {
@@ -567,7 +646,7 @@ impl Form {
                             } else {
                                 format!("未开启。授权后每 {seconds} 秒{kind}，直至撤销。")
                             };
-                            u.label(RichText::new(text).size(13.).color(SUB));
+                            u.add(Label::new(RichText::new(text).size(13.).color(SUB)).wrap());
                         });
                     }
                 } else if !busy {
@@ -642,7 +721,6 @@ impl Form {
 mod tests {
     use super::*;
     use crate::connections::Entry;
-    use agentmochi_core::model::Account;
     fn runtime(provider: Provider) -> Form {
         let mut form = Form::default();
         form.report.interval = 180;
@@ -662,6 +740,7 @@ mod tests {
             target: None,
             bridge: None,
             monitoring: false,
+            paused: false,
             runtime_path: None,
         });
         form.choose(Some(1));
@@ -861,6 +940,54 @@ mod tests {
     }
 
     #[test]
+    fn recovery_screens_keep_the_key_private_and_clear_it_on_account_switch() {
+        let mut draft = Draft::new(
+            SettingsForm::from_parts(&Settings::default(), &Preferences::default(), 180),
+            "",
+        );
+        draft.page = 5;
+        let mut surface = agentmochi_ui::surface::Surface::default();
+        for (p, language, label, editing) in [
+            (Provider::Kimi, Language::ZhCn, "paused-kimi", false),
+            (Provider::Kimi, Language::EnUs, "paused-kimi-en", false),
+            (Provider::Openrouter, Language::ZhCn, "replace-key", true),
+            (
+                Provider::Siliconflow,
+                Language::ZhCn,
+                "local-siliconflow",
+                false,
+            ),
+            (Provider::Cursor, Language::EnUs, "local-cursor-en", false),
+        ] {
+            let mut form = runtime(p);
+            let row = &mut form.report.entries[0];
+            row.target = match p {
+                Provider::Kimi => Some("https://api.moonshot.cn/v1/users/me/balance".into()),
+                Provider::Openrouter => Some("https://openrouter.ai/api/v1/key".into()),
+                _ => None,
+            };
+            row.monitoring = p.uses_api_key();
+            row.paused = row.monitoring;
+            form.report.interval = 180;
+            if editing {
+                form.replacement = Some(Zeroizing::new("dummy-only".to_owned()));
+            }
+            draft.connections = form;
+            draft.form.language = language;
+            for _ in 0..2 {
+                surface.frame(824, 574, 1., |u| {
+                    background(u);
+                    assert!(draft.draw(u).is_none())
+                });
+            }
+            save_settings_frame(&surface, label, 824, 574);
+            assert_eq!(draft.connections.replacement.is_some(), editing);
+            draft.connections.choose(None);
+            assert!(draft.connections.replacement.is_none());
+        }
+    }
+
+    #[test]
     fn connection_form_screens() {
         let mut draft = Draft::new(
             SettingsForm::from_parts(&Settings::default(), &Preferences::default(), 180),
@@ -884,6 +1011,7 @@ mod tests {
                 target: (p == Provider::Deepseek)
                     .then(|| "https://api.deepseek.com/user/balance".into()),
                 monitoring: false,
+                paused: false,
                 runtime_path: None,
                 bridge: (p == Provider::ClaudeCode).then(|| "{}".into()),
             });

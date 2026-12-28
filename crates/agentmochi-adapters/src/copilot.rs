@@ -36,6 +36,11 @@ impl CopilotQuotaLimit {
     /// 缓存与历史读取时再次校验字段范围。
     pub fn valid(&self) -> bool {
         valid_quota_type(&self.quota_type)
+            && (self.unlimited
+                || self.entitlement_requests.is_some()
+                || self.used_requests.is_some()
+                || self.remaining_percentage.is_some())
+            && (self.entitlement_requests != Some(-1) || self.unlimited)
             && self.entitlement_requests.is_none_or(|value| value >= -1)
             && self.used_requests.is_none_or(|value| value >= 0)
             && self
@@ -89,14 +94,7 @@ pub fn parse_copilot_quota(value: &Value) -> Result<CopilotQuotaReport, BalanceE
             .or_else(|| entry.get("reset_date"))
             .and_then(Value::as_str)
             .and_then(parse_iso8601_unix);
-        let has_quota = unlimited
-            || entitlement_requests.is_some()
-            || used_requests.is_some()
-            || remaining_percentage.is_some();
-        if !has_quota {
-            continue;
-        }
-        snapshots.push(CopilotQuotaLimit {
+        let snapshot = CopilotQuotaLimit {
             kind: CopilotMetricKind::CopilotQuota,
             quota_type: quota_type.clone(),
             entitlement_requests,
@@ -104,7 +102,10 @@ pub fn parse_copilot_quota(value: &Value) -> Result<CopilotQuotaReport, BalanceE
             remaining_percentage,
             reset_at_unix,
             unlimited,
-        });
+        };
+        if snapshot.valid() {
+            snapshots.push(snapshot);
+        }
     }
     if snapshots.is_empty() {
         return Err(BalanceError::NoUsableData);
@@ -200,6 +201,7 @@ pub fn parse_iso8601_unix(raw: &str) -> Option<i64> {
         (time, offset)
     };
     let (clock, fraction) = match time.split_once('.') {
+        Some((_, "")) => return None,
         Some((clock, fraction)) => (clock, fraction),
         None => (time, ""),
     };
@@ -338,6 +340,9 @@ mod tests {
             .unwrap();
         assert_eq!(chat.entitlement_requests, Some(-1));
         assert!(chat.unlimited);
+        let mut inconsistent = chat.clone();
+        inconsistent.unlimited = false;
+        assert!(!inconsistent.valid());
         // 带时区的 RFC 3339 换算为 UTC。
         assert_eq!(chat.reset_at_unix, Some(1_798_732_800));
 
@@ -360,6 +365,10 @@ mod tests {
         assert_eq!(partial.used_requests, Some(3));
         assert_eq!(partial.remaining_percentage, None);
         assert!(!partial.unlimited);
+        let mut empty = partial.clone();
+        empty.used_requests = None;
+        empty.reset_at_unix = Some(1_798_761_600);
+        assert!(!empty.valid());
 
         // 只有空对象或无效键时返回无可用数据，不补零。
         assert_eq!(
@@ -395,6 +404,8 @@ mod tests {
             Some(1_798_779_600)
         );
         assert_eq!(parse_iso8601_unix("2027-01-01T24:00:00Z"), None);
+        assert_eq!(parse_iso8601_unix("2027-01-01T00:00:00.Z"), None);
+        assert_eq!(parse_iso8601_unix("2027-01-01T00:00:00.+08:00"), None);
         assert_eq!(parse_iso8601_unix("2027-01-01T00:00:00"), None);
         assert_eq!(parse_iso8601_unix("see https://evil.example"), None);
     }

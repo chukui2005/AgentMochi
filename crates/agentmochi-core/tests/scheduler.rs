@@ -79,6 +79,49 @@ fn auth_failure_pauses_until_reauth_refreshes_generation() {
 }
 
 #[test]
+fn paused_account_stays_idle_across_one_off_results_and_refresh_changes() {
+    let mut schedule = AccountSchedule::new(1, 180, 100);
+    schedule.record(100, AttemptOutcome::AuthFailure, 0);
+    for (time, outcome) in [
+        (110, AttemptOutcome::NetworkFailure),
+        (120, AttemptOutcome::OtherFailure),
+        (130, AttemptOutcome::Success),
+    ] {
+        schedule.record(time, outcome, 0);
+        assert_eq!(schedule.last_attempt_unix, Some(time));
+        assert_eq!(schedule.last_outcome, Some(outcome));
+        assert!(schedule.paused_until_reauth);
+        assert_eq!(schedule.next_attempt_unix, None);
+    }
+    schedule.set_refresh_seconds(60);
+    assert_eq!(schedule.last_success_unix, Some(130));
+    assert_eq!(schedule.next_attempt_unix, None);
+    schedule.record_retry_later(140);
+    assert_eq!(schedule.next_attempt_unix, None);
+    schedule.authorize(2, 150);
+    assert!(schedule.is_due(150));
+}
+
+#[test]
+fn paused_rate_limit_without_retry_after_keeps_backoff_across_reauth() {
+    let mut schedule = AccountSchedule::new(1, 180, 100);
+    schedule.record(100, AttemptOutcome::AuthFailure, 0);
+    schedule.record(
+        110,
+        AttemptOutcome::RateLimited {
+            retry_after_seconds: None,
+        },
+        0,
+    );
+    assert_eq!(schedule.manual_rate_limit_wait(110), Some(360));
+    assert_eq!(schedule.wait_seconds(110), None);
+    assert!(!schedule.is_due(470));
+    schedule.authorize(2, 200);
+    assert_eq!(schedule.wait_seconds(469), Some(1));
+    assert!(schedule.is_due(470));
+}
+
+#[test]
 fn reauth_does_not_bypass_rate_limit_and_manual_only_checks_rate_limit() {
     let mut schedule = AccountSchedule::new(1, 180, 1_000);
     schedule.record(

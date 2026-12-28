@@ -1163,7 +1163,14 @@ fn execute_refresh(
         now,
         coordination::now_ns(),
     );
-    refresh_notice(dispatched.id, report.status)
+    let mut notice = refresh_notice(dispatched.id, report.status);
+    if matches!(report.status, "error" | "needs_auth")
+        && let Some(reason) = report.reason
+    {
+        notice.push('。');
+        notice.push_str(reason);
+    }
+    notice
 }
 
 fn refresh_notice(account_id: u64, status: &str) -> String {

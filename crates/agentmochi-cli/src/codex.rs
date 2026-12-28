@@ -667,6 +667,16 @@ pub fn run_codex_quota(
             let now_unix = now();
             let expires = now_unix.saturating_add(i64::from(refresh_seconds).saturating_mul(2));
             let CodexQuotaReport { windows, credits } = report;
+            // The one-shot check must meet the same freshness rule as monitoring.
+            // Add-on credits cannot make an expired subscription window current.
+            if !windows.is_empty()
+                && !windows.iter().any(|w| {
+                    w.remaining_percent().is_some()
+                        && w.reset_at_unix.is_none_or(|reset| reset > now_unix)
+                })
+            {
+                return Err(CodexError::NoUsableData.into());
+            }
             let details = windows.into_iter().map(QuotaDetail::new).collect();
             Ok(QuotaOutput::new(
                 Provider::Codex,

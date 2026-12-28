@@ -5,7 +5,7 @@
 //! 授权与配置在提交前于监控短锁下复核，旧代次结果不写回任何数据。
 
 use agentmochi_adapters::{
-    BalanceError, Scope, Transport,
+    BalanceError, Scope, Transport, TransportError,
     endpoint::{BalanceTarget, GLM_QUOTA_URL, endpoint},
     fetch_balance, fetch_glm_quota,
 };
@@ -107,6 +107,9 @@ pub struct KeyQueryOutcome {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum KeyIssue {
     Credential,
+    Forbidden,
+    Rejected,
+    Timeout,
     Limited,
     Network,
     NoReading,
@@ -114,8 +117,12 @@ pub(crate) enum KeyIssue {
 
 fn key_issue(error: &BalanceError) -> Option<KeyIssue> {
     Some(match error {
-        BalanceError::InvalidSecret | BalanceError::Unauthorized | BalanceError::Forbidden => {
-            KeyIssue::Credential
+        BalanceError::InvalidSecret | BalanceError::Unauthorized => KeyIssue::Credential,
+        BalanceError::Forbidden => KeyIssue::Forbidden,
+        BalanceError::BusinessFailure { .. } => KeyIssue::Rejected,
+        BalanceError::Transport(TransportError::Timeout) => KeyIssue::Timeout,
+        BalanceError::Transport(TransportError::InvalidBody | TransportError::ResponseTooLarge) => {
+            KeyIssue::NoReading
         }
         BalanceError::RateLimited { .. } => KeyIssue::Limited,
         BalanceError::Transport(_) => KeyIssue::Network,

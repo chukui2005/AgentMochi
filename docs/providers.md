@@ -2,46 +2,58 @@
 
 [文档目录](README.md) · [官网与开源实现对照](provider-research.md) · [原始简报 §4.1](agentmochi-requirements.md)
 
-截至 [v0.0.24 Beta](reviews/v0.0.24.md)，9 家中有 7 家具备查询或样本读取路径。Codex 和 DeepSeek 均已完成真实接入与官方接口数据核对。实测范围限于本轮可用的账号。操作步骤见[连接服务](getting-started.zh-CN.md#连接服务)。
+## v0.0.29 核验结论
 
-[中转站](releases/v0.0.17.md)单独记录，[导入日报](releases/v0.0.19.md)也不计入服务对账。覆盖预览版至少需要 7 家实测通过，稳定版需要 9 家实测通过并满足[联合验收要求](acceptance.md)。
+2026-12-28 复核。**九家中有七家可以查询或读取本地样本，只有两家完成过真实账号对账。** 两份对账记录来自 [v0.0.24](reviews/v0.0.24.md)。本轮对照官方说明、代码和[离线回归](reviews/v0.0.29.md)，未追加任何真实账号请求。操作见[连接服务](getting-started.zh-CN.md#连接服务)。
 
-| 服务 | 用户要看到的主指标 | 待核对的数据与异常样例 | 状态 |
-|---|---|---|---|
-| Claude Code | 短周期、周剩余与重置时间 | statusLine 的 used_percentage 为已用比例，首次响应前与窗口缺失分别测试 | 待验证 |
-| Codex | 各窗口剩余，积分单列 | 核对实际返回的窗口时长、重置时间、已用和剩余比例，分别比对积分。自动刷新前后检查登录归属 | 实测通过，限当前登录返回的窗口 |
-| Cursor | 套餐剩余，按需消费另列 | 团队 Admin API 不能证明个人剩余，需核验个人来源 | 来源待确认（已记录阻塞） |
-| GitHub Copilot | 账号权益剩余及周期 | 已接入官方 SDK account.getQuota；区分剩余比例、无限量、字段缺失与零次；待真实账号对账 | 待验证（离线实现完成） |
-| DeepSeek | 各币种可用总额 | 按币种核对总额、充值金、赠金及 API 可用性，避免重复相加 | 实测通过，限本次返回的单一币种 |
-| Kimi（Moonshot） | API 可用余额 | 区分现金、代金券与可用余额，不能套用 Kimi Code 订阅窗口 | 待验证 |
-| 智谱 GLM | Coding Plan 剩余或 API 余额 | 先测个人版官方插件，确认百分比方向、计量单位和重置周期 | 待验证 |
-| SiliconFlow 中国站 | 账户可用总额 | [旧接口已停服](provider-research.md)，2026-12-18 复核仍无公开替代接口；控制台跳转不算通过 | 接入受阻（明确不可用） |
-| OpenRouter | 账户余额与单 Key 限额分列 | 仅有 Key 数据时明确标记作用范围，无限额不能当作余额无限 | 待验证 |
+| 服务与来源 | 本版本能读什么 | 授权与失败处理 | 证据 |
+| --- | --- | --- | --- |
+| [Codex](https://developers.openai.com/codex/app-server/) | 本机 app-server 的 `account/rateLimits/read`，窗口与积分分列 | 用 ChatGPT 登录，核对 codex.exe 与账号。登录或程序变化先停止监控再授权，只有过期窗口时等待新读数 | 实测，限当时返回的单窗口与积分 |
+| [DeepSeek](https://api-docs.deepseek.com/zh-cn/api/get-user-balance/) | `/user/balance` 按币种取总额，单列 API 可用性 | 保存 API Key。若缺总额请重试，赠金、充值金不再累加。不能从单一币种推断全部耗尽 | 实测，限当时返回的单一币种 |
+| [Claude Code](https://code.claude.com/docs/en/statusline) | 用户主动转发状态栏的 5 小时、7 天样本，已用比例换算剩余 | 按账号合并桥接配置。无样本或样本过期时检查状态栏，等待下一次事件，重复读取不延长有效期 | 离线验证 |
+| [GitHub Copilot](https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/usage-and-billing) | SDK `account.getQuota` 返回的请求数、比例或无限量 | 登录后核对 copilot-runtime.exe。空快照检查套餐和运行时版本，不把缺失当成零次 | 离线验证 |
+| [Kimi](https://platform.kimi.com/docs/api/balance) | 国内站 `api.moonshot.cn` 返回的可用余额，已含代金券 | 使用国内站 API Key。拒绝授权时先检查站点。缺少 available_balance 时不以现金或代金券代替 | 离线验证，未覆盖 Kimi Code 订阅 |
+| [智谱 GLM](https://docs.bigmodel.cn/cn/coding-plan/extension/usage-query-plugin) | 中国站个人 Coding Plan，通过[用量插件对应接口](https://github.com/zai-org/zai-coding-plugins/blob/0446d0bb0bc537d97d3ab3664c4b8b9c4a0e1254/plugins/glm-plan-usage/skills/usage-query-skill/scripts/query-usage.mjs#L38-L155)读取 | 使用对应套餐密钥。业务拒绝时检查套餐和权限。百分比方向及周期待对账，暂不推算剩余 | 离线验证 |
+| [OpenRouter](https://openrouter.ai/docs/api/reference/limits) | 默认 `/key` 仅取当前密钥限额和用量。未设上限时丢弃占位剩余值 | 保存 API Key。[账户点数](https://openrouter.ai/docs/api/api-reference/credits/get-remaining-credits)须通过 CLI 单独授权，组织账号需相应权限。403 先查权限，不切换查询范围 | 离线验证 |
+| [Cursor](https://cursor.com/docs/account/teams/admin-api) | 仅本地记录。团队成员支出不足以确定个人配额 | 不索取密钥，不启动查询。等待可核验的个人剩余来源 | 接入受阻 |
+| [SiliconFlow 中国站](https://docs.siliconflow.cn/docs/release-notes/overview?release=api-service-adjustment-userinfo-endpoint-deprecation) | 仅本地记录。旧 `/user/info` 已停用 | 不索取密钥，不请求旧地址。尚未确认公开替代接口 | 接入受阻 |
 
-## v0.0.24 来源复核
+### 暂停后如何恢复
+
+在「设置 → 连接与授权」中，密钥服务遇到 401 后暂停，授权记录保留。点「更新密钥」替换同一账号的密钥，保存本身只写本机。可先「授权查询一次」，核对成功后再点「重新授权」。监控正常运行时需先撤销授权才能换密钥。限流时请等到重试时间，重新授权不会跳过等待。详情与托盘刷新只提示错误类别。
+
+### 发布门槛评估
+
+[中转站](releases/v0.0.17.md)、[导入日报](releases/v0.0.19.md)和仅本地账号均不计入实测。现有 **2/9** 距覆盖预览的 7 家还差 5 家，距稳定版的 9 家还差 7 家。即使五家离线路径全部实测通过，仍需解决两家来源并通过[联合验收](acceptance.md)才能发稳定版。维持原门槛，本地开发 Beta 单独记录。
+
+## 历史记录
+
+下文保留当时的版本范围和证据状态，当前进度以上表为准。
+
+### v0.0.24 来源复核
 
 - Cursor 的[团队管理接口](https://cursor.com/docs/account/teams/admin-api)可用于团队用量统计，不能据此推算个人订阅的剩余额度。当前保留本地账号记录。
 - SiliconFlow 中国站已公布[个人信息接口停用安排](https://docs.siliconflow.cn/docs/release-notes/overview?release=api-service-adjustment-userinfo-endpoint-deprecation)。未确认新的余额读取途径，继续停用旧接口。
 - 以上两项仅核对公开文档，未调用实际账号或会话。
 
-## 0.0.5 实现记录
+### 0.0.5 实现记录
 
 智谱 GLM 仅接入中国站个人版 Coding Plan，依据[官方插件与脚本](provider-research.md#智谱-glm)。[命令说明](cli.md) · [离线审查](reviews/v0.0.5.md)
 
 实测阻塞原因是缺少已授权套餐账号与同期对照读数。对账时记录插件版本、时区和套餐，分别比对 TOKENS_LIMIT 与 TIME_LIMIT。对照同周期两次用量，确定百分比方向，再检查窗口单位、重置时间与工具调用次数。核验前不推算剩余百分比或折成现金，不计入九家实测。
 
-## 0.0.4 实现记录
+### 0.0.4 实现记录
 
 [使用说明](quota.md) · [离线审查](reviews/v0.0.4.md)。两家均缺少经授权的实际套餐与同期官方读数，暂不计入实测。下一步分别记录以下证据。
 
 - Claude Code 在首次响应前、首次返回、跨重置点时的双窗口数据。按同一时区换算 Unix 秒，对照状态栏，检查停止更新后是否过期。
 - Codex 记录客户端版本、登录方式与当前账号是否匹配。逐桶核对时长、剩余比例、重置点及积分。切换账号后重新确认归属，禁止沿用上次映射。
 
-## 0.0.3 实现记录
+### 0.0.3 实现记录
 
 DeepSeek、Kimi 和 OpenRouter 已通过[离线实现验收](reviews/v0.0.3.md)。未使用授权真实账号，三家待按下列步骤对账。该版本其余六家尚未接入。
 
-## 0.0.11 实现与核验记录（2026-12-18）
+### 0.0.11 实现与核验记录（2026-12-18）
 
 | 任务 | 服务 | 已实现范围 | 证据与测试 | 阻塞 / 下一步 |
 | --- | --- | --- | --- | --- |

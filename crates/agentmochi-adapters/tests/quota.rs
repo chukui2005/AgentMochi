@@ -1,6 +1,8 @@
 //! 额度解析集成测试：复用 core QuotaWindow，离线虚构数据。
 
-use agentmochi_adapters::{CreditsState, parse_claude_limits, parse_codex_rate_limits};
+use agentmochi_adapters::{
+    CreditsState, QuotaParseError, parse_claude_limits, parse_codex_rate_limits,
+};
 use agentmochi_core::model::QuotaWindow;
 
 #[test]
@@ -22,6 +24,43 @@ fn remaining_uses_core_window_and_never_zero_fills_unknown() {
         ..known
     };
     assert_eq!(out_of_range.remaining_percent(), None);
+}
+
+#[test]
+fn codex_metadata_is_not_a_reading_but_explicit_zero_and_unlimited_are() {
+    for snapshot in [
+        serde_json::json!({"primary": {"usedPercent": "bad", "windowDurationMins": 300}}),
+        serde_json::json!({"secondary": {"resetsAt": 1800000000}, "credits": {}}),
+        serde_json::json!({"credits": {"hasCredits": true, "balance": null}}),
+    ] {
+        assert_eq!(
+            parse_codex_rate_limits(&serde_json::json!({"rateLimits": snapshot})),
+            Err(QuotaParseError::NoUsableData)
+        );
+    }
+    for snapshot in [
+        serde_json::json!({"primary": {"usedPercent": 0}}),
+        serde_json::json!({"credits": {"balance": "0"}}),
+        serde_json::json!({"credits": {"unlimited": true}}),
+    ] {
+        assert!(parse_codex_rate_limits(&serde_json::json!({"rateLimits": snapshot})).is_ok());
+    }
+}
+
+#[test]
+fn invalid_reset_units_do_not_discard_valid_usage_or_create_far_future_windows() {
+    let claude = parse_claude_limits(
+        r#"{"rate_limits":{"five_hour":{"used_percentage":100,"resets_at":1800003600000}}}"#,
+    );
+    let codex = parse_codex_rate_limits(&serde_json::json!({
+        "rateLimits": {"primary": {"usedPercent": 100, "resetsAt": "1800003600000"}}
+    }))
+    .unwrap();
+    for windows in [claude.windows, codex.windows] {
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].reset_at_unix, None);
+        assert_eq!(windows[0].remaining_percent(), Some(0.into()));
+    }
 }
 
 #[test]

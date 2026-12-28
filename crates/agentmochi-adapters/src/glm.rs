@@ -5,7 +5,8 @@
 //! 当前与总次数。不同周期的同类条目各自独立保留，不合并。
 //! 未知值保持 `None`，单个字段损坏不影响其余有效字段。
 
-use crate::error::BalanceError;
+use crate::{error::BalanceError, parse::check_api_error};
+use agentmochi_core::model::Provider;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -56,6 +57,7 @@ pub fn parse_glm(body: &str) -> Result<GlmQuotaReport, BalanceError> {
     if let Some(code) = business_failure(object) {
         return Err(BalanceError::BusinessFailure { code });
     }
+    check_api_error(&root, Provider::Glm)?;
     let data = object
         .get("data")
         .and_then(Value::as_object)

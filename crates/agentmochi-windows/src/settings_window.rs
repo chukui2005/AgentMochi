@@ -551,6 +551,7 @@ impl SettingsWindow {
     pub fn recall(&self, page: crate::settings_host::Page) {
         use crate::settings_host::Page;
         self.state.borrow_mut().query.clear();
+        self.state.borrow_mut().connections.clear_key();
         match page {
             Page::Add => self.state.borrow_mut().page = 4,
             Page::General => {}
@@ -615,6 +616,7 @@ impl SettingsWindow {
         let mut draft = self.state.borrow_mut();
         draft.saved_privacy = enabled;
         if enabled {
+            draft.connections.clear_key();
             draft.account.clear_key();
             draft.relays.clear();
         }
@@ -702,6 +704,7 @@ impl Content for Draft {
             true
         } else {
             self.account.clear_key();
+            self.connections.clear_key();
             self.relays.clear();
             self.page = 3;
             false
@@ -710,6 +713,7 @@ impl Content for Draft {
     fn closing(&mut self) {
         self.sprites.cancel();
         self.updates.cancel();
+        self.connections.clear_key();
         self.account.clear_key()
     }
     const CLASS: &'static str = "AgentMochiSettings";
@@ -793,6 +797,7 @@ impl Content for Draft {
                     }
                     self.account.clear_key();
                     if self.page == 5 {
+                        self.connections.clear_key();
                         self.sprites.hide_offer();
                     }
                     if self.page == 6 {

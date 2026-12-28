@@ -14,6 +14,48 @@ pub(super) const SERVICES: [(Provider, &str); 9] = [
     (Provider::Siliconflow, "SiliconFlow"),
 ];
 
+pub(super) fn access_note(provider: Provider, en: bool) -> &'static str {
+    let (zh, eng) = match provider {
+        Provider::Deepseek => (
+            "使用 DeepSeek API Key 按币种查询账户可用余额。",
+            "Check your balance by currency with a DeepSeek API key.",
+        ),
+        Provider::Kimi => (
+            "使用 Kimi 国内站 API Key 查询可用余额，含代金券。",
+            "Use a Kimi China API key to check the available balance, including vouchers.",
+        ),
+        Provider::Glm => (
+            "使用智谱中国站个人 Coding Plan 密钥查询套餐额度。",
+            "Check your personal GLM Coding Plan quota with a Zhipu China key.",
+        ),
+        Provider::Openrouter => (
+            "查询当前 API Key 的限额和用量。未设限时只显示用量。",
+            "Check this API key’s limit and usage. Keys without a limit show usage only.",
+        ),
+        Provider::ClaudeCode => (
+            "配置 Claude Code 状态栏后，仅读取它发来的 5 小时和 7 天额度样本。",
+            "Set up the Claude Code status line to read its local 5-hour and 7-day samples.",
+        ),
+        Provider::Codex => (
+            "请先用 ChatGPT 登录 Codex，再选择本机 codex.exe 查询额度和积分。",
+            "Sign in to Codex with ChatGPT, then choose codex.exe to check limits and credits.",
+        ),
+        Provider::GithubCopilot => (
+            "请先登录 GitHub Copilot，再选择本机 copilot-runtime.exe 查询高级请求额度。",
+            "Sign in to GitHub Copilot, then choose copilot-runtime.exe to check premium requests.",
+        ),
+        Provider::Cursor => (
+            "仅限本地记录。Cursor 团队支出无法换算为个人剩余额度。",
+            "Local entry only. Cursor team spending cannot show personal quota remaining.",
+        ),
+        Provider::Siliconflow => (
+            "仅限本地记录。SiliconFlow 中国站原余额接口已停用。",
+            "Local entry only. SiliconFlow China retired its balance endpoint.",
+        ),
+    };
+    if en { eng } else { zh }
+}
+
 #[derive(Default)]
 pub(super) struct Form {
     pub creator: Option<crate::AccountCreator>,
@@ -79,7 +121,7 @@ impl Form {
                 });
             });
             field(u, tr("账号名称", "Account name"), &mut self.alias, 216.);
-            if self.service < 4 {
+            if SERVICES[self.service].0.uses_api_key() {
                 u.horizontal(|u| {
                     u.set_height(ROW);
                     u.label("API Key");
@@ -95,42 +137,30 @@ impl Form {
                 });
             }
         });
-        let note = match SERVICES[self.service].0 {
-            Provider::ClaudeCode => tr(
-                "仅创建本地账号。需先配置 Claude Code 状态栏桥接，才能在详情中读取额度。",
-                "Local account only. Configure the Claude Code status line bridge before refreshing.",
-            ),
-            Provider::Deepseek => tr(
-                "Windows 会在本机加密保存 API Key。下一步可查询一次余额，或授权定时查询。",
-                "Windows encrypts the API key on this PC. Next, check your balance once or allow regular checks.",
-            ),
-            Provider::Codex => tr(
-                "请先在 Codex 中使用 ChatGPT 登录。下一步核对 codex.exe 和登录账号，再选择查询一次或开启监控。",
-                "Sign in to Codex with ChatGPT. Next, verify codex.exe and the sign-in before checking once or enabling monitoring.",
-            ),
-            Provider::GithubCopilot => tr(
-                "添加后在「连接与授权」核对本机程序和登录账号，选择自动监控或手动查询。",
-                "In Connections, verify the program and sign-in, then choose monitoring or a manual check.",
-            ),
-            Provider::Cursor | Provider::Siliconflow => tr(
-                "仅创建本地账号。当前没有可用的个人余额查询接口。",
-                "Local account only. Personal balance queries are currently unavailable.",
-            ),
-            _ => tr(
-                "Windows 会在本机加密保存 API Key。查询前需要你确认。",
-                "Windows encrypts the key on this PC. Confirm each manual query.",
-            ),
-        };
-        u.label(RichText::new(note).size(14.).color(SUB));
-        u.add_space(8.);
-        u.label(
-            RichText::new(tr(
-                "添加账号不会开启后台监控。",
-                "Background monitoring stays off.",
-            ))
-            .size(14.)
-            .color(SUB),
+        let provider = SERVICES[self.service].0;
+        u.add(
+            Label::new(
+                RichText::new(access_note(provider, en))
+                    .size(14.)
+                    .color(SUB),
+            )
+            .wrap(),
         );
+        if !provider.local_only() {
+            u.add_space(6.);
+            let note = if provider.uses_api_key() {
+                tr(
+                    "Windows 在本机加密保存密钥。添加后不会自动查询。",
+                    "Windows encrypts the key locally. Adding it does not start a query.",
+                )
+            } else {
+                tr(
+                    "添加账号不会开启后台监控。",
+                    "Background monitoring stays off.",
+                )
+            };
+            u.add(Label::new(RichText::new(note).size(14.).color(SUB)).wrap());
+        }
     }
     pub fn draw(&mut self, ui: &mut Ui, en: bool) -> Option<Command> {
         let tr = |zh, eng| if en { eng } else { zh };
@@ -164,14 +194,20 @@ impl Form {
             }
         }
         if let Some(id) = self.added {
+            let provider = SERVICES[self.service].0;
+            let local = provider.local_only();
             let mut action = None;
             header(
                 ui,
                 tr("账号已添加", "Account added"),
-                tr(
-                    "账号保存在本机。可在「连接与授权」管理监控。",
-                    "Saved on this PC. Manage monitoring in Connections.",
-                ),
+                if local {
+                    tr("账号仅保存在本机。", "Saved on this PC only.")
+                } else {
+                    tr(
+                        "账号保存在本机。可在「连接与授权」管理监控。",
+                        "Saved on this PC. Manage monitoring in Connections.",
+                    )
+                },
             );
             body(ui, ("added", id), |u| {
                 group(u, |u| {
@@ -193,10 +229,14 @@ impl Form {
                             u.label(
                                 RichText::new(format!(
                                     "#{id}    {}",
-                                    tr(
-                                        "添加账号不会自动查询。",
-                                        "Adding an account does not start a query."
-                                    )
+                                    if local {
+                                        access_note(provider, en)
+                                    } else {
+                                        tr(
+                                            "添加账号不会自动查询。",
+                                            "Adding an account does not start a query.",
+                                        )
+                                    }
                                 ))
                                 .color(SUB),
                             );
@@ -205,10 +245,17 @@ impl Form {
                 });
             });
             footer(ui, |u| {
-                if primary(u, tr("连接与授权", "Connections")).clicked() {
+                if !local && primary(u, tr("连接与授权", "Connections")).clicked() {
                     action = Some(Command::Connect(id));
                 }
-                if u.button(tr("账号详情", "Account details")).clicked() {
+                let details = tr("账号详情", "Account details");
+                if (if local {
+                    primary(u, details)
+                } else {
+                    u.button(details)
+                })
+                .clicked()
+                {
                     action = Some(Command::Details(id));
                 }
                 if u.button(tr("继续添加", "Add another")).clicked() {
@@ -245,7 +292,7 @@ impl Form {
                         "Enter a name of 1–64 characters.",
                     )
                     .into()
-                } else if self.service < 4
+                } else if SERVICES[self.service].0.uses_api_key()
                     && (key.is_empty() || key.chars().any(char::is_whitespace))
                 {
                     self.message = tr(

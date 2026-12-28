@@ -7,6 +7,7 @@ pub type Connector = Arc<dyn Fn(Job) -> Result<Report, State> + Send + Sync>;
 pub enum Job {
     Inspect,
     Test(Account, String),
+    SaveKey(Account, zeroize::Zeroizing<String>),
     Enable(Account, u32),
     EnableRuntime(Account, u32, String),
     RefreshRuntime(Account, String),
@@ -16,6 +17,8 @@ pub enum Job {
 pub struct Entry {
     pub account: Account,
     pub monitoring: bool,
+    /// A matching authorization still exists but authentication failed.
+    pub paused: bool,
     /// The approved executable for this account, never a PATH suggestion.
     pub runtime_path: Option<String>,
     pub target: Option<String>,
@@ -44,6 +47,9 @@ pub enum State {
     RuntimeChanged,
     Unsupported,
     Auth,
+    Forbidden,
+    Rejected,
+    KeySaved,
     Waiting,
     Expired,
     Limited,
@@ -80,6 +86,18 @@ impl State {
             Self::Auth => (
                 "请检查密钥或在原应用中登录后重试。",
                 "Check your key or sign in to the original app.",
+            ),
+            Self::Forbidden => (
+                "权限不足，请检查密钥的查询权限。",
+                "Access denied. Check the key’s permissions.",
+            ),
+            Self::Rejected => (
+                "服务拒绝了查询，请检查账号和套餐状态。",
+                "Request rejected. Check the account and plan.",
+            ),
+            Self::KeySaved => (
+                "已在本机加密保存，尚未查询。",
+                "Key saved locally. No query sent.",
             ),
             Self::Waiting => (
                 "尚未收到额度，请检查状态栏桥接。",

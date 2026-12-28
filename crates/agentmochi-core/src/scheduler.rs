@@ -97,9 +97,7 @@ impl AccountSchedule {
     pub fn authorize(&mut self, generation: u64, now: i64) {
         self.generation = generation;
         self.paused_until_reauth = false;
-        let rate_limited = matches!(self.last_outcome, Some(AttemptOutcome::RateLimited { .. }))
-            && self.next_attempt_unix.is_some_and(|next| next > now);
-        if !rate_limited {
+        if self.manual_rate_limit_wait(now).is_none() {
             self.failures = 0;
             self.next_attempt_unix = Some(now);
             self.last_outcome = None;
@@ -113,7 +111,8 @@ impl AccountSchedule {
             return;
         }
         self.refresh_seconds = next;
-        if matches!(self.last_outcome, Some(AttemptOutcome::Success))
+        if !self.paused_until_reauth
+            && matches!(self.last_outcome, Some(AttemptOutcome::Success))
             && let Some(last_success) = self.last_success_unix
         {
             self.next_attempt_unix = Some(last_success.saturating_add(i64::from(next)));
@@ -129,46 +128,33 @@ impl AccountSchedule {
     }
 
     /// 记录一次尝试结果并计算下一次允许时间。`jitter` 由调用方注入，范围由本函数约束。
+    /// 单次查询不能解除认证暂停。暂停期间只保留 429 截止时间，供手动查询和重新授权检查。
     pub fn record(&mut self, now: i64, outcome: AttemptOutcome, jitter: u64) {
         self.last_attempt_unix = Some(now);
         self.last_outcome = Some(outcome);
-        match outcome {
-            AttemptOutcome::Success => {
-                self.failures = 0;
-                self.paused_until_reauth = false;
-                self.last_success_unix = Some(now);
-                self.next_attempt_unix = Some(now.saturating_add(i64::from(self.refresh_seconds)));
-            }
+        if outcome == AttemptOutcome::Success {
+            self.failures = 0;
+            self.last_success_unix = Some(now);
+        } else {
+            self.failures = self.failures.saturating_add(1).min(MAX_FAILURES);
+        }
+        if outcome == AttemptOutcome::AuthFailure {
+            self.paused_until_reauth = true;
+        }
+        if self.paused_until_reauth && !matches!(outcome, AttemptOutcome::RateLimited { .. }) {
+            self.next_attempt_unix = None;
+            return;
+        }
+        let delay = match outcome {
+            AttemptOutcome::Success => i64::from(self.refresh_seconds),
             AttemptOutcome::RateLimited {
                 retry_after_seconds: Some(seconds),
-            } => {
-                self.failures = self.failures.saturating_add(1).min(MAX_FAILURES);
-                self.paused_until_reauth = false;
-                let delay = i64::try_from(seconds)
-                    .unwrap_or(MAX_RATE_LIMIT_SECONDS)
-                    .clamp(0, MAX_RATE_LIMIT_SECONDS);
-                self.next_attempt_unix = Some(now.saturating_add(delay));
-            }
-            AttemptOutcome::RateLimited {
-                retry_after_seconds: None,
-            } => {
-                self.failures = self.failures.saturating_add(1).min(MAX_FAILURES);
-                self.paused_until_reauth = false;
-                let delay = backoff_delay(self.refresh_seconds, self.failures, jitter);
-                self.next_attempt_unix = Some(now.saturating_add(delay));
-            }
-            AttemptOutcome::NetworkFailure | AttemptOutcome::OtherFailure => {
-                self.failures = self.failures.saturating_add(1).min(MAX_FAILURES);
-                self.paused_until_reauth = false;
-                let delay = backoff_delay(self.refresh_seconds, self.failures, jitter);
-                self.next_attempt_unix = Some(now.saturating_add(delay));
-            }
-            AttemptOutcome::AuthFailure => {
-                self.failures = self.failures.saturating_add(1).min(MAX_FAILURES);
-                self.paused_until_reauth = true;
-                self.next_attempt_unix = None;
-            }
-        }
+            } => i64::try_from(seconds)
+                .unwrap_or(MAX_RATE_LIMIT_SECONDS)
+                .clamp(0, MAX_RATE_LIMIT_SECONDS),
+            _ => backoff_delay(self.refresh_seconds, self.failures, jitter),
+        };
+        self.next_attempt_unix = Some(now.saturating_add(delay));
     }
 
     /// 手动刷新只受尚未到期的 429 等待限制；普通成功间隔与退避不阻止手动操作。
@@ -186,7 +172,8 @@ impl AccountSchedule {
     pub fn record_retry_later(&mut self, now: i64) {
         self.last_attempt_unix = Some(now);
         self.last_outcome = Some(AttemptOutcome::OtherFailure);
-        self.next_attempt_unix = Some(now.saturating_add(i64::from(self.refresh_seconds)));
+        self.next_attempt_unix = (!self.paused_until_reauth)
+            .then(|| now.saturating_add(i64::from(self.refresh_seconds)));
     }
 }
 

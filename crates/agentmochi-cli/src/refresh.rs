@@ -18,7 +18,7 @@ use crate::{
     codex::{CodexConnectionFactory, run_codex_quota},
     coordination,
     copilot::{CopilotRuntimeFactory, SdkCopilotRuntime},
-    query::{KeyQueryContext, QueryAuthorization, query_key_account},
+    query::{KeyQueryContext, KeyQueryOutcome, QueryAuthorization, query_key_account},
     quota::QuotaError,
     records,
     report::{
@@ -233,9 +233,16 @@ pub(crate) fn refresh_validated_account(
             let Some(transport) = transport else {
                 return (entry(account, "error", false, None, Vec::new()), true);
             };
-            refresh_key_service(
+            let outcome = refresh_key_service(
                 root, store, config, account, transport, confirm, now, arrived_ns,
-            )
+            );
+            // Only the interactive panel receives this fixed, transient explanation.
+            // Do not include the response body or change the command's JSON output.
+            let reason = outcome
+                .issue
+                .as_ref()
+                .map(|_| crate::connections::key_state(&outcome).label(false));
+            key_report(account, outcome, reason)
         }
         Provider::Codex | Provider::Cursor | Provider::GithubCopilot | Provider::Siliconflow => {
             let report = entry(account, "unsupported", false, None, Vec::new())
@@ -306,9 +313,10 @@ fn refresh_account(
             }
         },
         Provider::Deepseek | Provider::Kimi | Provider::Openrouter | Provider::Glm => {
-            refresh_key_service(
+            let outcome = refresh_key_service(
                 root, store, config, account, transport, confirm, now, arrived_ns,
-            )
+            );
+            key_report(account, outcome, None)
         }
         Provider::Cursor | Provider::Siliconflow => {
             eprintln!(
@@ -444,8 +452,8 @@ fn refresh_key_service(
     confirm: &dyn Fn(&Account) -> bool,
     now: &dyn Fn() -> i64,
     arrived_ns: u64,
-) -> (AccountReport, bool) {
-    let outcome = query_key_account(KeyQueryContext {
+) -> KeyQueryOutcome {
+    query_key_account(KeyQueryContext {
         root,
         store,
         config,
@@ -454,7 +462,14 @@ fn refresh_key_service(
         authorization: QueryAuthorization::Manual(confirm),
         now,
         arrived_ns,
-    });
+    })
+}
+
+fn key_report(
+    account: &Account,
+    outcome: KeyQueryOutcome,
+    reason: Option<&'static str>,
+) -> (AccountReport, bool) {
     let result = outcome.result;
     (
         entry(
@@ -463,7 +478,8 @@ fn refresh_key_service(
             result.stale,
             result.last_success_unix,
             result.metrics,
-        ),
+        )
+        .with_reason(reason),
         outcome.failed,
     )
 }
