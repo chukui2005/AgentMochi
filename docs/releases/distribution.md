@@ -21,6 +21,8 @@ v0.0.20 首次提供安装器。v0.0.16–19 的 ZIP 没有安装回退记录。
 3. 选择安装包或便携包，文件先写入临时文件。长度和 SHA-256 通过后才保留到 `%LOCALAPPDATA%\AgentMochi\updates`。取消、断流或内容不符会终止本次下载。已存在的同名文件不被覆盖。若同名文件损坏，请先移到其他位置。
 4. 点「打开目录」，退出托盘后自行安装。自动检查不会自动下载、安装或重启。安装器在替换前后分别核验版本，目标被占用时中止，替换失败尝试恢复原程序。
 
+若提示无法连接 GitHub，可先从[正式发布页](https://github.com/chukui2005/AgentMochi/releases/latest)下载安装文件。共享网络的 GitHub 匿名 API [请求限额](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)耗尽时，请等限额重置后再检查更新。无需向应用提供 GitHub 令牌。
+
 也可用已有的可信版本在 PowerShell 中单独操作。第三行只读取本地目录，正式版需要 `stable.json`、`stable.sig` 及对应的两个安装文件。旧 Beta 使用同一发布页的 `update.json` 和 `update.sig`。第二行中的版本要与第一行返回的版本一致。
 
 ```powershell
@@ -61,6 +63,6 @@ v0.0.20 首次提供安装器。v0.0.16–19 的 ZIP 没有安装回退记录。
 
 Use the installer for a per-user Start menu entry or unzip the portable edition to a new folder. Both use the same profile. Turn off the old copy's sign-in option before changing paths. Exit the tray app before installing. An installed upgrade keeps one prior executable. **Restore previous version** is available after upgrading an installed copy. Uninstall leaves your data intact.
 
-In **Settings → Updates**, check manually or opt in to daily checks. A pinned Ed25519 key verifies versioned metadata before a user-requested download. Files are checked for size and SHA-256, then placed in `%LOCALAPPDATA%\AgentMochi\updates`. Open the folder and install manually. The three CLI examples check, download a specific verified ZIP and verify both packages offline with an already trusted binary. Use `installer` instead of `portable` for Setup.
+In **Settings → Updates**, check manually or opt in to daily checks. If the shared network has reached the GitHub API limit, use the [release page](https://github.com/chukui2005/AgentMochi/releases/latest) or wait for the limit to reset. A pinned Ed25519 key verifies versioned metadata before a user-requested download. Files are checked for size and SHA-256, then placed in `%LOCALAPPDATA%\AgentMochi\updates`. Open the folder and install manually. The three CLI examples check, download a specific verified ZIP and verify both packages offline with an already trusted binary. Use `installer` instead of `portable` for Setup.
 
 The release includes local WinGet manifests. They are validated separately and have not been submitted to the public catalog. No Authenticode certificate. The v0.0.20 installation tests used separate directories and redirected shortcuts and registry entries. The v0.0.21 checks covered automated tests, package contents and release metadata. Download the optional animations in [Settings → Sprites](../getting-started.md#try-a-sprite). Stable clients check GitHub Latest and verify stable.json with stable.sig. Older Beta clients can use update.json and update.sig for the same packages. Live comparisons cover Codex and DeepSeek only. Clean Windows and mixed-DPI setups remain untested.
