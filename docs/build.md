@@ -2,7 +2,11 @@
 
 [文档目录](README.md) · [用户安装与校验](releases/distribution.md) · [打包说明](../packaging/README.md)
 
-## Build the public edition
+## Windows x64 发行构建
+
+v0.0.27 起，打包前从仓库根目录运行 `pwsh -NoProfile -File packaging/Build-WindowsRelease.ps1`。该入口要求 Python 3.11+，使用显式 MSVC 目标、静态运行库和 PE 检查。默认输出为 `target/x86_64-pc-windows-msvc/release/agentmochi.exe`。详见[打包与隔离验收](../packaging/README.md)。
+
+## Local development build
 
 On Windows x64, install the stable Rust MSVC toolchain, Visual Studio C++ Build Tools and the Windows SDK. Run these commands in PowerShell from the repository root. Default builds embed all nine provider icons. The optional `text-marks` feature selects initials for custom builds. The build requires no account or external sprite files.
 

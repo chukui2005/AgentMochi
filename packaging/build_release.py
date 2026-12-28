@@ -11,6 +11,7 @@ import zipfile
 
 import yaml
 import sign_release
+from check_windows_compat import check_binary
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = tomllib.loads((ROOT / 'Cargo.toml').read_text('utf8'))['workspace']['package']['version']
@@ -130,6 +131,7 @@ def build(args):
     compiler = args.makensis.resolve(strict=True)
     icon = args.icon.resolve(strict=True)
     binary = (args.binary or folder / 'agentmochi.exe').resolve(strict=True)
+    check_binary(binary)
     if run(binary, '--version').strip() != f'AgentMochi {VERSION}'.encode():
         raise ValueError('Executable version does not match the workspace')
     verify_provider_icons(binary)

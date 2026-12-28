@@ -11,18 +11,35 @@ python -m pip install -r packaging/requirements.txt
 cargo fmt --all -- --check
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
-$env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/user" + [char]31 + "--remap-path-prefix=$($PWD.Path)=/src"
-cargo build --locked --workspace --release
-$icon = Get-ChildItem 'target/release/build/agentmochi-cli-*/out/mochi.ico' |
+python -B -m unittest discover -s packaging -p 'test_windows_compat.py'
+$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
+pwsh -NoProfile -File packaging/Build-WindowsRelease.ps1 -TargetDir $target
+if ($LASTEXITCODE) { throw 'Windows release build failed' }
+$release = Join-Path $target 'x86_64-pc-windows-msvc/release'
+$icon = Get-ChildItem "$release/build/agentmochi-cli-*/out/mochi.ico" |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
 $nsis = (Get-Command makensis.exe).Source
-$binary = 'target/release/agentmochi.exe'
-$previous = 'target/releases/v0.0.23/agentmochi.exe'
-$folder = 'target/releases/v0.0.24'
+$binary = Join-Path $release 'agentmochi.exe'
+$previous = 'target/qa/v0.0.26/agentmochi.exe'
+$folder = 'target/releases/v0.0.27'
 python -B packaging/build_release.py --folder $folder --binary $binary --makensis $nsis --icon $icon --qa --baseline $previous
 ```
 
-如设置了 `CARGO_TARGET_DIR`，请相应调整示例路径。从可信的上一版便携包解压旧程序到 $previous。v0.0.22 起，公开包采用默认构建。打包前检查九张图标及 --icon-license 输出，拒绝 text-marks 纯文字版。不要把本机的用户配置、密钥、授权记录、外部自定义皮肤或未核准资产放进发布目录。图标和 EXE 版本资源由 Rust 构建脚本生成。
+示例中先将可信 v0.0.26 便携 ZIP 解压到 `target/qa/v0.0.26`。发行目录使用空目录。普通 `cargo build --release` 仍可用于开发。发行构建脚本对 `x86_64-pc-windows-msvc` 显式启用 `+crt-static`，构建之后与打包之前均检查架构、应用清单、直接和延迟导入。检查只针对 Rust 主程序。`check_windows_compat.py` 仅用 Python 标准库，遇到未识别的 DLL 应先核实来源。预检不能证明所有系统 API 或运行时加载均可用。
+
+v0.0.22 起，公开包采用默认图标。打包前检查九张图标及 `--icon-license` 输出，拒绝 text-marks 纯文字版。不要把用户配置、密钥、授权记录、自定义皮肤或未核准资产放进发布目录。
+
+## 隔离验收
+
+`--qa` 编译故障副本以验证错误恢复。以下命令另用本地留存的可信历史发行包验证实际版本往返。仅提供本机拥有的历史版本路径即可。不要并发执行安装验收，所有安装器共享同一个互斥锁。
+
+```powershell
+python -B packaging/smoke_upgrades.py $folder target/releases/v0.0.26 target/releases/v0.0.24 target/releases/v0.0.20
+python -B packaging/smoke_registration.py --work $target --makensis $nsis --icon $icon --baseline $previous --binary $binary
+pwsh -NoProfile -File packaging/Test-CleanWindows.ps1 -Releases target/releases
+```
+
+前两项会运行指定的可信程序，使用临时配置。末项默认只做本地校验，详见 [Windows 11 干净来宾验收](clean-windows.md)。无签名的本地候选包只有安装器、便携 ZIP、WinGet ZIP 和 SHA256SUMS。对照摘要可检查文件完整性，不能替代来源验证。
 
 ## 可选动画成品
 
@@ -41,7 +58,6 @@ v0.0.21 的发布者在打包命令中增加 `--sign --sprite-packs <已批准�
 
 ```powershell
 python -B packaging/check_artifacts.py --folder $folder --trusted $binary --previous $previous
-python -B packaging/smoke_registration.py --work $folder --makensis $nsis --icon $icon --baseline $previous --binary $binary
 ```
 
 ## 范围与发布

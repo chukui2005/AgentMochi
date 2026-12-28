@@ -80,6 +80,10 @@ Var SetupLock
 
 !macro CheckFree file label
     ; Do not attempt to stop a process. A write handle also detects mapped executables.
+    ; Never follow a redirected product file, or begin a swap with a read-only file.
+    System::Call 'kernel32::GetFileAttributesW(w "${file}") i.r5'
+    IntOp $5 $5 & 0x411 ; FILE_ATTRIBUTE_REPARSE_POINT | DIRECTORY | READONLY
+    StrCmp $5 0 0 ${label}
     ; A just-exited process can still have its image mapped. Recheck for
     ; at most one second, without sharing, forcing release, or bypassing a lock.
     StrCpy $R8 10
@@ -99,6 +103,77 @@ Var SetupLock
         IntOp $R8 $R8 - 1
         Sleep 100
     ${Loop}
+!macroend
+
+; Verify the installed version without executing a file from the destination.
+; The owner marker identifies the directory. Version resources distinguish
+; another program substituted for one of the two managed executable names.
+!macro CheckImage file version label
+    ${GetFileVersion} "${file}" $0
+    StrCmp $0 "${version}.0" 0 ${label}
+    System::Call 'version::GetFileVersionInfoSizeW(w "${file}", p 0) i.r1'
+    ${If} $1 <= 0
+    ${OrIf} $1 > 1048576
+        Goto ${label}
+    ${EndIf}
+    System::Alloc $1
+    Pop $2
+    StrCmp $2 0 ${label}
+    StrCpy $0 ""
+    System::Call 'version::GetFileVersionInfoW(w "${file}", i 0, i r1, p r2) i.r3'
+    ${If} $3 != 0
+        System::Call 'version::VerQueryValueW(p r2, w "\StringFileInfo\040904b0\ProductName", *p .r4, *i .r5) i.r3'
+        ${If} $3 != 0
+        ${AndIf} $5 == 11
+            System::Call '*$4(&w11 .r0)'
+        ${EndIf}
+    ${EndIf}
+    System::Free $2
+    StrCmpS $0 "AgentMochi" 0 ${label}
+!macroend
+
+; A process can reopen the file after the preflight. Never silently report
+; success while a product file remains. Only retry the exact managed path.
+!macro RemoveProductFile file label
+    StrCpy $R8 10
+    ${Do}
+        System::Call 'kernel32::DeleteFileW(w "${file}") i.r6 ?e'
+        Pop $R9
+        ${If} $6 != 0
+        ${OrIf} $R9 == 2 ; ERROR_FILE_NOT_FOUND
+            ${ExitDo}
+        ${EndIf}
+        StrCmp $R8 0 ${label}
+        IntOp $R8 $R8 - 1
+        Sleep 100
+    ${Loop}
+!macroend
+
+; Never take over or remove another entry just because the folder matches.
+!macro CheckRegistration label
+    ReadRegStr $0 HKCU "${ARP}" "InstallLocation"
+    StrCmp $0 "$INSTDIR" 0 ${label}
+    ReadRegStr $0 HKCU "${ARP}" "DisplayName"
+    StrCmpS $0 "AgentMochi" 0 ${label}
+    ReadRegStr $0 HKCU "${ARP}" "Publisher"
+    StrCmpS $0 "chukui2005" 0 ${label}
+    ReadRegStr $0 HKCU "${ARP}" "UninstallString"
+    StrCmp $0 '"$INSTDIR\${UN}"' 0 ${label}
+    ReadRegStr $0 HKCU "${ARP}" "QuietUninstallString"
+    StrCmp $0 '"$INSTDIR\${UN}" /S' 0 ${label}
+!macroend
+
+!macro Unregister
+    DeleteRegValue HKCU "${ARP}" "DisplayName"
+    DeleteRegValue HKCU "${ARP}" "DisplayVersion"
+    DeleteRegValue HKCU "${ARP}" "Publisher"
+    DeleteRegValue HKCU "${ARP}" "InstallLocation"
+    DeleteRegValue HKCU "${ARP}" "DisplayIcon"
+    DeleteRegValue HKCU "${ARP}" "UninstallString"
+    DeleteRegValue HKCU "${ARP}" "QuietUninstallString"
+    DeleteRegValue HKCU "${ARP}" "NoModify"
+    DeleteRegValue HKCU "${ARP}" "NoRepair"
+    DeleteRegKey /ifempty HKCU "${ARP}"
 !macroend
 
 !macro MoveIfPresent from to
@@ -192,12 +267,21 @@ Section "AgentMochi"
     StrCpy $Before ""
     StrCpy $Backup ""
     StrCpy $Restore ""
+    ; The directory page can change the path after .onInit.
+    ReadRegStr $0 HKCU "${ARP}" "InstallLocation"
     ${If} $Mode == "user"
-        ReadRegStr $0 HKCU "${ARP}" "InstallLocation"
         ${If} $0 != ""
-        ${AndIf} $0 != $INSTDIR
-            Goto occupied
+            !insertmacro CheckRegistration occupied
+            IfFileExists "$INSTDIR\${STATE}" 0 occupied
+        ${Else}
+            ; A fresh setup has no ownership of pre-existing menu items.
+            IfFileExists "$SMPROGRAMS\AgentMochi\AgentMochi.lnk" occupied
+            IfFileExists "$SMPROGRAMS\AgentMochi\Restore previous version.lnk" occupied
+            IfFileExists "$SMPROGRAMS\AgentMochi\还原上一版.lnk" occupied
         ${EndIf}
+    ${Else}
+        StrCmp "$INSTDIR" "$LOCALAPPDATA\Programs\AgentMochi" occupied
+        StrCmp "$0" "$INSTDIR" occupied
     ${EndIf}
     IfFileExists "$INSTDIR\.mochi-new.exe" occupied
     IfFileExists "$INSTDIR\.mochi-old.exe" occupied
@@ -212,6 +296,7 @@ Section "AgentMochi"
     IfFileExists "$INSTDIR\${OLD}" occupied
     Goto prepare
     existing:
+        !insertmacro CheckFree "$INSTDIR\${STATE}" occupied
         ReadINIStr $0 "$INSTDIR\${STATE}" "Install" "Id"
         StrCmp $0 "${OWNER}" 0 occupied
         ReadINIStr $0 "$INSTDIR\${STATE}" "Install" "Mode"
@@ -222,9 +307,11 @@ Section "AgentMochi"
         ${VersionCompare} "$Before" "${VERSION}" $0
         StrCmp $0 1 occupied
         !insertmacro CheckFree "$INSTDIR\${APP}" occupied
+        !insertmacro CheckImage "$INSTDIR\${APP}" "$Before" occupied
         !insertmacro CheckFree "$INSTDIR\${UN}" occupied
         ${If} $Backup != ""
             !insertmacro CheckFree "$INSTDIR\${OLD}" occupied
+            !insertmacro CheckImage "$INSTDIR\${OLD}" "$Backup" occupied
         ${Else}
             IfFileExists "$INSTDIR\${OLD}" occupied
         ${EndIf}
@@ -292,7 +379,7 @@ Section "AgentMochi"
                 !insertmacro MoveIfPresent "${OLD}" ".mochi-old.exe"
             ${EndIf}
         ${Else}
-            DeleteRegKey HKCU "${ARP}"
+            !insertmacro Unregister
             Delete "$SMPROGRAMS\AgentMochi\AgentMochi.lnk"
             RMDir "$SMPROGRAMS\AgentMochi"
         ${EndIf}
@@ -327,20 +414,21 @@ Function un.onInit
     !insertmacro TakeLock
     SetShellVarContext current
     SetRegView 64
+    !insertmacro CheckFree "$INSTDIR\${STATE}" blocked
     ReadINIStr $0 "$INSTDIR\${STATE}" "Install" "Id"
     StrCmp $0 "${OWNER}" 0 blocked
     ReadINIStr $Mode "$INSTDIR\${STATE}" "Install" "Mode"
     ${If} $Mode == "user"
+        !insertmacro CheckRegistration blocked
+    ${ElseIf} $Mode == "local"
         ReadRegStr $0 HKCU "${ARP}" "InstallLocation"
-        StrCmp $0 "$INSTDIR" 0 blocked
-    ${ElseIf} $Mode != "local"
+        StrCmp $0 "$INSTDIR" blocked
+    ${Else}
         Goto blocked
     ${EndIf}
-    !insertmacro CheckFree "$INSTDIR\${APP}" blocked
+    ReadINIStr $Before "$INSTDIR\${STATE}" "Install" "Version"
+    StrCmp $Before "" blocked
     ReadINIStr $Backup "$INSTDIR\${STATE}" "Install" "Previous"
-    ${If} $Backup != ""
-        !insertmacro CheckFree "$INSTDIR\${OLD}" blocked
-    ${EndIf}
     ${GetParameters} $Params
     ClearErrors
     ${GetOptions} "$Params" "/ROLLBACK" $0
@@ -362,6 +450,28 @@ FunctionEnd
 Section "Uninstall"
     SetShellVarContext current
     SetRegView 64
+    ; Check immediately before changing files, after any confirmation dialog.
+    ${If} $Mode == "user"
+        !insertmacro CheckRegistration occupied
+    ${EndIf}
+    !insertmacro CheckFree "$INSTDIR\${STATE}" occupied
+    ${If} ${FileExists} "$INSTDIR\${APP}"
+        !insertmacro CheckFree "$INSTDIR\${APP}" occupied
+        !insertmacro CheckImage "$INSTDIR\${APP}" "$Before" occupied
+    ${ElseIf} $Restore == "1"
+        Goto occupied
+    ${EndIf}
+    ${If} $Backup != ""
+        IfFileExists "$INSTDIR\${OLD}" 0 unknown_backup
+        !insertmacro CheckFree "$INSTDIR\${OLD}" occupied
+        !insertmacro CheckImage "$INSTDIR\${OLD}" "$Backup" unknown_backup
+        Goto backup_checked
+        unknown_backup:
+            ; Missing or foreign files cannot be restored, replaced or deleted.
+            StrCmp $Restore "1" occupied
+            StrCpy $Backup ""
+        backup_checked:
+    ${EndIf}
     ${If} $Restore == "1"
         IfFileExists "$INSTDIR\.mochi-old.exe" failed
         IfFileExists "$INSTDIR\.mochi-old.ini" failed
@@ -381,27 +491,32 @@ Section "Uninstall"
             IfErrors revert_previous
             !insertmacro ClearBack
         ${EndIf}
-        Delete "$INSTDIR\.mochi-old.exe"
-        Delete "$INSTDIR\.mochi-old.ini"
+        !insertmacro RemoveProductFile "$INSTDIR\.mochi-old.exe" failed
+        !insertmacro RemoveProductFile "$INSTDIR\.mochi-old.ini" failed
     ${Else}
         ; Keep application data, external artwork, and unrelated files.
-        ClearErrors
-        Delete "$INSTDIR\${APP}"
-        IfErrors failed
-        ${If} $Backup != ""
-            Delete "$INSTDIR\${OLD}"
+        ; _?= runs in-place. A normal uninstall runs from a temporary copy.
+        ${If} $EXEPATH != "$INSTDIR\${UN}"
+            !insertmacro CheckFree "$INSTDIR\${UN}" occupied
         ${EndIf}
+        ClearErrors
+        !insertmacro RemoveProductFile "$INSTDIR\${APP}" failed
+        ${If} $Backup != ""
+            !insertmacro RemoveProductFile "$INSTDIR\${OLD}" failed
+        ${EndIf}
+        ${If} $EXEPATH != "$INSTDIR\${UN}"
+            !insertmacro RemoveProductFile "$INSTDIR\${UN}" failed
+        ${EndIf}
+        !insertmacro RemoveProductFile "$INSTDIR\${STATE}" failed
         ${If} $Mode == "user"
             ReadRegStr $0 HKCU "${RUN}" "AgentMochi"
             StrCmpS $0 '"$INSTDIR\${APP}" tray' 0 +2
             DeleteRegValue HKCU "${RUN}" "AgentMochi"
-            DeleteRegKey HKCU "${ARP}"
+            !insertmacro Unregister
             Delete "$SMPROGRAMS\AgentMochi\AgentMochi.lnk"
             !insertmacro ClearBack
             RMDir "$SMPROGRAMS\AgentMochi"
         ${EndIf}
-        Delete "$INSTDIR\${STATE}"
-        Delete "$INSTDIR\${UN}"
         SetOutPath "$TEMP"
         RMDir "$INSTDIR"
     ${EndIf}
@@ -416,5 +531,7 @@ Section "Uninstall"
         Rename "$INSTDIR\.mochi-old.ini" "$INSTDIR\${STATE}"
     failed:
         !insertmacro Fail 32 Failed
+    occupied:
+        !insertmacro Fail 31 Occupied
     completed:
 SectionEnd
