@@ -11,9 +11,9 @@
 <p align="center"><a href="README.md">English</a> | 简体中文</p>
 
 <p align="center">
-  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64-setup.exe"><strong>Windows x64 安装版</strong></a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64.zip">便携 ZIP</a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.0">v0.1.0 正式版</a>
+  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.1/AgentMochi-v0.1.1-windows-x64-setup.exe"><strong>Windows x64 安装版</strong></a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.1/AgentMochi-v0.1.1-windows-x64.zip">便携 ZIP</a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.1">v0.1.1 正式版</a>
   · <a href="docs/getting-started.zh-CN.md">使用指南</a>
 </p>
 
@@ -33,12 +33,13 @@
 ## 用量球怎么看？
 
 - **任务栏**　中心图标代表当前服务，外环越短，剩余额度越少。以 Claude Code 为例，上半环看 5 小时额度，下半环看 7 天额度。
-- **精灵提醒**　额度不足时，精灵在屏幕右下角打个哈欠，5 秒后自动消失。平时不占桌面。
+- **多家用量**　在[设置 → 任务栏](docs/releases/taskbar-v0.1.1.png)勾选常用厂商。可以把 Codex 额度和 DeepSeek 余额并排放在任务栏，也可以每 10 秒轮换一家。
+- **精灵提醒**　额度不足时，精灵在屏幕右下角打个哈欠，5 秒后自动消失。同一条预警不会再弹出 Windows 横幅。
 - **仪表盘**　单击用量球，切换查看不同账号。打开「重置时间线」，就能按本地时间看到未来 24 小时内哪个账号先恢复额度。
 
 ## 下载与安装
 
-适用于 Windows x64，本版在 Windows 11 上验证。下载[安装版](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64-setup.exe)，安装后从开始菜单打开。也可以下载[便携版](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64.zip)，解压后双击 `agentmochi.exe`。升级前先退出旧版托盘程序。
+适用于 Windows x64，本版在 Windows 11 上验证。下载[安装版](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.1/AgentMochi-v0.1.1-windows-x64-setup.exe)，安装后从开始菜单打开。也可以下载[便携版](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.1/AgentMochi-v0.1.1-windows-x64.zip)，解压后双击 `agentmochi.exe`。升级前先退出旧版托盘程序。
 
 从 Beta 升级可以在「设置 → 更新」检查更新。正式版只提示稳定更新。
 
