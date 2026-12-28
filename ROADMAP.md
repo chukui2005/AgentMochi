@@ -1,6 +1,6 @@
 # AgentMochi 版本路线图
 
-[当前公开版本 v0.0.24 Beta](https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.24) 支持 Windows x64。用量环默认显示服务图标。八套高清精灵可按需安装。使用方法见[上手指南](docs/getting-started.zh-CN.md)。
+[v0.1.0 正式版](https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.0) 支持 Windows x64。用量环默认显示服务图标。八套高清精灵可按需安装。使用方法见[上手指南](docs/getting-started.zh-CN.md)。
 
 下表按交付顺序列出各版本。完成状态见 [OpenSpec 任务表](openspec/changes/add-agentmochi-windows-mvp/tasks.md)、[服务核验表](docs/providers.md)和[联合验收记录](docs/acceptance.md)。任务编号按功能分组。早期设计保留在[产品评审稿](docs/product-review.md)。
 

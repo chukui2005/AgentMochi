@@ -11,9 +11,9 @@
 <p align="center"><a href="README.md">English</a> | 简体中文</p>
 
 <p align="center">
-  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.24/AgentMochi-v0.0.24-windows-x64-setup.exe"><strong>Windows x64 安装版</strong></a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.24/AgentMochi-v0.0.24-windows-x64.zip">便携 ZIP</a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.24">v0.0.24 Beta</a>
+  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64-setup.exe"><strong>Windows x64 安装版</strong></a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64.zip">便携 ZIP</a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.0">v0.1.0 正式版</a>
   · <a href="docs/getting-started.zh-CN.md">使用指南</a>
 </p>
 
@@ -38,9 +38,11 @@
 
 ## 下载与安装
 
-支持 Windows 10 和 11 的 x64 版本。下载[安装版](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.24/AgentMochi-v0.0.24-windows-x64-setup.exe)，安装后从开始菜单打开。也可以下载[便携版](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.24/AgentMochi-v0.0.24-windows-x64.zip)，解压后双击 `agentmochi.exe`。升级前先退出旧版托盘程序。
+适用于 Windows x64，本版在 Windows 11 上验证。下载[安装版](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64-setup.exe)，安装后从开始菜单打开。也可以下载[便携版](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64.zip)，解压后双击 `agentmochi.exe`。升级前先退出旧版托盘程序。
 
-程序尚未签名，Windows 可能提示「未知发布者」，可按[校验步骤](docs/getting-started.zh-CN.md#校验下载文件)核对下载文件。
+从 Beta 升级可以在「设置 → 更新」检查更新。正式版只提示稳定更新。
+
+安装文件没有 Windows 发布者证书，可能提示「未知发布者」。可按[校验步骤](docs/getting-started.zh-CN.md#校验下载文件)核对下载文件。
 
 ## 连接账号
 
@@ -55,6 +57,8 @@
 | Kimi（月之暗面） | API 余额 | 添加账号时填写 API Key |
 | 智谱 GLM | 中国站个人版 Coding Plan 用量 | 添加账号时填写 API Key |
 | OpenRouter | 单个密钥的限额 | 添加账号时填写 API Key |
+
+Codex 和 DeepSeek 已用真实账号核对。表中其他服务只做过离线验证，具体读数可能因套餐而异。Cursor 与硅基流动中国站目前只能在本机整理账号。[查看各服务的接入限制](docs/getting-started.zh-CN.md#连接服务)
 
 ### 让 Codex 或 Copilot 自动刷新
 

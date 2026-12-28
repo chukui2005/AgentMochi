@@ -11,9 +11,9 @@
 <p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.24/AgentMochi-v0.0.24-windows-x64-setup.exe"><strong>Windows x64 installer</strong></a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.0.24/AgentMochi-v0.0.24-windows-x64.zip">Portable ZIP</a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.0.24">v0.0.24 Beta</a>
+  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64-setup.exe"><strong>Windows x64 installer</strong></a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64.zip">Portable ZIP</a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.0">v0.1.0 Stable</a>
   · <a href="docs/getting-started.md">User guide</a>
 </p>
 
@@ -38,9 +38,11 @@
 
 ## Download and install
 
-For Windows 10 or 11 on x64, run the [installer](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.24/AgentMochi-v0.0.24-windows-x64-setup.exe) and open AgentMochi from Start. For the [portable version](https://github.com/chukui2005/AgentMochi/releases/download/v0.0.24/AgentMochi-v0.0.24-windows-x64.zip), extract the ZIP and double-click `agentmochi.exe`. Quit the old tray app before upgrading.
+On Windows x64, run the [installer](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64-setup.exe) and open AgentMochi from Start. For the [portable version](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.0/AgentMochi-v0.1.0-windows-x64.zip), extract the ZIP and double-click `agentmochi.exe`. Quit the old tray app before upgrading.
 
-The app is unsigned, so Windows may show an “Unknown publisher” warning. [Verify your download](docs/getting-started.md#verify-a-download).
+Upgrading from the Beta? Open **Settings → Updates**. This release was tested on Windows 11 and only offers stable updates.
+
+Windows may show an “Unknown publisher” warning because the installer and app have no Authenticode certificate. [Verify your download](docs/getting-started.md#verify-a-download).
 
 If the app opens in Chinese, go to **设置 → 通用**, choose **English** and save.
 
@@ -57,6 +59,8 @@ Choose a service and name it in **Settings → Add account**. Saving a Codex or 
 | Kimi (Moonshot AI) | API balance | Enter your API key when adding the account |
 | Zhipu GLM | Personal Coding Plan usage in China | Enter your API key when adding the account |
 | OpenRouter | Limit on an individual key | Enter your API key when adding the account |
+
+Codex and DeepSeek have been checked with live accounts. The other services in the table have been tested with offline samples. Cursor and SiliconFlow China support local records only. [See connection details](docs/getting-started.md#connect-a-service).
 
 ### Monitor Codex or Copilot automatically
 
