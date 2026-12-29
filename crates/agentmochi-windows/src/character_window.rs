@@ -619,7 +619,7 @@ impl CharacterWindow {
         self.shared.state.borrow().current_alert().is_some()
     }
 
-    fn blocked(&self) -> bool {
+    fn record_if_blocked(&self) -> bool {
         if !blocked() {
             return false;
         }
@@ -627,8 +627,8 @@ impl CharacterWindow {
         true
     }
 
-    pub(crate) fn take_suppression(&self) -> Option<Instant> {
-        self.shared.suppressed.take()
+    pub(crate) fn last_suppression(&self) -> Option<Instant> {
+        self.shared.suppressed.get()
     }
 
     /// A new status supersedes even a text card when sprites are disabled.
@@ -638,7 +638,7 @@ impl CharacterWindow {
         let Some(old) = st.alert_for(next.provider, next.account_id) else {
             return false;
         };
-        if (old.kind, old.level) == (next.kind, next.level) {
+        if old.same_trigger(next) {
             return true;
         }
         drop(st);
@@ -760,7 +760,7 @@ impl CharacterWindow {
     }
 
     fn publish(&self, event: Presentation, mut state: CharState) -> bool {
-        if self.shared.closed.get() || self.blocked() {
+        if self.shared.closed.get() || self.record_if_blocked() {
             self.hide();
             return false;
         }
@@ -774,7 +774,8 @@ impl CharacterWindow {
         *self.shared.state.borrow_mut() = state;
         // Loading a pack and drawing the first frame can span a change of
         // foreground window. Never expose a previous frame on a failed draw.
-        let ready = self.ensure_placed(&event) && self.render_current() && !self.blocked();
+        let ready =
+            self.ensure_placed(&event) && self.render_current() && !self.record_if_blocked();
         if !self.shared.state.borrow().is_current(&event) {
             return false;
         }
@@ -1040,7 +1041,7 @@ impl CharState {
 }
 
 fn handle_timer(window: &CharacterWindow) {
-    let suppressed = window.blocked();
+    let suppressed = window.record_if_blocked();
     let action = {
         let mut st = window.shared.state.borrow_mut();
         let elapsed = st.started.elapsed().as_millis();
@@ -1192,7 +1193,9 @@ unsafe extern "system" fn wnd_proc(
         {
             let current = shared.state.borrow().event.clone();
             if let Some(event) = current
-                && (window.blocked() || !window.ensure_placed(&event) || !window.render_current())
+                && (window.record_if_blocked()
+                    || !window.ensure_placed(&event)
+                    || !window.render_current())
             {
                 window.hide();
             }
@@ -1247,12 +1250,8 @@ mod tests {
     use crate::character::load_character;
     use agentmochi_core::alerts::EventKind;
 
-    fn sample(account_id: u64, kind: EventKind) -> UiEvent {
-        UiEvent::sample(account_id, kind)
-    }
-
     fn presentation(account_id: u64, kind: EventKind) -> Rc<Presentation> {
-        let event = sample(account_id, kind);
+        let event = UiEvent::sample(account_id, kind);
         Rc::new(Presentation {
             visual: Visual::Sprite {
                 state: CharacterState::from_event(kind),
@@ -1267,15 +1266,15 @@ mod tests {
     fn weaker_alerts_cannot_displace_a_more_urgent_account() {
         use EventKind::*;
         let mut st = CharState::idle();
-        assert!(!st.can_play(&sample(1, Error)));
-        assert!(!st.can_play(&sample(1, Recovered)));
+        assert!(!st.can_play(&UiEvent::sample(1, Error)));
+        assert!(!st.can_play(&UiEvent::sample(1, Recovered)));
         st.event = Some(presentation(1, Sleepy));
-        assert!(st.can_play(&sample(2, Panic)));
-        assert!(st.can_play(&sample(2, Wilted)));
+        assert!(st.can_play(&UiEvent::sample(2, Panic)));
+        assert!(st.can_play(&UiEvent::sample(2, Wilted)));
         st.event = Some(presentation(1, Wilted));
-        assert!(!st.can_play(&sample(2, Sleepy)));
-        assert!(!st.can_play(&sample(2, Panic)));
-        assert!(st.can_play(&sample(2, Wilted)));
+        assert!(!st.can_play(&UiEvent::sample(2, Sleepy)));
+        assert!(!st.can_play(&UiEvent::sample(2, Panic)));
+        assert!(st.can_play(&UiEvent::sample(2, Wilted)));
     }
 
     #[test]
@@ -1410,7 +1409,7 @@ mod tests {
                 assert!(!window.playing());
             }
         }
-        let event = sample(8, EventKind::Recovered);
+        let event = UiEvent::sample(8, EventKind::Recovered);
         let settings = agentmochi_core::settings::AlertSettings::default();
         assert!(window.notify(event.clone(), 2, position));
         assert!(!window.preview(sample_preview(position)));
@@ -1438,17 +1437,31 @@ mod tests {
         let start = window.shared.state.borrow().started;
         assert!(window.reconcile_event(&event));
         assert_eq!(window.shared.state.borrow().started, start);
-        assert!(!window.reconcile_event(&sample(9, EventKind::Wilted)));
+        assert!(!window.reconcile_event(&UiEvent::sample(9, EventKind::Wilted)));
         assert!(window.playing());
-        assert!(!window.reconcile_event(&sample(8, EventKind::Wilted)));
+        assert!(!window.reconcile_event(&UiEvent::sample(8, EventKind::Wilted)));
         assert!(!window.playing());
+        let warning = UiEvent::sample(8, EventKind::Sleepy);
+        for next in [
+            UiEvent {
+                metric_key: "weekly".into(),
+                ..warning.clone()
+            },
+            UiEvent {
+                period_key: "next".into(),
+                ..warning.clone()
+            },
+        ] {
+            assert!(window.notify(warning.clone(), 0, position));
+            assert!(!window.reconcile_event(&next));
+            assert!(!window.playing());
+        }
         assert!(window.notify(event.clone(), 0, position));
         TEST_SUPPRESSION.set(Some(true));
         handle_timer(&window);
         assert!(!window.playing());
         TEST_SUPPRESSION.set(Some(false));
-        assert!(window.take_suppression().is_some());
-        assert!(window.take_suppression().is_none());
+        assert!(window.last_suppression().is_some());
         assert!(window.notify(event, 0, position));
         let start = window.shared.state.borrow().started;
         let mut msg = MSG::default();
@@ -1479,19 +1492,25 @@ mod tests {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
         let window = CharacterWindow::create(null_mut(), Rc::new(RefCell::new(vec![]))).unwrap();
-        let event = sample(1, EventKind::Recovered);
+        let event = UiEvent::sample(1, EventKind::Recovered);
         assert!(!window.reconcile_event(&event));
         assert_eq!(unsafe { IsWindowVisible(window.hwnd) }, 0);
         if std::env::var_os("MOCHI_ISOLATED_DESKTOP").is_some() {
             let was_blocked = blocked();
             eprintln!("OS suppression on inactive desktop: {was_blocked}");
             if was_blocked {
-                window.play(sample(1, EventKind::Sleepy), AlertPosition::default());
+                window.play(
+                    UiEvent::sample(1, EventKind::Sleepy),
+                    AlertPosition::default(),
+                );
                 assert_eq!(unsafe { IsWindowVisible(window.hwnd) }, 0);
                 assert!(window.shared.state.borrow().event.is_none());
             }
             TEST_SUPPRESSION.set(Some(false));
-            window.play(sample(1, EventKind::Sleepy), AlertPosition::default());
+            window.play(
+                UiEvent::sample(1, EventKind::Sleepy),
+                AlertPosition::default(),
+            );
             assert_ne!(unsafe { IsWindowVisible(window.hwnd) }, 0);
             TEST_SUPPRESSION.set(Some(true));
             handle_timer(&window);
@@ -1504,13 +1523,17 @@ mod tests {
         let settings = agentmochi_core::settings::Settings::default();
         let mut notices = crate::tray::alerts::Notices::default();
         for kind in [EventKind::Sleepy, EventKind::Wilted, EventKind::Panic] {
-            let event = sample(1, kind);
+            let event = UiEvent::sample(1, kind);
             let start = std::time::Instant::now();
             notices.route(
                 &settings,
-                vec![event.clone()],
+                vec![(start, crate::AlertChange::Show(event.clone()))],
                 start,
-                |e| window.reconcile_event(e),
+                window.last_suppression(),
+                |change| match change {
+                    crate::AlertChange::Show(e) => window.reconcile_event(e),
+                    crate::AlertChange::Clear(..) => panic!(),
+                },
                 |e| window.play(e, AlertPosition::default()),
             );
             assert!(
@@ -1521,7 +1544,10 @@ mod tests {
             let started = window.shared.state.borrow().started;
             assert!(window.reconcile_event(&event));
             if kind == EventKind::Wilted {
-                assert!(!window.play(sample(2, EventKind::Sleepy), AlertPosition::default()));
+                assert!(!window.play(
+                    UiEvent::sample(2, EventKind::Sleepy),
+                    AlertPosition::default()
+                ));
             }
             assert_eq!(window.shared.state.borrow().started, started);
             assert!(!window.preview(Preview {
@@ -1615,8 +1641,11 @@ mod tests {
             assert!(window.shared.requests.borrow().is_empty());
             assert_eq!(unsafe { IsWindowVisible(window.hwnd) }, 0);
         }
-        window.play(sample(1, EventKind::Sleepy), AlertPosition::default());
-        let upgrade = sample(1, EventKind::Wilted);
+        window.play(
+            UiEvent::sample(1, EventKind::Sleepy),
+            AlertPosition::default(),
+        );
+        let upgrade = UiEvent::sample(1, EventKind::Wilted);
         assert!(!window.reconcile_event(&upgrade));
         assert!(!window.playing());
         window.play(upgrade, AlertPosition::default());
@@ -1624,12 +1653,15 @@ mod tests {
             window.shared.state.borrow().current_alert().map(|e| e.kind),
             Some(EventKind::Wilted)
         );
-        assert!(!window.reconcile_event(&sample(2, EventKind::Recovered)));
+        assert!(!window.reconcile_event(&UiEvent::sample(2, EventKind::Recovered)));
         assert_ne!(unsafe { IsWindowVisible(window.hwnd) }, 0);
-        assert!(!window.reconcile_event(&sample(1, EventKind::Recovered)));
+        assert!(!window.reconcile_event(&UiEvent::sample(1, EventKind::Recovered)));
         assert_eq!(unsafe { IsWindowVisible(window.hwnd) }, 0);
         assert_eq!(unsafe { KillTimer(window.hwnd, TIMER_ID) }, 0);
-        window.play(sample(1, EventKind::Sleepy), AlertPosition::default());
+        window.play(
+            UiEvent::sample(1, EventKind::Sleepy),
+            AlertPosition::default(),
+        );
         assert_ne!(unsafe { IsWindowVisible(window.hwnd) }, 0);
         window.destroy();
         assert_eq!(unsafe { IsWindow(window.hwnd) }, 0);

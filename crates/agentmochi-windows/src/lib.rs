@@ -173,6 +173,22 @@ impl Detail {
     }
 }
 
+/// A refresh may invalidate an old notice without announcing a recovery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AlertChange {
+    Show(UiEvent),
+    Clear(Provider, u64),
+}
+
+impl AlertChange {
+    pub fn account(&self) -> (Provider, u64) {
+        match self {
+            Self::Show(event) => (event.provider, event.account_id),
+            Self::Clear(provider, id) => (*provider, *id),
+        }
+    }
+}
+
 /// 提醒事件到托盘 UI 的安全载荷：角色由 provider 决定，账号标签在标题/正文中。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiEvent {
@@ -180,12 +196,22 @@ pub struct UiEvent {
     pub provider: Provider,
     pub kind: EventKind,
     pub level: RiskLevel,
+    pub metric_key: String,
+    pub period_key: String,
     pub title: String,
     pub body: String,
     pub language: Language,
 }
 
 impl UiEvent {
+    #[cfg(windows)]
+    fn same_trigger(&self, next: &Self) -> bool {
+        self.kind == next.kind
+            && self.level == next.level
+            && self.metric_key == next.metric_key
+            && self.period_key == next.period_key
+    }
+
     /// Authentication failures and transient errors share a visual, not a severity.
     #[cfg(windows)]
     fn priority(&self) -> (RiskLevel, u8) {
@@ -204,6 +230,8 @@ impl UiEvent {
             provider: Provider::Deepseek,
             account_id,
             kind,
+            metric_key: "quota".into(),
+            period_key: "today".into(),
             level: match kind {
                 EventKind::Wilted | EventKind::Panic => RiskLevel::Emergency,
                 EventKind::Sleepy | EventKind::Error => RiskLevel::Warning,
@@ -310,8 +338,8 @@ pub trait TrayBackground {
     fn refresh_seconds(&self) -> u32 {
         180
     }
-    /// 取出待展示的提醒事件；默认无事件。
-    fn take_events(&self) -> Vec<UiEvent> {
+    /// Preserve enqueue times so the UI can apply any suppression since the last poll.
+    fn take_events(&self) -> Vec<(std::time::Instant, AlertChange)> {
         Vec::new()
     }
 }

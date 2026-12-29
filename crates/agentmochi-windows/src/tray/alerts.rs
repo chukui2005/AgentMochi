@@ -1,5 +1,5 @@
 //! One presentation per event. A shown sprite consumes its text fallback.
-use super::{Panel, SUMMARY_POLL_MS, UiEvent, character_window};
+use super::{AlertChange, Panel, SUMMARY_POLL_MS, UiEvent, character_window};
 use agentmochi_core::{model::Provider, settings::Settings};
 use std::time::{Duration, Instant};
 
@@ -28,11 +28,6 @@ impl Notices {
             .retain(|(_, e)| (e.provider, e.account_id) != (provider, id));
     }
 
-    /// A short full-screen session can start and end between two tray polls.
-    pub fn discard_through(&mut self, at: Instant) {
-        self.0.retain(|(created, _)| *created > at);
-    }
-
     pub fn retain_enabled(&mut self, panel: &Panel) {
         self.0.retain(|(_, e)| enabled(panel, e));
     }
@@ -40,9 +35,10 @@ impl Notices {
     pub fn route(
         &mut self,
         settings: &Settings,
-        events: Vec<UiEvent>,
+        changes: Vec<(Instant, AlertChange)>,
         now: Instant,
-        mut already_shown: impl FnMut(&UiEvent) -> bool,
+        suppressed_through: Option<Instant>,
+        mut reconcile: impl FnMut(&AlertChange) -> bool,
         mut play: impl FnMut(UiEvent) -> bool,
     ) {
         let redact = |event: &mut UiEvent| {
@@ -53,43 +49,53 @@ impl Notices {
                 );
             }
         };
+        // Full screen may have started and ended between two polls. Use the
+        // original timestamps for both incoming and already waiting notices.
+        let fresh = |created| {
+            suppressed_through.is_none_or(|at| created > at)
+                && now.saturating_duration_since(created) < MAX_WAIT
+        };
         self.0.retain_mut(|(created, e)| {
             redact(e);
-            settings.alerts.toast_enabled && now.saturating_duration_since(*created) < MAX_WAIT
+            settings.alerts.toast_enabled && fresh(*created)
         });
 
-        let mut next: Vec<UiEvent> = Vec::with_capacity(events.len());
+        let mut next: Vec<(Instant, UiEvent)> = Vec::with_capacity(changes.len());
         let mut selected: Option<usize> = None;
-        let mut events = events.into_iter();
-        while let Some(mut event) = events.next() {
-            if events
+        let mut changes = changes.into_iter();
+        while let Some((created, change)) = changes.next() {
+            let (provider, id) = change.account();
+            if changes
                 .as_slice()
                 .iter()
-                .any(|e| (e.provider, e.account_id) == (event.provider, event.account_id))
+                .any(|(_, later)| later.account() == (provider, id))
             {
                 continue;
             }
-            self.dismiss(event.provider, event.account_id);
-            redact(&mut event);
-            if already_shown(&event) {
+            self.dismiss(provider, id);
+            if (matches!(change, AlertChange::Show(_)) && !fresh(created)) || reconcile(&change) {
                 continue;
             }
+            let AlertChange::Show(mut event) = change else {
+                continue;
+            };
+            redact(&mut event);
             if settings.alerts.character_enabled
                 && crate::event_shows_character(event.kind)
-                && selected.is_none_or(|i| event.priority() > next[i].priority())
+                && selected.is_none_or(|i| event.priority() > next[i].1.priority())
             {
                 selected = Some(next.len());
             }
-            next.push(event);
+            next.push((created, event));
         }
 
         if let Some(i) = selected
-            && play(next[i].clone())
+            && play(next[i].1.clone())
         {
             next.remove(i);
         }
         if settings.alerts.toast_enabled {
-            self.0.extend(next.into_iter().map(|e| (now, e)));
+            self.0.extend(next);
             self.0.drain(..self.0.len().saturating_sub(MAX_PENDING));
         }
     }
@@ -122,13 +128,68 @@ mod tests {
         }
     }
 
+    impl Notices {
+        fn samples(
+            &mut self,
+            settings: &Settings,
+            events: Vec<UiEvent>,
+            now: Instant,
+            play: impl FnMut(UiEvent) -> bool,
+        ) {
+            self.route(
+                settings,
+                events
+                    .into_iter()
+                    .map(|e| (now, AlertChange::Show(e)))
+                    .collect(),
+                now,
+                None,
+                |_| false,
+                play,
+            );
+        }
+    }
+
+    #[test]
+    fn silent_recovery_invalidates_waiting_and_visible_errors() {
+        let mut queue = Notices::default();
+        let now = Instant::now();
+        let settings = Settings::default();
+        queue.samples(
+            &settings,
+            vec![item(1, Error), item(2, Error)],
+            now,
+            |_| panic!(),
+        );
+        let mut closed = vec![];
+        queue.route(
+            &settings,
+            vec![
+                (now, AlertChange::Show(item(1, Wilted))),
+                (now, AlertChange::Clear(Provider::Deepseek, 1)),
+            ],
+            now,
+            None,
+            |change| {
+                let AlertChange::Clear(p, id) = change else {
+                    panic!()
+                };
+                closed.push((*p, *id));
+                true
+            },
+            |_| panic!(),
+        );
+        assert_eq!(closed, [(Provider::Deepseek, 1)]);
+        assert_eq!(queue.batch(), Some((item(2, Error), 0)));
+    }
+
     #[test]
     fn batch_selects_the_most_urgent_and_counts_distinct_remaining_accounts() {
         let mut settings = Settings::default();
         settings.alerts.character_enabled = false;
         let mut queue = Notices::default();
         assert!(Notices::default().batch().is_none());
-        queue.route(
+        queue.samples(
             &settings,
             vec![
                 item(1, Wilted),
@@ -137,7 +198,6 @@ mod tests {
                 item(3, Panic),
             ],
             Instant::now(),
-            |_| false,
             |_| panic!(),
         );
         assert_eq!(queue.batch(), Some((item(2, Wilted), 2)));
@@ -151,11 +211,10 @@ mod tests {
             let mut queue = Notices::default();
             let mut error = item(1, Error);
             error.level = level;
-            queue.route(
+            queue.samples(
                 &settings,
                 vec![error, item(2, Sleepy)],
                 Instant::now(),
-                |_| false,
                 |_| panic!(),
             );
             let (selected, more) = queue.batch().unwrap();
@@ -168,17 +227,23 @@ mod tests {
         let mut queue = Notices::default();
         let now = Instant::now();
         let settings = Settings::default();
-        for (id, delay) in [(1, 0), (2, 400)] {
-            queue.route(
-                &settings,
-                vec![item(id, Error)],
-                now + Duration::from_millis(delay),
-                |_| false,
-                |_| panic!(),
-            );
-        }
-        queue.discard_through(now + Duration::from_millis(200));
-        assert_eq!(queue.batch(), Some((item(2, Error), 0)));
+        queue.samples(&settings, vec![item(1, Error)], now, |_| panic!());
+        queue.route(
+            &settings,
+            vec![
+                (now, AlertChange::Show(item(2, Sleepy))),
+                (now, AlertChange::Show(item(3, Error))),
+                (
+                    now + Duration::from_millis(400),
+                    AlertChange::Show(item(4, Error)),
+                ),
+            ],
+            now + Duration::from_millis(500),
+            Some(now + Duration::from_millis(200)),
+            |_| false,
+            |_| panic!("suppressed sprite was played"),
+        );
+        assert_eq!(queue.batch(), Some((item(4, Error), 0)));
     }
 
     #[test]
@@ -188,38 +253,26 @@ mod tests {
             let mut s = Settings::default();
             let now = Instant::now();
             let mut plays = 0;
-            notices.route(
-                &s,
-                vec![item(1, kind)],
-                now,
-                |_| false,
-                |e| {
-                    plays += 1;
-                    assert_eq!(e.kind, kind);
-                    true
-                },
-            );
+            notices.samples(&s, vec![item(1, kind)], now, |e| {
+                plays += 1;
+                assert_eq!(e.kind, kind);
+                true
+            });
             assert_eq!(plays, 1);
             assert!(notices.is_empty());
-            notices.route(
-                &s,
-                vec![],
-                now + Duration::from_secs(5),
-                |_| panic!(),
-                |_| panic!(),
-            );
+            notices.samples(&s, vec![], now + Duration::from_secs(5), |_| panic!());
             assert!(notices.is_empty());
-            notices.route(&s, vec![item(1, kind)], now, |_| false, |_| false);
+            notices.samples(&s, vec![item(1, kind)], now, |_| false);
             assert_eq!(notices.into_events().collect::<Vec<_>>(), [item(1, kind)]);
 
             let mut notices = Notices::default();
             s.alerts.character_enabled = false;
-            notices.route(&s, vec![item(1, kind)], now, |_| false, |_| panic!());
+            notices.samples(&s, vec![item(1, kind)], now, |_| panic!());
             assert_eq!(notices.into_events().count(), 1);
             s.alerts.character_enabled = true;
             s.alerts.toast_enabled = false;
             let mut notices = Notices::default();
-            notices.route(&s, vec![item(1, kind)], now, |_| false, |_| false);
+            notices.samples(&s, vec![item(1, kind)], now, |_| false);
             assert!(notices.is_empty());
         }
     }
@@ -232,7 +285,7 @@ mod tests {
         };
         let now = Instant::now();
         let mut notices = Notices::default();
-        notices.route(
+        notices.samples(
             &s,
             vec![
                 item(1, Sleepy),
@@ -243,7 +296,6 @@ mod tests {
                 item(5, Recovered),
             ],
             now,
-            |_| false,
             |e| {
                 assert_eq!((e.account_id, e.kind), (2, Wilted));
                 assert!(!e.title.contains("private") && !e.body.contains("private"));
@@ -267,7 +319,7 @@ mod tests {
         let mut s = Settings::default();
         let mut notices = Notices::default();
         let now = Instant::now();
-        notices.route(
+        notices.samples(
             &s,
             vec![
                 item(1, Sleepy),
@@ -276,21 +328,19 @@ mod tests {
                 item(4, Error),
             ],
             now,
-            |_| false,
             |_| true,
         );
         notices.dismiss(Provider::Deepseek, 2);
         s.privacy = true;
-        notices.route(
+        notices.samples(
             &s,
             vec![item(1, Recovered)],
             now + Duration::from_secs(2),
-            |_| false,
             |_| panic!(),
         );
         assert_eq!(notices.0.len(), 2);
         assert!(notices.0.iter().all(|(_, e)| !e.body.contains("private")));
-        notices.route(&s, vec![], now + MAX_WAIT, |_| panic!(), |_| panic!());
+        notices.samples(&s, vec![], now + MAX_WAIT, |_| panic!());
         assert_eq!(notices.0.len(), 1);
         assert_eq!(notices.0[0].1.kind, Recovered);
         notices.retain_enabled(&Panel::default());

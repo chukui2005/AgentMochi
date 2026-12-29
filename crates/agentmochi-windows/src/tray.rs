@@ -4,7 +4,7 @@
 //! `DestroyWindow`、`TrackPopupMenuEx`、`MessageBoxW` 等可能重入的调用不会造成重叠借用。
 
 use crate::{
-    Action, Panel, TrayBackground, TrayError, UiEvent,
+    Action, AlertChange, Panel, TrayBackground, TrayError, UiEvent,
     autostart::{self, AutostartError, AutostartState, HkcuRun},
     character_window, details, icon,
     interact::{Request, View},
@@ -714,7 +714,7 @@ fn handle_ui_events(
     runtime: &TrayRuntime,
     settings: &agentmochi_core::settings::Settings,
     panel: &Panel,
-    mut events: Vec<UiEvent>,
+    changes: Vec<(std::time::Instant, AlertChange)>,
 ) {
     // Recheck the snapshot before delivery: an account may just have been disabled.
     let mut notices = runtime.notices.take();
@@ -724,19 +724,36 @@ fn handle_ui_events(
     {
         return;
     }
-    events.retain(|e| alerts::enabled(panel, e));
     notices.retain_enabled(panel);
     let active = runtime.character.borrow().clone();
+    let started = std::time::Instant::now();
     notices.route(
         settings,
-        events,
-        std::time::Instant::now(),
-        |event| active.as_ref().is_some_and(|w| w.reconcile_event(event)),
+        changes,
+        started,
+        active.as_ref().and_then(|w| w.last_suppression()),
+        |change| match change {
+            AlertChange::Show(event) => {
+                !alerts::enabled(panel, event)
+                    || active.as_ref().is_some_and(|w| w.reconcile_event(event))
+            }
+            AlertChange::Clear(provider, id) => {
+                if let Some(window) = &active {
+                    window.dismiss_account(*provider, *id);
+                }
+                true
+            }
+        },
         |event| ensure_character(runtime).is_some_and(|w| w.play(event, settings.alerts.position)),
     );
     let window = runtime.character.borrow().clone();
-    if let Some(at) = window.as_ref().and_then(|w| w.take_suppression()) {
-        notices.discard_through(at);
+    // Loading a sprite may itself observe a transition into Do Not Disturb.
+    if window
+        .as_ref()
+        .and_then(|w| w.last_suppression())
+        .is_some_and(|at| at >= started)
+    {
+        return;
     }
     if notices.is_empty() || runtime.destroyed.get() {
         return;

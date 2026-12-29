@@ -442,6 +442,8 @@ mod privacy_tests {
             provider: Provider::Codex,
             kind: agentmochi_core::alerts::EventKind::Panic,
             level: agentmochi_core::risk::RiskLevel::Emergency,
+            metric_key: "quota".into(),
+            period_key: "week".into(),
             title: "Synthetic".into(),
             body: "USD 37.51".into(),
             language: Language::EnUs,

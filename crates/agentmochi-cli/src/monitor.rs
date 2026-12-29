@@ -16,7 +16,7 @@ use agentmochi_core::{
     settings::{Settings, SettingsStore, localized},
     summary::{MAX_PINS, Summary},
 };
-use agentmochi_windows::{Action, Panel, TraySnapshot, UiEvent};
+use agentmochi_windows::{Action, AlertChange, Panel, TraySnapshot};
 use std::{
     collections::HashSet,
     error::Error,
@@ -952,12 +952,7 @@ impl MonitorService {
                                     {
                                         return account.id;
                                     }
-                                    let events = crate::risk::process_account_alert(
-                                        &task_root, &account, true,
-                                    );
-                                    if !events.is_empty() {
-                                        task_events.push(events);
-                                    }
+                                    task_events.observe(&task_root, &account);
                                 }
                                 account.id
                             });
@@ -1011,10 +1006,7 @@ impl MonitorService {
                                 poisoned.into_inner().remove(&account.id);
                             }
                         }
-                        let events = crate::risk::process_account_alert(&root, &account, true);
-                        if !events.is_empty() {
-                            events_slot.push(events);
-                        }
+                        events_slot.observe(&root, &account);
                         message
                     }
                     other => apply_setting(&root, other),
@@ -1455,7 +1447,7 @@ impl agentmochi_windows::TrayBackground for MonitorService {
         }
     }
 
-    fn take_events(&self) -> Vec<UiEvent> {
+    fn take_events(&self) -> Vec<(std::time::Instant, AlertChange)> {
         self.events.take()
     }
 }

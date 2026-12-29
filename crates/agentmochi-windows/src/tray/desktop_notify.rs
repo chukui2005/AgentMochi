@@ -95,7 +95,7 @@ impl TrayBackground for Fixture {
         }
         p
     }
-    fn take_events(&self) -> Vec<UiEvent> {
+    fn take_events(&self) -> Vec<(Instant, AlertChange)> {
         let ready = OBS.with_borrow(|o| {
             o.checked > 1 && o.mounted == (self.route != "hidden") && o.mounted == o.hidden
         });
@@ -111,12 +111,15 @@ impl TrayBackground for Fixture {
             self.sent.set(Some(Instant::now()));
             // A newly empty profile has nothing to monitor. Exercise an event
             // that was already queued before the last account was disabled.
-            return vec![UiEvent {
-                provider: Provider::ClaudeCode,
-                title: "AgentMochi · 本机验收".into(),
-                body: format!("模拟提醒，不涉及真实账号（{}）", self.route),
-                ..UiEvent::sample(1, EventKind::Sleepy)
-            }];
+            return vec![(
+                Instant::now(),
+                AlertChange::Show(UiEvent {
+                    provider: Provider::ClaudeCode,
+                    title: "AgentMochi · 本机验收".into(),
+                    body: format!("模拟提醒，不涉及真实账号（{}）", self.route),
+                    ..UiEvent::sample(1, EventKind::Sleepy)
+                }),
+            )];
         }
         vec![]
     }

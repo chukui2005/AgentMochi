@@ -27,7 +27,7 @@ use agentmochi_core::{
     settings::{Language, RiskThresholds, Settings, SettingsStore, local_minute_of_day, localized},
     summary::{DataState, RiskCellOverride, Summary, Value as SummaryValue},
 };
-use agentmochi_windows::UiEvent;
+use agentmochi_windows::{AlertChange, UiEvent};
 use std::collections::BTreeMap;
 
 use crate::{
@@ -1367,22 +1367,25 @@ fn event_body(language: Language, event: &AlertEvent, view: &AccountRiskView) ->
     }
 }
 
-pub fn ui_event_for(
-    event: &AlertEvent,
+fn ui_event_for(
+    event: AlertEvent,
     view: &AccountRiskView,
     alias: &str,
     language: Language,
 ) -> UiEvent {
+    let body = event_body(language, &event, view);
     UiEvent {
         account_id: event.account_id,
         provider: event.provider,
         kind: event.kind,
         level: event.level,
+        metric_key: event.metric_key,
+        period_key: event.period_key,
         title: truncate_chars(
             &format!("{} · {alias}", provider_display(event.provider)),
             62,
         ),
-        body: event_body(language, event, view),
+        body,
         language,
     }
 }
@@ -1398,7 +1401,7 @@ pub(crate) fn observe_account_alerts_with(
     emit: bool,
     fullscreen: bool,
     system_dnd: bool,
-) -> Vec<UiEvent> {
+) -> Vec<AlertChange> {
     let assessment = &view.assessment;
     let primary = assessment
         .primary_index
@@ -1479,34 +1482,32 @@ pub(crate) fn observe_account_alerts_with(
     if !emit {
         return Vec::new();
     }
+    if update.events.is_empty() && update.supersedes_previous {
+        return vec![AlertChange::Clear(local.account.provider, local.account.id)];
+    }
     update
         .events
-        .iter()
+        .into_iter()
         .map(|event| {
             let mut ui = ui_event_for(event, view, &local.account.alias, settings.language);
             if settings.privacy {
                 ui.redact(provider_display(ui.provider), settings.language);
             }
-            ui
+            AlertChange::Show(ui)
         })
         .collect()
 }
 
-/// 刷新后按账号重新读取本地状态并处理告警；后台线程与托盘动作共用。
-pub fn process_account_alert(
-    root: &std::path::Path,
-    account: &Account,
-    emit: bool,
-) -> Vec<UiEvent> {
-    let (fullscreen, system_dnd) = if emit {
-        (
-            agentmochi_windows::desktop_fullscreen(),
-            agentmochi_windows::desktop_dnd(),
-        )
-    } else {
-        (false, false)
-    };
-    process_account_alert_with(root, account, emit, fullscreen, system_dnd)
+/// Both manual refresh and the scheduler must also forward silent invalidations.
+pub(crate) fn account_alert_changes(root: &std::path::Path, account: &Account) -> Vec<AlertChange> {
+    account_alert_changes_at(
+        root,
+        account,
+        crate::quota::now_unix(),
+        true,
+        agentmochi_windows::desktop_fullscreen(),
+        agentmochi_windows::desktop_dnd(),
+    )
 }
 
 /// 可注入桌面抑制状态的入口（测试与托盘共用同一逻辑）。
@@ -1536,6 +1537,23 @@ pub fn process_account_alert_at(
     fullscreen: bool,
     system_dnd: bool,
 ) -> Vec<UiEvent> {
+    account_alert_changes_at(root, account, now, emit, fullscreen, system_dnd)
+        .into_iter()
+        .filter_map(|change| match change {
+            AlertChange::Show(event) => Some(event),
+            AlertChange::Clear(..) => None,
+        })
+        .collect()
+}
+
+fn account_alert_changes_at(
+    root: &std::path::Path,
+    account: &Account,
+    now: i64,
+    emit: bool,
+    fullscreen: bool,
+    system_dnd: bool,
+) -> Vec<AlertChange> {
     let store = ConfigStore::new(root);
     let Ok(config) = store.load() else {
         return Vec::new();
