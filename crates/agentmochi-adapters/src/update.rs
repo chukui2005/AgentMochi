@@ -46,9 +46,39 @@ fn client() -> Result<Client> {
 }
 struct Reply<T> {
     status: u16,
+    retry: Option<Issue>,
     size: Option<u64>,
     target: Option<String>,
     body: T,
+}
+
+// GitHub also uses 403 for ordinary permission failures. A reset header
+// alone is present even when there is quota left.
+fn rate_limit(status: u16, headers: &reqwest::header::HeaderMap, now: i64) -> Option<Issue> {
+    if !matches!(status, 403 | 429) {
+        return None;
+    }
+    let number = |key: &str| {
+        let text = headers.get(key)?.to_str().ok()?;
+        text.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| text.parse::<i64>().ok())?
+    };
+    let exhausted = number("x-ratelimit-remaining") == Some(0);
+    let delay = number("retry-after");
+    if status == 403 && !exhausted && delay.is_none() {
+        return Some(Issue::Forbidden);
+    }
+    let valid = |&at: &i64| at > now && at <= now.saturating_add(86_400);
+    let at = delay
+        .and_then(|n| now.checked_add(n))
+        .filter(valid)
+        .or_else(|| {
+            number("x-ratelimit-reset")
+                .filter(|_| exhausted)
+                .filter(valid)
+        });
+    Some(Issue::RateLimited(at))
 }
 
 fn request<T>(
@@ -90,6 +120,13 @@ fn request<T>(
                 url = url.join(&target).map_err(|_| Issue::Location)?;
             }
             404 => return Err(Issue::NotFound),
+            403 | 429 => {
+                return Err(r.retry.unwrap_or(if r.status == 429 {
+                    Issue::RateLimited(None)
+                } else {
+                    Issue::Forbidden
+                }));
+            }
             _ => return Err(Issue::Network),
         }
     }
@@ -102,8 +139,14 @@ fn fetch(c: &Client, url: &Url, timeout: Duration) -> Result<Reply<Response>> {
         .timeout(timeout)
         .send()
         .map_err(|_| Issue::Network)?;
+    let status = body.status().as_u16();
+    let now = std::time::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_secs() as i64;
     Ok(Reply {
-        status: body.status().as_u16(),
+        status,
+        retry: rate_limit(status, body.headers(), now),
         size: body.content_length(),
         target: body
             .headers()
@@ -222,6 +265,7 @@ pub fn sprite(pack: Pack, cancel: &AtomicBool) -> sprites::Result<impl Read + '_
         })?;
         Ok(Reply {
             status: body.status().as_u16(),
+            retry: None,
             size: body.content_length(),
             target: body
                 .headers()
@@ -303,9 +347,47 @@ pub fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn github_limits_are_distinct_from_permission_and_transport_errors() {
+        use reqwest::header::HeaderMap;
+        let mut headers = HeaderMap::new();
+        let now = 1_800_000_000;
+        assert_eq!(
+            rate_limit(429, &headers, now),
+            Some(Issue::RateLimited(None))
+        );
+        headers.insert("x-ratelimit-reset", "1800000041".parse().unwrap());
+        assert_eq!(rate_limit(403, &headers, now), Some(Issue::Forbidden));
+        headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        assert_eq!(
+            rate_limit(403, &headers, now),
+            Some(Issue::RateLimited(Some(now + 41)))
+        );
+        headers.insert("retry-after", "67".parse().unwrap());
+        assert_eq!(
+            rate_limit(429, &headers, now),
+            Some(Issue::RateLimited(Some(now + 67)))
+        );
+        headers.remove("x-ratelimit-remaining");
+        assert_eq!(
+            rate_limit(403, &headers, now),
+            Some(Issue::RateLimited(Some(now + 67)))
+        );
+        for bad in ["-6", "9999999999999999999999999", "n/a", "0", "86401"] {
+            headers.insert("retry-after", bad.parse().unwrap());
+            assert_eq!(
+                rate_limit(429, &headers, now),
+                Some(Issue::RateLimited(None))
+            );
+        }
+        assert_eq!(rate_limit(200, &headers, now), None);
+        assert_eq!(rate_limit(502, &headers, now), None);
+    }
+
     fn empty(status: u16, target: Option<&str>, size: Option<u64>) -> Result<Reply<()>> {
         Ok(Reply {
             status,
+            retry: None,
             target: target.map(String::from),
             size,
             body: (),

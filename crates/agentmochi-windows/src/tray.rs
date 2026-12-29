@@ -888,6 +888,11 @@ fn settings_events(runtime: &TrayRuntime) {
                 break;
             }
             Some(Ok(Reply::Save(form))) if form.validate() => save_settings(runtime, *form),
+            Some(Ok(Reply::InstallerReady)) => {
+                // Normal shutdown closes the editor pipe and flushes the monitor.
+                request_destroy(runtime);
+                break;
+            }
             Some(Ok(Reply::Created)) => {
                 if let Some(bg) = runtime.background.borrow().as_ref() {
                     bg.accounts_changed();

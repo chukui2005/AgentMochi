@@ -20,7 +20,14 @@ pub enum Job {
     View,
     SetAutomatic(bool),
     Check,
-    Download { version: String, kind: Artifact },
+    Download {
+        version: String,
+        kind: Artifact,
+    },
+    /// A separate, explicit settings action. Never accept a path from the UI.
+    Install {
+        version: String,
+    },
 }
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Info {
@@ -31,6 +38,7 @@ pub struct Info {
     pub installer_bytes: u64,
     pub portable_bytes: u64,
     pub downloaded: Option<PathBuf>,
+    pub can_install: bool,
 }
 impl Info {
     pub fn newer(&self) -> bool {

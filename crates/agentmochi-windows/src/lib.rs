@@ -22,6 +22,8 @@ pub mod hd;
 #[cfg(windows)]
 mod icon;
 #[cfg(windows)]
+pub mod installer;
+#[cfg(windows)]
 mod interact;
 #[cfg(windows)]
 mod lifecycle;

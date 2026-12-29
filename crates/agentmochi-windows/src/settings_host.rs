@@ -58,6 +58,7 @@ enum Input {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Reply {
+    InstallerReady,
     Save(Box<SettingsForm>),
     Details(u64),
     Created,
@@ -284,6 +285,17 @@ pub fn run(creator: AccountCreator, mut services: crate::services::Services) -> 
         Ok(report)
     });
     services.connector = connect;
+    // The update worker signals the tray only once the installer has
+    // confirmed its destination. No executable name crosses this pipe.
+    let updates = services.updates;
+    services.updates = Arc::new(move |job, cancel| {
+        let installing = matches!(job, agentmochi_core::update::Job::Install { .. });
+        let info = updates(job, cancel)?;
+        if installing {
+            reply(Reply::InstallerReady).map_err(|_| agentmochi_core::update::Issue::Installer)?;
+        }
+        Ok(info)
+    });
     window.start_form(*form, &notice, create, accounts, services);
     window.update_providers(providers);
     window.update_links(*links);

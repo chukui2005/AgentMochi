@@ -90,6 +90,9 @@ impl Form {
     pub fn finish(&mut self) {
         self.jobs.finish();
     }
+    pub fn transferring(&self) -> bool {
+        self.jobs.progress().is_some()
+    }
     pub fn allow_close(&mut self) -> bool {
         if self.force_close || self.jobs.progress().is_none_or(|p| p.stopping) {
             return true;
