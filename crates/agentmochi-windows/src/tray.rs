@@ -45,10 +45,10 @@ use windows_sys::Win32::{
         },
         WindowsAndMessaging::{
             AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-            DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos,
-            GetMessageW, GetWindowLongPtrW, HICON, HMENU, ICONINFO, KillTimer, MB_ICONINFORMATION,
-            MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
-            MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+            DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EndMenu, GWLP_USERDATA,
+            GetCursorPos, GetMessageW, GetWindowLongPtrW, HICON, HMENU, ICONINFO, KillTimer,
+            MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MF_CHECKED, MF_GRAYED,
+            MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
             RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
             TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx,
             TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
@@ -232,6 +232,7 @@ pub fn run(
         character: RefCell::new(None),
         notices: RefCell::default(),
         private: Cell::new(false),
+        menu: Cell::new(MenuState::Closed),
         requests,
         background: RefCell::new(background),
         background_started: Cell::new(false),
@@ -401,6 +402,7 @@ struct TrayRuntime {
     character: RefCell<Option<Rc<character_window::CharacterWindow>>>,
     notices: RefCell<alerts::Notices>,
     private: Cell<bool>,
+    menu: Cell<MenuState>,
     requests: Rc<RefCell<Vec<Request>>>,
     background: RefCell<Option<Box<dyn TrayBackground>>>,
     background_started: Cell<bool>,
@@ -657,9 +659,13 @@ fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
             panel.language.is_en(),
         );
     }
-    let entered_privacy = updates
+    let privacy_changed = updates
         .as_ref()
-        .is_some_and(|(settings, _)| settings.privacy && !runtime.private.get());
+        .is_some_and(|(settings, _)| settings.privacy != runtime.private.get());
+    if privacy_changed {
+        cancel_privacy_menu(runtime);
+    }
+    let entered_privacy = privacy_changed && !runtime.private.get();
     if entered_privacy {
         dismiss_tooltip(runtime);
         crate::dashboard::close_unprotected(runtime.hwnd);
@@ -836,6 +842,28 @@ fn apply_requests(runtime: &TrayRuntime) {
     }
 }
 
+// TrackPopupMenuEx runs a nested loop which can receive a settings save.
+// Never leave a live command based on a superseded privacy checkmark.
+fn cancel_privacy_menu(runtime: &TrayRuntime) {
+    if let MenuState::Open(Some(_)) = runtime.menu.get() {
+        runtime.menu.set(MenuState::Open(None));
+        unsafe { EndMenu() };
+    }
+}
+
+fn dispatch(runtime: &TrayRuntime, action: Action) -> bool {
+    let edits_privacy = action.edits_privacy();
+    let accepted = runtime.background.try_borrow().is_ok_and(|background| {
+        background
+            .as_ref()
+            .is_some_and(|service| service.dispatch(action))
+    });
+    if accepted && edits_privacy {
+        cancel_privacy_menu(runtime);
+    }
+    accepted
+}
+
 fn apply_request(runtime: &TrayRuntime, request: Request) {
     match request {
         Request::Action(action) => {
@@ -847,14 +875,7 @@ fn apply_request(runtime: &TrayRuntime, request: Request) {
                 } => Some((*provider, *account_id)),
                 _ => None,
             };
-            // dispatch 非阻塞；借用失败说明后台正被 start/stop 使用。
-            let accepted = match runtime.background.try_borrow() {
-                Ok(background) => background
-                    .as_ref()
-                    .map(|service| service.dispatch(action))
-                    .unwrap_or(false),
-                Err(_) => false,
-            };
+            let accepted = dispatch(runtime, action);
             if accepted && let Some((provider, id)) = muted {
                 runtime.notices.borrow_mut().dismiss(provider, id);
                 let window = runtime.character.borrow().clone();
@@ -1014,13 +1035,7 @@ fn save_settings(runtime: &TrayRuntime, mut form: agentmochi_core::settings::Set
             }
         }
     }
-    let accepted = match runtime.background.try_borrow() {
-        Ok(background) => background
-            .as_ref()
-            .map(|service| service.dispatch(Action::ApplySettings(Box::new(form))))
-            .unwrap_or(false),
-        Err(_) => false,
-    };
+    let accepted = dispatch(runtime, Action::ApplySettings(Box::new(form)));
     if !accepted && let Some(client) = runtime.settings_window.borrow().as_ref() {
         client.error("设置队列暂时繁忙，请稍后重试。".to_owned());
     }
@@ -1528,27 +1543,70 @@ fn confirmed_privacy(
     saved.filter(|value| *value == applied && !refreshing && editor_ready)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuState {
+    Closed,
+    /// Only a command with an unchanged, confirmed privacy value is actionable.
+    Open(Option<bool>),
+}
+
+fn menu_privacy(runtime: &TrayRuntime) -> Option<bool> {
+    let saved = runtime
+        .background
+        .try_borrow()
+        .ok()?
+        .as_ref()?
+        .menu_privacy();
+    let applied = runtime.private.get();
+    let editor_ready = runtime.settings_window.try_borrow().is_ok_and(|slot| {
+        slot.as_ref()
+            .is_none_or(|client| client.privacy_applied(applied))
+    });
+    confirmed_privacy(saved, applied, runtime.refreshing.get(), editor_ready)
+}
+
+fn menu_position(hwnd: HWND, from_shell: bool) -> POINT {
+    let mut point = POINT::default();
+    unsafe {
+        GetCursorPos(&mut point);
+    }
+    // Shift+F10 can arrive with the pointer on another monitor.
+    if from_shell
+        && let Some(rect) = notification_area::bounds(hwnd)
+        && !rect.contains_point(point.x, point.y)
+    {
+        point = POINT {
+            x: rect.left,
+            y: rect.top,
+        };
+    }
+    point
+}
+
 fn show_menu(runtime: &TrayRuntime, from_shell: bool) {
+    if runtime.menu.get() != MenuState::Closed {
+        return;
+    }
     dismiss_tooltip(runtime);
     if !runtime.summary_timer_armed.get() {
         arm_summary_timer(runtime);
         refresh_summary(runtime, Refresh::Poll);
     }
     let hwnd = runtime.hwnd;
+    let point = menu_position(hwnd, from_shell);
+    unsafe { SetForegroundWindow(hwnd) };
+    if runtime.destroyed.get() {
+        return;
+    }
     let exe = runtime.exe.clone();
     let view = autostart::view(&HkcuRun, &exe);
-    let (panel, saved) = runtime
+    let panel = runtime
         .background
         .try_borrow()
         .ok()
-        .and_then(|bg| bg.as_ref().map(|s| s.menu_snapshot()))
+        .and_then(|bg| bg.as_ref().map(|s| s.panel()))
         .unwrap_or_default();
-    let applied = runtime.private.get();
-    let editor_ready = runtime.settings_window.try_borrow().is_ok_and(|slot| {
-        slot.as_ref()
-            .is_none_or(|client| client.privacy_applied(applied))
-    });
-    let private = confirmed_privacy(saved, applied, runtime.refreshing.get(), editor_ready);
+    let private = menu_privacy(runtime);
     let language = panel.language;
     let model = menu::model_for(&view, &panel, language);
     let hmenu = unsafe { CreatePopupMenu() };
@@ -1578,23 +1636,7 @@ fn show_menu(runtime: &TrayRuntime, from_shell: bool) {
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
         append_menu(hmenu, MF_STRING, ID_EXIT, model.exit);
     }
-    let mut point = POINT::default();
-    unsafe {
-        GetCursorPos(&mut point);
-    }
-    // Shift+F10 can arrive with the pointer on another monitor.
-    if from_shell
-        && let Some(rect) = notification_area::bounds(hwnd)
-        && !rect.contains_point(point.x, point.y)
-    {
-        point = POINT {
-            x: rect.left,
-            y: rect.top,
-        };
-    }
-    unsafe {
-        SetForegroundWindow(hwnd);
-    }
+    runtime.menu.set(MenuState::Open(private));
     let command = unsafe {
         TrackPopupMenuEx(
             hmenu,
@@ -1605,6 +1647,7 @@ fn show_menu(runtime: &TrayRuntime, from_shell: bool) {
             null(),
         )
     } as u32;
+    let previous_menu = runtime.menu.replace(MenuState::Closed);
     unsafe {
         PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(hmenu);
@@ -1623,7 +1666,9 @@ fn show_menu(runtime: &TrayRuntime, from_shell: bool) {
         ),
         ID_REFRESH_PICK => post_request(hwnd, &runtime.requests, Request::OpenForRefresh),
         ID_PRIVACY => {
-            if let Some(enabled) = private {
+            if let MenuState::Open(Some(enabled)) = previous_menu
+                && menu_privacy(runtime) == Some(enabled)
+            {
                 // Mark the write pending before another menu can be opened.
                 apply_request(
                     runtime,

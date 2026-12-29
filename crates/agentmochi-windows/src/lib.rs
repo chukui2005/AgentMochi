@@ -292,6 +292,13 @@ pub enum Action {
     },
 }
 
+impl Action {
+    pub fn edits_privacy(&self) -> bool {
+        matches!(self, Self::SetPrivacy { .. })
+            || matches!(self, Self::ApplySettings(form) if form.requested_privacy().is_some())
+    }
+}
+
 // Credentials travel directly to the account worker, never through debug-printable actions.
 pub type AccountCreator = std::sync::Arc<
     dyn Fn(Provider, String, zeroize::Zeroizing<String>) -> Option<u64> + Send + Sync,
@@ -330,9 +337,8 @@ pub trait TrayBackground {
         self.start_with_first_panel(first);
     }
     /// None while the initial privacy setting or a pending write is unconfirmed.
-    fn menu_snapshot(&self) -> (Panel, Option<bool>) {
-        let snapshot = self.snapshot();
-        (snapshot.panel, Some(snapshot.settings.privacy))
+    fn menu_privacy(&self) -> Option<bool> {
+        Some(self.settings().privacy)
     }
     fn stop(&mut self);
     fn snapshot(&self) -> TraySnapshot {

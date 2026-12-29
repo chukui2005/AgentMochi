@@ -5,7 +5,7 @@
 
 mod alert_queue;
 mod publication;
-use publication::{Publication, edits_privacy};
+use publication::Publication;
 pub(crate) mod runtime;
 
 use agentmochi_adapters::{
@@ -1051,7 +1051,7 @@ impl MonitorService {
                     } => Some((*provider, *account_id)),
                     _ => None,
                 };
-                let privacy = edits_privacy(&action);
+                let privacy = action.edits_privacy();
                 let message = apply_setting(&root, action);
                 if privacy {
                     snapshot
@@ -1361,9 +1361,8 @@ impl agentmochi_windows::TrayBackground for MonitorService {
         self.spawn_settings();
     }
 
-    fn menu_snapshot(&self) -> (Panel, Option<bool>) {
-        let state = self.current();
-        (state.view.panel.clone(), state.menu_privacy())
+    fn menu_privacy(&self) -> Option<bool> {
+        self.current().menu_privacy()
     }
 
     /// UI 只从内存取摘要，不等待文件或网络。
@@ -1428,7 +1427,7 @@ impl agentmochi_windows::TrayBackground for MonitorService {
             };
             // Mark an accepted write before the worker can acknowledge it. The
             // bounded channel never waits while the publication lock is held.
-            let sent = if edits_privacy(&action) {
+            let sent = if action.edits_privacy() {
                 let mut state = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
                 let sent = tx.try_send(action);
                 if sent.is_ok() {
@@ -1606,13 +1605,13 @@ mod tests {
     fn start_and_wait_for_panel(service: &mut MonitorService) -> std::sync::mpsc::Receiver<()> {
         let (ready, signal) = std::sync::mpsc::channel();
         let (published, changed) = std::sync::mpsc::channel();
-        assert_eq!(service.menu_snapshot().1, None);
+        assert_eq!(service.menu_privacy(), None);
         service.start_with_panel_events(
             Box::new(move || ready.send(()).unwrap()),
             Box::new(move || published.send(()).unwrap()),
         );
         signal.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(service.menu_snapshot().1, Some(false));
+        assert_eq!(service.menu_privacy(), Some(false));
         changed
     }
 
@@ -1627,19 +1626,27 @@ mod tests {
         let store = SettingsStore::new(root);
         let lock = store.writer().unwrap();
         assert!(service.dispatch(set_privacy(true)));
-        assert_eq!(service.menu_snapshot().1, None);
+        assert_eq!(service.menu_privacy(), None);
+        // A stalled privacy write must not freeze an unrelated panel refresh.
+        service.set_notice("fresh reading".into());
+        let start = std::time::Instant::now();
+        while service.current().view.panel.notice != "fresh reading" {
+            assert!(start.elapsed() < timeout, "snapshot did not refresh");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(service.menu_privacy(), None);
         assert!(!service.snapshot().settings.privacy);
         assert!(changed.try_recv().is_err());
         drop(lock);
         changed.recv_timeout(timeout).unwrap();
-        assert_eq!(service.menu_snapshot().1, Some(true));
+        assert_eq!(service.menu_privacy(), Some(true));
 
         // A directory at the lock path forces the following write to fail.
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(path).unwrap();
         assert!(service.dispatch(set_privacy(false)));
         changed.recv_timeout(timeout).unwrap();
-        assert_eq!(service.menu_snapshot().1, Some(true));
+        assert_eq!(service.menu_privacy(), Some(true));
         assert!(store.privacy());
         service.stop();
     }
@@ -1658,7 +1665,7 @@ mod tests {
         for enabled in [true, false, true] {
             assert!(service.dispatch(set_privacy(enabled)));
             changed.recv_timeout(Duration::from_secs(5)).unwrap();
-            assert_eq!(service.menu_snapshot().1, Some(enabled));
+            assert_eq!(service.menu_privacy(), Some(enabled));
             let snap = service.snapshot();
             let row = &snap.panel.rows[0];
             assert_eq!(snap.settings.privacy, row.private);
