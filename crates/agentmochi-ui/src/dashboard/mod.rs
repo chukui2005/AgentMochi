@@ -216,9 +216,6 @@ impl View {
         self.focus = Some(self.controls[next].1);
         self.sample = (self.focus == Some(Hit::Plot)).then(|| self.points.len().saturating_sub(1));
     }
-    pub fn changing(&self) -> bool {
-        !matches!(self.pending, None | Some(Hit::Action(_) | Hit::Plot))
-    }
     /// Consume input once, even if the rendering backend fails halfway through.
     pub fn update(&mut self, board: Option<&Board>) -> Action {
         if let Some(hit) = self.pending.take() {

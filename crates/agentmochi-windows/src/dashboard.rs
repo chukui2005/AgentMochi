@@ -1,5 +1,4 @@
 //! One short-lived native popup on the tray thread. Only the loader touches disk.
-mod transition;
 mod view;
 use crate::{
     interact::{Request, View},
@@ -28,7 +27,6 @@ use windows_sys::Win32::{
 // of the two local data timers. Allow back-to-back switches to share the GPU.
 const DROP_RENDER_CACHE: usize = 3;
 const DRAW_IDLE_MS: u32 = 350;
-const TRANSITION_IDLE_MS: u32 = 1200;
 // Activation can change synchronously twice before posted messages are read.
 // Keep automatic dismissal separate from explicit close and navigation.
 const DISMISS_IF_INACTIVE: u32 = WM_APP + 1;
@@ -42,7 +40,6 @@ struct Popup {
     glass: bool,
     view: Dashboard,
     renderer: view::Renderer,
-    transition: Option<transition::Transition>,
     rx: Receiver<Board>,
     _cancel: mpsc::Sender<()>,
     scale: f32,
@@ -192,7 +189,6 @@ pub fn show(
                 requests,
                 view: Dashboard::new(id, en),
                 renderer: view::Renderer::default(),
-                transition: None,
                 fallback: None,
                 board: None,
                 glass: false,
@@ -241,7 +237,6 @@ fn fit_board(hwnd: HWND) {
         }
         popup.h = height;
         popup.renderer = view::Renderer::default();
-        popup.transition = None;
         popup.view.leave();
         Some((popup.glass, popup.scale, popup.w, popup.h))
     });
@@ -277,7 +272,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     {
                         p.glass = glass;
                         p.renderer = view::Renderer::default();
-                        p.transition = None;
                         return Some((p.scale, p.w, p.h));
                     }
                     None
@@ -329,12 +323,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_TIMER if wp == DROP_RENDER_CACHE => {
                 KillTimer(hwnd, DROP_RENDER_CACHE);
-                // Leave the displayed pixels for a possible transition. Release
-                // COM objects after dropping the RefCell borrow (COM can re-enter).
+                // Drop the COM target outside the borrow (COM can re-enter).
+                // Keep the pixel buffer available for the next repaint.
                 let released = STATE.with(|s| {
                     let mut state = s.borrow_mut();
                     let p = state.as_mut()?;
-                    Some((p.transition.take(), p.renderer.surface.take()))
+                    p.renderer.surface.take()
                 });
                 drop(released);
             }
@@ -418,17 +412,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     if let Some(p) = s.borrow_mut().as_mut() {
                         let (w, h) = (p.w, p.h);
                         let hc = crate::glass::contrast();
-                        let animate = !hc
-                            && p.view.changing()
-                            && !p.renderer.pixels.is_empty()
-                            && crate::glass::animations_enabled();
                         let board = p.board.as_ref();
                         let at = agentmochi_ui::now();
                         let action = p.view.update(board);
                         // Only change the painter on failure. Keep the user's
                         // account, selected metric, focus and pending action.
-                        // Only a short transition needs both the old and new pixels.
-                        let old = animate.then(|| std::mem::take(&mut p.renderer.pixels));
+                        // Present this selection once. An asynchronous overlay of
+                        // the previous page can appear after the new page is visible.
                         let native = p.fallback.is_none()
                             && p.renderer
                                 .render(
@@ -446,7 +436,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             }
                             p.renderer.pixels.as_ptr()
                         } else {
-                            p.transition = None;
                             p.renderer = view::Renderer::default();
                             let ui = p.fallback.get_or_insert_with(Box::default);
                             p.view.software(
@@ -487,27 +476,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             &bmi,
                             DIB_RGB_COLORS,
                         );
-                        if native && let Some(previous) = old {
-                            if p.transition.is_none() {
-                                p.transition = transition::Transition::new(hwnd).ok();
-                            }
-                            if p.transition
-                                .as_ref()
-                                .is_some_and(|fx| fx.fade(w as u32, h as u32, &previous).is_err())
-                            {
-                                p.transition = None;
-                            }
-                        }
-                        if native {
-                            let delay = if p.transition.is_some() {
-                                TRANSITION_IDLE_MS
-                            } else {
-                                DRAW_IDLE_MS
-                            };
-                            if SetTimer(hwnd, DROP_RENDER_CACHE, delay, None) == 0 {
-                                // A failed timer must not pin a renderer indefinitely.
-                                PostMessageW(hwnd, WM_TIMER, DROP_RENDER_CACHE, 0);
-                            }
+                        if native && SetTimer(hwnd, DROP_RENDER_CACHE, DRAW_IDLE_MS, None) == 0 {
+                            // A failed timer must not pin a renderer indefinitely.
+                            PostMessageW(hwnd, WM_TIMER, DROP_RENDER_CACHE, 0);
                         }
                         if action != Action::None {
                             PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -602,7 +573,6 @@ fn desktop_dashboard_keyboard() {
                     let state = s.borrow();
                     let popup = state.as_ref().unwrap();
                     assert!(popup.renderer.surface.is_none());
-                    assert!(popup.transition.is_none());
                     assert!(popup.renderer.pixels == pixels);
                 });
                 InvalidateRect(h, null_mut(), 0);

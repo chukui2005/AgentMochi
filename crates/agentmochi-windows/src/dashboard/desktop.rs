@@ -1,12 +1,9 @@
 use super::*;
 
-#[test]
-#[ignore = "Opens and closes fifty native dashboards and a delayed loader"]
-fn desktop_dashboard_privacy_cycles() {
-    use std::time::{Duration, Instant};
+fn test_owner(style: u32) -> HWND {
     unsafe {
         let owner = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
+            style,
             windows_sys::core::w!("STATIC"),
             null_mut(),
             WS_POPUP,
@@ -20,6 +17,147 @@ fn desktop_dashboard_privacy_cycles() {
             null_mut(),
         );
         assert!(!owner.is_null());
+        owner
+    }
+}
+
+#[test]
+#[ignore = "Drives a native dashboard with two offline accounts on an isolated desktop"]
+fn desktop_dashboard_switching() {
+    use agentmochi_ui::{Entry, Series};
+    use windows_sys::Win32::UI::HiDpi::*;
+    let data = || {
+        let series = |key: &str, value: &str, unit: &str| Series {
+            key: key.into(),
+            label: key.into(),
+            value: Some(value.into()),
+            unit: unit.into(),
+            ..Default::default()
+        };
+        Board {
+            entries: vec![
+                Entry {
+                    id: 1,
+                    provider: "DeepSeek",
+                    mark: "DS",
+                    alias: "Balance".into(),
+                    series: vec![series("Balance", "12.30", "CNY")],
+                    ..Default::default()
+                },
+                Entry {
+                    id: 2,
+                    provider: "Codex",
+                    mark: "CX",
+                    alias: "Quota".into(),
+                    series: vec![series("7 d", "54", "%"), series("Credits", "0", "")],
+                    ..Default::default()
+                },
+            ],
+        }
+    };
+    unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let owner = test_owner(0);
+        for software in [false, true] {
+            assert!(show(
+                owner,
+                Rc::new(RefCell::new(vec![])),
+                Box::new(data),
+                Some(2),
+                false,
+                false
+            ));
+            // Let the test decide exactly when refreshes reach the window.
+            let (refresh, rx) = mpsc::channel();
+            let (h, scale) = STATE.with_borrow_mut(|s| {
+                let p = s.as_mut().unwrap();
+                p.rx = rx;
+                p.board = Some(data());
+                if software {
+                    p.fallback = Some(Box::default());
+                }
+                (p.hwnd, p.scale)
+            });
+            let frame = || {
+                STATE.with_borrow(|s| {
+                    let p = s.as_ref().unwrap();
+                    assert_eq!(p.fallback.is_some(), software);
+                    let px = match &p.fallback {
+                        Some(ui) => ui.pixels.as_flattened(),
+                        None => p.renderer.pixels.as_slice(),
+                    };
+                    // Selected tab underline, readings, active metric and trend
+                    // title. Exclude the clock and hovered navigation controls.
+                    let row = |y: f32| (y * scale) as usize * p.w as usize * 4;
+                    let mut hash = crc32fast::Hasher::new();
+                    hash.update(&px[row(95.)..row(99.)]);
+                    hash.update(&px[row(140.)..row(264.)]);
+                    for line in px[row(274.)..row(300.)].chunks_exact(p.w as usize * 4) {
+                        hash.update(&line[..(320. * scale) as usize * 4]);
+                    }
+                    (hash.finalize(), px.as_ptr() as usize)
+                })
+            };
+            let repaint = || {
+                InvalidateRect(h, null_mut(), 0);
+                UpdateWindow(h);
+                frame()
+            };
+            let (quota, buf) = repaint();
+            let switch = |x: f32, y: f32| {
+                let pos = ((y * scale) as isize) << 16 | (x * scale) as isize;
+                for msg in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP] {
+                    SendMessageW(h, msg, 0, pos);
+                }
+                let (selected, addr) = frame();
+                if !software {
+                    // The previous implementation kept the old allocation alive
+                    // for a second, asynchronous presentation over the new one.
+                    assert_eq!(addr, buf, "native switch replaced the full-page buffer");
+                }
+                assert_eq!(repaint().0, selected, "second paint changed selection");
+                selected
+            };
+            let credits = switch(375., 287.);
+            refresh.send(data()).unwrap();
+            SendMessageW(h, WM_TIMER, 1, 0);
+            assert_eq!(repaint().0, credits, "initial load stole metric selection");
+            let balance = switch(118., 74.);
+            assert_ne!(quota, credits);
+            assert_ne!(balance, credits);
+            assert_ne!(balance, quota);
+            for _ in 0..3 {
+                assert_eq!(switch(316., 74.), quota);
+                assert_eq!(switch(375., 287.), credits);
+                assert_eq!(switch(375., 287.), quota);
+                assert_eq!(switch(34., 74.), balance);
+            }
+            refresh.send(data()).unwrap();
+            SendMessageW(h, WM_TIMER, 2, 0);
+            assert_eq!(repaint().0, balance, "refresh stole account selection");
+            SendMessageW(h, WM_TIMER, DROP_RENDER_CACHE, 0);
+            assert_eq!(
+                repaint().0,
+                balance,
+                "recreating the target changed the account"
+            );
+            assert_eq!(switch(406., 74.), quota);
+            switch(224., 218.);
+            SendMessageW(h, 0x02A3, 0, 0); // WM_MOUSELEAVE clears the row hover.
+            assert_eq!(repaint().0, credits, "row and trend controls disagree");
+            eprintln!("software={software}: 16 switches, refresh and repaint OK");
+            DestroyWindow(h);
+        }
+        DestroyWindow(owner);
+    }
+}
+
+#[test]
+#[ignore = "Opens and closes fifty native dashboards and a delayed loader"]
+fn desktop_dashboard_privacy_cycles() {
+    use std::time::{Duration, Instant};
+    unsafe {
+        let owner = test_owner(WS_EX_TOOLWINDOW);
         let stress = std::env::var_os("MOCHI_DASHBOARD_STRESS").is_some();
         let cycles = if stress { 1000 } else { 50 };
         let hold = Duration::from_millis(if stress { 32 } else { 120 });
@@ -103,21 +241,7 @@ fn desktop_dashboard_privacy_cycles() {
 fn desktop_dashboard_reactivation() {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
     unsafe {
-        let owner = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            windows_sys::core::w!("STATIC"),
-            null_mut(),
-            WS_POPUP,
-            0,
-            0,
-            1,
-            1,
-            null_mut(),
-            null_mut(),
-            GetModuleHandleW(null_mut()),
-            null_mut(),
-        );
-        assert!(!owner.is_null());
+        let owner = test_owner(WS_EX_TOOLWINDOW);
         ShowWindow(owner, SW_SHOWNOACTIVATE);
         assert!(show(
             owner,
@@ -160,8 +284,7 @@ fn desktop_dashboard_accessibility() {
     use windows_sys::Win32::UI::HiDpi::*;
     let high = glass::contrast();
     let transparent = crate::icon::preference("EnableTransparency");
-    let motion = glass::animations_enabled();
-    eprintln!("high={high} transparent={transparent} animation={motion}");
+    eprintln!("high={high} transparent={transparent}");
     let data = || Board {
         entries: vec![Entry {
             id: 1,
@@ -181,21 +304,7 @@ fn desktop_dashboard_accessibility() {
     };
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let owner = CreateWindowExW(
-            0,
-            windows_sys::core::w!("STATIC"),
-            null_mut(),
-            WS_POPUP,
-            0,
-            0,
-            1,
-            1,
-            null_mut(),
-            null_mut(),
-            GetModuleHandleW(null_mut()),
-            null_mut(),
-        );
-        assert!(!owner.is_null());
+        let owner = test_owner(0);
         let queue = Rc::new(RefCell::new(Vec::new()));
         assert!(show(
             owner,
@@ -224,9 +333,6 @@ fn desktop_dashboard_accessibility() {
                         let [r, g, b, _] = GetSysColor(color).to_le_bytes();
                         assert!(bgra.contains(&[b, g, r, 255]));
                     }
-                }
-                if high || !motion {
-                    assert!(p.transition.is_none());
                 }
                 (p.glass, crc32fast::hash(pixels))
             })
