@@ -58,7 +58,8 @@ pub struct Series {
     pub unlimited: bool,
     pub reset: Option<i64>,
     pub points: Vec<(i64, f64)>,
-    pub recent: Option<RecentUsage>,
+    /// Ordered by expiry so a cached panel can advance without reading history.
+    pub recent: Vec<RecentUsage>,
 }
 impl Series {
     pub fn trend_title(&self, en: bool) -> String {

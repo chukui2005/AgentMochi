@@ -381,7 +381,11 @@ pub fn write_snapshot_locked(
     Ok(WriteOutcome::Written)
 }
 
+pub(crate) fn freshness_seconds(refresh_seconds: u32) -> i64 {
+    i64::from(refresh_seconds) * 2
+}
+
 /// 超过两个刷新周期未成功更新即标记过期。
 pub fn is_stale(last_success_unix: i64, refresh_seconds: u32, now_unix: i64) -> bool {
-    now_unix > last_success_unix.saturating_add(i64::from(refresh_seconds).saturating_mul(2))
+    now_unix > last_success_unix.saturating_add(freshness_seconds(refresh_seconds))
 }

@@ -216,11 +216,11 @@ impl View {
         }
         c.rule(264.);
         let s = &e.series[self.metric];
-        let recent = s.recent.as_ref().filter(|rate| {
+        let next = s.recent.partition_point(|rate| rate.valid_through < at);
+        let recent = s.recent.get(next).filter(|_| {
             !e.stale
                 && !e.history_error
                 && e.updated.is_some_and(|t| t <= at)
-                && at <= rate.valid_through
                 && s.reset.is_some_and(|end| at < end)
         });
         let inspecting = self.chart(c, e, s, recent);

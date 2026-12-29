@@ -115,11 +115,11 @@ mod tests {
             (at - 220, 80.),
             (at, 75.),
         ];
-        short.recent = Some(agentmochi_ui::RecentUsage {
+        short.recent = vec![agentmochi_ui::RecentUsage {
             points_per_hour: "80".into(),
             valid_through: at + 360,
             exhaustion: Some(at + 3375),
-        });
+        }];
         Board {
             entries: vec![
                 Entry {
@@ -257,7 +257,7 @@ mod tests {
                     save(&format!("{name}-{prefix}-{}", size[0]), size, bytes)
                 };
                 shot("native", &main);
-                let recent = board.entries[2].series[0].recent.take();
+                let recent = std::mem::take(&mut board.entries[2].series[0].recent);
                 let (_, baseline) = draw(&mut v, &board);
                 shot("without-rate", &baseline);
                 assert_ne!(main, baseline, "recent use must be visible");

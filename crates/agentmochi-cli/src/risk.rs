@@ -446,10 +446,6 @@ fn key_limit_percent(info: &KeyLimitInfo) -> Option<Decimal> {
     Some(percent)
 }
 
-pub(crate) fn quota_gap(refresh_seconds: u32) -> i64 {
-    i64::from(refresh_seconds).saturating_mul(2).max(60)
-}
-
 fn build_metrics(
     local: &LocalAccount,
     forecast_history: &ForecastHistory,
@@ -457,7 +453,7 @@ fn build_metrics(
     now_unix: i64,
 ) -> Vec<MetricRiskView> {
     let history = &forecast_history.quotas;
-    let max_gap = quota_gap(config.refresh_seconds);
+    let max_gap = crate::cache::freshness_seconds(config.refresh_seconds);
     let mut metrics = Vec::new();
     let snapshot_time = match &local.data {
         LocalData::Snapshot(snapshot) => snapshot.last_success_unix,

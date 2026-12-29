@@ -175,6 +175,14 @@ pub struct Sample {
     pub metrics_json: String,
 }
 
+/// One bounded read. Keep usable chart data even when a damaged row
+/// interrupts a calculation that needs a continuous sample history.
+#[derive(Default)]
+pub struct SampleBatch {
+    pub samples: Vec<Sample>,
+    pub newest_invalid_unix: Option<i64>,
+}
+
 /// 一条通过白名单校验的诊断记录，可直接序列化为安全导出。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DiagnosticRecord {
@@ -340,19 +348,32 @@ impl HistoryReader {
         limit: usize,
         now_unix: i64,
     ) -> Result<Vec<Sample>, HistoryError> {
+        Ok(self
+            .latest_sample_batch(provider, account_id, limit, now_unix)?
+            .samples)
+    }
+
+    /// As for `latest_samples`, also reporting the most recent invalid row.
+    pub fn latest_sample_batch(
+        &mut self,
+        provider: Provider,
+        account_id: u64,
+        limit: usize,
+        now_unix: i64,
+    ) -> Result<SampleBatch, HistoryError> {
         validate_account(account_id)?;
         validate_time(now_unix)?;
         if limit == 0 {
-            return Ok(Vec::new());
+            return Ok(SampleBatch::default());
         }
         let Some(conn) = &mut self.conn else {
-            return Ok(Vec::new());
+            return Ok(SampleBatch::default());
         };
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(map_sqlite_error)?;
         if matches!(inspect_schema(&tx)?, SchemaState::Empty) {
-            return Ok(Vec::new());
+            return Ok(SampleBatch::default());
         }
         let limit = limit.min(MAX_QUERY_LIMIT);
         let cutoff = retention_cutoff(now_unix, self.options.history_retention_days());
@@ -368,16 +389,18 @@ impl HistoryReader {
         let mut rows = statement
             .query(params![key, account, cutoff, now_unix])
             .map_err(map_sqlite_error)?;
-        let mut samples = Vec::new();
-        while samples.len() < limit {
+        let mut batch = SampleBatch::default();
+        while batch.samples.len() < limit {
             let Some(row) = rows.next().map_err(map_sqlite_error)? else {
                 break;
             };
             if let Some(sample) = read_sample(row, provider, account_id) {
-                samples.push(sample);
+                batch.samples.push(sample);
+            } else if batch.newest_invalid_unix.is_none() {
+                batch.newest_invalid_unix = Some(row.get(2).unwrap_or(now_unix));
             }
         }
-        Ok(samples)
+        Ok(batch)
     }
 
     /// 在保留期和预测窗口内按 (采样秒，写入顺序) 扫描，避免先收集整个区间。
@@ -1041,6 +1064,42 @@ mod tests {
 mod reader_tests {
     use super::*;
     const SAMPLE: &str = r#"[{"kind":"balance","currency":"CNY","available":"0.31"}]"#;
+    #[test]
+    fn damaged_sample_reports_a_gap_but_keeps_the_valid_trend() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = HistoryStore::new(tmp.path());
+        for t in 1..=5 {
+            store.record_sample(Provider::Kimi, 1, t, SAMPLE).unwrap();
+        }
+        Connection::open(store.path())
+            .unwrap()
+            .execute(
+                "UPDATE samples SET metrics_json = 'invalid' WHERE sampled_unix IN (2,4)",
+                [],
+            )
+            .unwrap();
+        let mut db = store.reader().unwrap();
+        let batch = db.latest_sample_batch(Provider::Kimi, 1, 168, 5).unwrap();
+        assert_eq!(batch.newest_invalid_unix, Some(4));
+        assert_eq!(
+            batch
+                .samples
+                .iter()
+                .map(|s| s.sampled_unix)
+                .collect::<Vec<_>>(),
+            [5, 3, 1]
+        );
+        assert_eq!(
+            db.latest_samples(Provider::Kimi, 1, 168, 5).unwrap(),
+            batch.samples
+        );
+        assert!(
+            db.latest_sample_batch(Provider::Kimi, 1, 1, 5)
+                .unwrap()
+                .newest_invalid_unix
+                .is_none()
+        );
+    }
     #[test]
     fn one_handle_keeps_query_boundaries_limits_and_writer_access() {
         let tmp = tempfile::tempdir().unwrap();

@@ -7,47 +7,48 @@ use crate::{
 };
 use agentmochi_adapters::Decimal;
 use agentmochi_core::{
-    forecast::{MIN_QUOTA_SAMPLES, QUOTA_WINDOW_SECONDS, QuotaForecast, forecast_quota},
+    forecast::{MIN_QUOTA_SAMPLES, QUOTA_WINDOW_SECONDS, rolling_quota},
     model::Provider,
 };
 use agentmochi_ui::RecentUsage;
+
+const MIN_SPAN_SECONDS: i64 = 5 * 60;
+
+fn latest_per_second(
+    samples: &[HistorySampleView],
+) -> impl DoubleEndedIterator<Item = &HistorySampleView> {
+    samples
+        .chunk_by(|a, b| a.sampled_unix == b.sampled_unix)
+        .map(|group| &group[0])
+}
 
 pub(super) struct Recent<'a> {
     samples: &'a [HistorySampleView],
     provider: Provider,
     distinct: usize,
     now: i64,
-    max_gap: i64,
+    freshness: i64,
 }
 
 impl<'a> Recent<'a> {
     /// Newest first, with the last correction first within a second.
     pub fn new(
-        samples: &'a [HistorySampleView],
-        expected: usize,
+        recent: &'a [HistorySampleView],
         provider: Provider,
         updated: Option<i64>,
         now: i64,
         refresh_seconds: u32,
     ) -> Option<Self> {
         let updated = updated?;
-        let max_gap = risk::quota_gap(refresh_seconds);
-        // Do not bridge a corrupt row dropped by the history validator.
-        let start = now.saturating_sub(QUOTA_WINDOW_SECONDS);
-        let recent = samples.get(..expected)?;
-        let first = recent.last()?.sampled_unix;
-        if expected < MIN_QUOTA_SAMPLES
-            || first < start
-            || recent.first()?.sampled_unix != updated
+        let oldest_sample_unix = recent.last()?.sampled_unix;
+        if recent.first()?.sampled_unix != updated
             || updated > now
-            || now.saturating_sub(updated) > max_gap
-            || updated.saturating_sub(first) < 300
+            || crate::cache::is_stale(updated, refresh_seconds, now)
+            || updated.saturating_sub(oldest_sample_unix) < MIN_SPAN_SECONDS
         {
             return None;
         }
-        let distinct = recent
-            .chunk_by(|a, b| a.sampled_unix == b.sampled_unix)
-            .count();
+        let distinct = latest_per_second(recent).count();
         if distinct < MIN_QUOTA_SAMPLES {
             return None;
         }
@@ -56,11 +57,11 @@ impl<'a> Recent<'a> {
             provider,
             distinct,
             now,
-            max_gap,
+            freshness: crate::cache::freshness_seconds(refresh_seconds),
         })
     }
 
-    pub fn estimate(&self, metric: &SafeMetric) -> Option<RecentUsage> {
+    pub fn estimate(&self, metric: &SafeMetric) -> Option<Vec<RecentUsage>> {
         let SafeMetric::Cli(CliMetric::Quota {
             limit_id,
             duration_minutes: Some(duration @ 1..),
@@ -77,10 +78,7 @@ impl<'a> Recent<'a> {
         };
         let anchor = (self.provider == Provider::Codex).then_some(*reset);
         let points = risk::quota_series_from_history(
-            self.samples
-                .chunk_by(|a, b| a.sampled_unix == b.sampled_unix)
-                .rev()
-                .map(|group| &group[0]),
+            latest_per_second(self.samples).rev(),
             limit_id,
             Some(*duration),
             self.now,
@@ -91,29 +89,55 @@ impl<'a> Recent<'a> {
         if points.len() != self.distinct {
             return None;
         }
-        let QuotaForecast::Estimate(usage) = forecast_quota(&points, self.now, self.max_gap) else {
-            return None;
-        };
-        if usage.last_remaining != remaining || usage.reset_at_unix != *reset {
+        let last = points.last()?;
+        if last.remaining_percent != remaining || last.reset_at_unix != *reset {
             return None;
         }
-        let hourly = usage
-            .rate_per_minute
-            .checked_mul(Decimal::from(60))?
-            .round_dp(1);
-        Some(RecentUsage {
-            points_per_hour: if hourly.is_zero() {
-                "<0.1".into()
-            } else {
-                hourly.normalize().to_string()
-            },
-            valid_through: usage
+        // A cached dashboard can outlive the first point of the rolling
+        // window. Prepare only the changes due before this reading expires.
+        let expires = last
+            .sampled_unix
+            .saturating_add(self.freshness)
+            .min(reset.saturating_sub(1));
+        let mut rates: Vec<RecentUsage> = Vec::new();
+        let mut last_hourly = None;
+        for usage in rolling_quota(&points, self.now, self.freshness) {
+            if usage
                 .last_sample_unix
-                .saturating_add(self.max_gap)
-                .min(usage.first_sample_unix.saturating_add(QUOTA_WINDOW_SECONDS))
-                .min(reset.saturating_sub(1)),
-            exhaustion: usage.exhausts_before_reset.then_some(usage.eta_unix),
-        })
+                .saturating_sub(usage.first_sample_unix)
+                < MIN_SPAN_SECONDS
+            {
+                break;
+            }
+            let hourly = usage
+                .rate_per_minute
+                .checked_mul(Decimal::from(60))?
+                .round_dp(1);
+            let valid_through =
+                expires.min(usage.first_sample_unix.saturating_add(QUOTA_WINDOW_SECONDS));
+            let exhaustion = usage.exhausts_before_reset.then_some(usage.eta_unix);
+            if let Some(prev) = rates.last_mut()
+                && last_hourly == Some(hourly)
+                && prev.exhaustion == exhaustion
+            {
+                prev.valid_through = valid_through;
+            } else {
+                last_hourly = Some(hourly);
+                rates.push(RecentUsage {
+                    points_per_hour: if hourly.is_zero() {
+                        "<0.1".into()
+                    } else {
+                        hourly.normalize().to_string()
+                    },
+                    valid_through,
+                    exhaustion,
+                });
+            }
+            if valid_through == expires {
+                break;
+            }
+        }
+        (!rates.is_empty()).then_some(rates)
     }
 }
 
@@ -147,7 +171,7 @@ mod tests {
     }
 
     fn window(rows: &[HistorySampleView]) -> Recent<'_> {
-        Recent::new(rows, rows.len(), Provider::Codex, Some(NOW), NOW, 180).unwrap()
+        Recent::new(rows, Provider::Codex, Some(NOW), NOW, 180).unwrap()
     }
 
     #[test]
@@ -230,11 +254,37 @@ mod tests {
             series(a).points,
             [(now - 300, 26.), (now - 150, 25.), (now, 24.)]
         );
-        assert_eq!(series(a).recent.as_ref().unwrap().points_per_hour, "24");
+        assert_eq!(series(a).recent.first().unwrap().points_per_hour, "24");
         assert_eq!(series(b).points.len(), 2);
-        assert!(series(b).recent.is_none());
-        assert!(series(stale).recent.is_none());
+        assert!(series(b).recent.is_empty());
+        assert!(series(stale).recent.is_empty());
         assert_eq!(series(stale).points.len(), 3);
+    }
+
+    #[test]
+    fn advances_the_half_hour_window_and_limits_estimates_to_two_refreshes() {
+        let rows: Vec<_> = (0..=6)
+            .map(|i| point(NOW - i * 300, 24 + i as u32 + u32::from(i == 6), END))
+            .collect();
+        let rates = window(&rows).estimate(&rows[0].metrics[0]).unwrap();
+        assert_eq!(
+            rates
+                .iter()
+                .map(|r| (r.points_per_hour.as_str(), r.valid_through))
+                .collect::<Vec<_>>(),
+            [("14", NOW), ("12", NOW + 360)]
+        );
+
+        // A 60 s minimum gap allowance between points never extends cache validity.
+        let rows: Vec<_> = (0..=6)
+            .map(|i| point(NOW - i * 50, 24 + i as u32, END))
+            .collect();
+        let at = |now| Recent::new(&rows, Provider::Codex, Some(NOW), now, 10);
+        assert_eq!(
+            at(NOW + 20).unwrap().estimate(&rows[0].metrics[0]).unwrap()[0].valid_through,
+            NOW + 20
+        );
+        assert!(at(NOW + 21).is_none());
     }
 
     #[test]
@@ -242,12 +292,12 @@ mod tests {
         let mut rows = history();
         let current = rows[0].metrics[0].clone();
         rows.insert(1, point(NOW, 0, END));
-        let usage = window(&rows).estimate(&current).unwrap();
+        let usage = &window(&rows).estimate(&current).unwrap()[0];
         assert_eq!(usage.points_per_hour, "24");
         assert_eq!(usage.exhaustion, Some(NOW + 3600));
         assert_eq!(usage.valid_through, NOW + 360);
         rows.remove(2);
-        assert!(Recent::new(&rows, rows.len(), Provider::Codex, Some(NOW), NOW, 180).is_none());
+        assert!(Recent::new(&rows, Provider::Codex, Some(NOW), NOW, 180).is_none());
     }
 
     #[test]
@@ -264,16 +314,34 @@ mod tests {
     }
 
     #[test]
+    fn a_semantically_invalid_metric_reports_the_latest_discontinuity() {
+        use agentmochi_core::history::{Sample, SampleBatch};
+        for (at, newest) in [(NOW - 20, NOW - 10), (NOW, NOW)] {
+            let batch = SampleBatch {
+                newest_invalid_unix: Some(NOW - 10),
+                samples: vec![Sample {
+                    provider: Provider::Codex,
+                    account_id: 1,
+                    sampled_unix: at,
+                    metrics_json: r#"[{"kind":"unknown"}]"#.into(),
+                }],
+            };
+            let (valid, invalid) = crate::records::validated_samples(Provider::Codex, batch);
+            assert!(valid.is_empty());
+            assert_eq!(invalid, Some(newest));
+        }
+    }
+
+    #[test]
     fn matching_current_window_and_recent_observation_are_required() {
         let rows = history();
-        for (expected, updated, now) in [
-            (4, Some(NOW), NOW),
-            (3, None, NOW),
-            (3, Some(NOW - 1), NOW),
-            (3, Some(NOW), NOW - 1),
-            (3, Some(NOW), NOW + 361),
+        for (updated, now) in [
+            (None, NOW),
+            (Some(NOW - 1), NOW),
+            (Some(NOW), NOW - 1),
+            (Some(NOW), NOW + 361),
         ] {
-            assert!(Recent::new(&rows, expected, Provider::Codex, updated, now, 180).is_none());
+            assert!(Recent::new(&rows, Provider::Codex, updated, now, 180).is_none());
         }
         let recent = window(&rows);
         assert!(recent.estimate(&point(NOW, 23, END).metrics[0]).is_none());
@@ -313,7 +381,7 @@ mod tests {
             let mut rows = history();
             rows[2] = first;
             assert!(
-                Recent::new(&rows, rows.len(), Provider::Codex, Some(NOW), NOW, 180)
+                Recent::new(&rows, Provider::Codex, Some(NOW), NOW, 180)
                     .and_then(|recent| recent.estimate(current))
                     .is_none()
             );
@@ -347,7 +415,7 @@ mod tests {
             point(NOW - 150, 25, NOW + 3600),
             point(NOW - 300, 26, NOW + 3600),
         ];
-        let usage = window(&rows).estimate(&rows[0].metrics[0]).unwrap();
+        let usage = &window(&rows).estimate(&rows[0].metrics[0]).unwrap()[0];
         assert_eq!(usage.points_per_hour, "24");
         assert_eq!(usage.exhaustion, None);
     }

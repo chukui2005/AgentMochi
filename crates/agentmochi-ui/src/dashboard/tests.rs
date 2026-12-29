@@ -89,11 +89,11 @@ fn timed_quotas(n: usize) -> Board {
     q.key = "quota/short".into();
     q.label = "5 h".into();
     q.reset = Some(AT + 5000);
-    q.recent = Some(crate::RecentUsage {
+    q.recent = vec![crate::RecentUsage {
         points_per_hour: "60.5".into(),
         valid_through: AT + 300,
         exhaustion: Some(AT + 61),
-    });
+    }];
     b
 }
 
@@ -118,7 +118,12 @@ fn rate_and_eta_yield_to_inspection_switches_and_renewal() {
         let (_, live) = frame(&mut v, &b);
         let [x, _, w, _] = live.bounds(rate);
         let [a, _, width, _] = live.bounds(&b.entries[0].series[0].trend_title(en));
-        assert!(a + width + 9. <= x && x + w <= 321.);
+        let (button, _) = v
+            .controls
+            .iter()
+            .find(|(_, hit)| matches!(hit, Hit::Cycle(..)))
+            .unwrap();
+        assert!(a + width + 10. <= x && x + w + 12. <= button[0]);
         assert_eq!(live.bounds(eta)[1], 473.);
         assert_eq!(v.next_reading_change(), Some(AT + 1));
         let check_hidden = |t: Trace| assert!(!t.0.iter().any(|(_, l)| l == rate || l == eta));
@@ -153,13 +158,31 @@ fn rate_and_eta_yield_to_inspection_switches_and_renewal() {
 fn hovering_an_empty_plot_does_not_hide_the_period_note() {
     let mut b = timed_quotas(1);
     let s = &mut b.entries[0].series[0];
-    s.recent = None;
+    s.recent.clear();
     s.points.truncate(1);
     let mut v = View::new(None, true);
     let note = |t: Trace| t.0.into_iter().find(|(_, l)| l.contains("pace")).unwrap();
     let before = note(frame(&mut v, &b).1);
     v.move_pointer([100., 355.]);
     assert_eq!(note(frame(&mut v, &b).1), before);
+}
+
+#[test]
+fn a_rolling_rate_replaces_the_old_one_without_waiting_for_a_reload() {
+    let mut b = timed_quotas(1);
+    b.entries[0].series[0].recent.push(crate::RecentUsage {
+        points_per_hour: "9".into(),
+        valid_through: AT + 310,
+        exhaustion: Some(AT + 420),
+    });
+    let mut v = View::new(None, true);
+    v.update(Some(&b));
+    for (time, rate, until) in [(300, "60.5 pp/h", 301), (301, "9 pp/h", 311)] {
+        let mut t = Trace::default();
+        v.draw(&mut t, Some(&b), AT + time, false);
+        assert!(t.0.iter().any(|(_, s)| s == rate));
+        assert_eq!(v.next_reading_change(), Some(AT + until));
+    }
 }
 
 #[test]

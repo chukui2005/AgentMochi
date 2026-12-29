@@ -184,18 +184,19 @@ pub fn load(root: &Path, urgent: &[agentmochi_core::model::Account]) -> Board {
         let a = local.account;
         let history = reader
             .as_mut()
-            .and_then(|db| db.latest_samples(a.provider, a.id, 168, now).ok());
+            .and_then(|db| db.latest_sample_batch(a.provider, a.id, 168, now).ok());
         let history_error = history.is_none();
-        let data = history.unwrap_or_default();
-        // latest_samples returns newest first, including same-second corrections.
-        let recent_count =
-            data.partition_point(|s| s.sampled_unix >= now.saturating_sub(QUOTA_WINDOW_SECONDS));
-        let history = records::report(a.provider, a.id, data).samples;
-        let recent = if local.observation.state == DataState::Ok && local.session_expires.is_none()
+        let (history, invalid) =
+            records::validated_samples(a.provider, history.unwrap_or_default());
+        let start = now.saturating_sub(QUOTA_WINDOW_SECONDS);
+        let intact = invalid.is_none_or(|t| t < start);
+        let recent = if intact
+            && local.observation.state == DataState::Ok
+            && local.session_expires.is_none()
         {
+            let count = history.partition_point(|s| s.sampled_unix >= start);
             recent::Recent::new(
-                &history,
-                recent_count,
+                &history[..count],
                 a.provider,
                 local.observation.last_success_unix,
                 now,
@@ -211,7 +212,7 @@ pub fn load(root: &Path, urgent: &[agentmochi_core::model::Account]) -> Board {
             {
                 item.value = None;
             } else if let Some(recent) = &recent {
-                item.recent = recent.estimate(m);
+                item.recent = recent.estimate(m).unwrap_or_default();
             }
             item
         };

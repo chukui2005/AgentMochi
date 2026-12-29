@@ -159,11 +159,11 @@ fn desktop_dashboard_switching() {
             q.key = "quota/weekly".into();
             q.reset = Some(now + 3600);
             q.points = vec![(now - 300, 56.), (now - 150, 55.), (now, 54.)];
-            q.recent = Some(agentmochi_ui::RecentUsage {
+            q.recent = vec![agentmochi_ui::RecentUsage {
                 points_per_hour: "24".into(),
                 valid_through: now + 1,
                 exhaustion: None,
-            });
+            }];
             STATE.with_borrow_mut(|s| {
                 let popup = s.as_mut().unwrap();
                 popup.board = Some(temporary);
