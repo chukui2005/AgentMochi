@@ -5,6 +5,7 @@ Start menu destinations from the generated installer. Test setup files stay in
 a private temporary directory and must never be distributed.
 """
 import argparse
+from contextlib import contextmanager
 from pathlib import Path
 import os
 import tempfile
@@ -44,9 +45,21 @@ def read(key, value):
         return None
 
 
-def run_test(temp, args):
-    before = registration()
+@contextmanager
+def temporary_registration():
     base = 'Software\\AgentMochi-QA-' + uuid.uuid4().hex
+    try:
+        yield base
+    finally:
+        for key in (base + r'\ARP', base + r'\Startup', base):
+            try:
+                winreg.DeleteKeyEx(winreg.HKEY_CURRENT_USER, key, VIEW, 0)
+            except FileNotFoundError:
+                pass
+
+
+def run_test(temp, args, base):
+    before = registration()
     arp, startup = base + r'\ARP', base + r'\Startup'
     script = redirect_script(base, temp)
     env = dict(os.environ, TEMP=str(temp), TMP=str(temp), APPDATA=str(temp), LOCALAPPDATA=str(temp))
@@ -106,14 +119,9 @@ def run_test(temp, args):
         set_startup(f'"{exe}" tray')
         remove()
         require(read(startup, 'AgentMochi') is None, 'owned startup orphaned')
-        require(registration() == before, 'real registration changed')
         print('PASS redirected HKCU, menu, upgrade, restore, uninstall and startup ownership')
     finally:
-        for key in (arp, startup, base):
-            try:
-                winreg.DeleteKeyEx(winreg.HKEY_CURRENT_USER, key, VIEW, 0)
-            except FileNotFoundError:
-                pass
+        require(registration() == before, 'real registration changed')
 
 
 if __name__ == '__main__':
@@ -124,4 +132,5 @@ if __name__ == '__main__':
     for key, value in vars(opts).items():
         setattr(opts, key, value.resolve(strict=True))
     with tempfile.TemporaryDirectory(dir=opts.work, prefix='profile-qa-') as tmp:
-        run_test(Path(tmp), opts)
+        with temporary_registration() as key:
+            run_test(Path(tmp), opts, key)

@@ -1,4 +1,5 @@
 //! GitHub's public feed is a hint. Only the embedded project key authenticates a release.
+use agentmochi_core::scheduler::{Clock, MAX_RATE_LIMIT_SECONDS, SystemClock};
 use agentmochi_core::update::{
     Artifact, CURRENT, Issue, MANIFEST_LIMIT, Release, Result, Signed, cancelled, version,
 };
@@ -46,7 +47,6 @@ fn client() -> Result<Client> {
 }
 struct Reply<T> {
     status: u16,
-    retry: Option<Issue>,
     size: Option<u64>,
     target: Option<String>,
     body: T,
@@ -69,7 +69,7 @@ fn rate_limit(status: u16, headers: &reqwest::header::HeaderMap, now: i64) -> Op
     if status == 403 && !exhausted && delay.is_none() {
         return Some(Issue::Forbidden);
     }
-    let valid = |&at: &i64| at > now && at <= now.saturating_add(86_400);
+    let valid = |&at: &i64| at > now && at <= now.saturating_add(MAX_RATE_LIMIT_SECONDS);
     let at = delay
         .and_then(|n| now.checked_add(n))
         .filter(valid)
@@ -120,13 +120,6 @@ fn request<T>(
                 url = url.join(&target).map_err(|_| Issue::Location)?;
             }
             404 => return Err(Issue::NotFound),
-            403 | 429 => {
-                return Err(r.retry.unwrap_or(if r.status == 429 {
-                    Issue::RateLimited(None)
-                } else {
-                    Issue::Forbidden
-                }));
-            }
             _ => return Err(Issue::Network),
         }
     }
@@ -140,13 +133,11 @@ fn fetch(c: &Client, url: &Url, timeout: Duration) -> Result<Reply<Response>> {
         .send()
         .map_err(|_| Issue::Network)?;
     let status = body.status().as_u16();
-    let now = std::time::UNIX_EPOCH
-        .elapsed()
-        .unwrap_or_default()
-        .as_secs() as i64;
+    if let Some(issue) = rate_limit(status, body.headers(), SystemClock.now_unix()) {
+        return Err(issue);
+    }
     Ok(Reply {
         status,
-        retry: rate_limit(status, body.headers(), now),
         size: body.content_length(),
         target: body
             .headers()
@@ -265,7 +256,6 @@ pub fn sprite(pack: Pack, cancel: &AtomicBool) -> sprites::Result<impl Read + '_
         })?;
         Ok(Reply {
             status: body.status().as_u16(),
-            retry: None,
             size: body.content_length(),
             target: body
                 .headers()
@@ -387,7 +377,6 @@ mod tests {
     fn empty(status: u16, target: Option<&str>, size: Option<u64>) -> Result<Reply<()>> {
         Ok(Reply {
             status,
-            retry: None,
             target: target.map(String::from),
             size,
             body: (),

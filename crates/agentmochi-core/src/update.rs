@@ -9,13 +9,13 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 mod state;
-pub use state::{Info, Job, Policy, automatic_due, check, load, selected, set_automatic};
+pub use state::{Download, Info, Job, Policy, automatic_due, check, load, selected, set_automatic};
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 pub const MANIFEST_LIMIT: u64 = 4096;
 const PIN: &str = include_str!("../../../packaging/update-key.pub");
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 pub enum Issue {
     #[error("Update service unavailable")]
     Network,
@@ -47,6 +47,17 @@ pub enum Issue {
     Cancelled,
 }
 impl Issue {
+    pub fn bounded(self, now: i64) -> Self {
+        match self {
+            Self::RateLimited(Some(at))
+                if at > now.saturating_add(crate::scheduler::MAX_RATE_LIMIT_SECONDS) =>
+            {
+                Self::RateLimited(None)
+            }
+            _ => self,
+        }
+    }
+
     pub fn label(self, en: bool) -> &'static str {
         let (zh, eng) = match self {
             Self::Network => ("无法连接 GitHub，稍后再试。", "Could not reach GitHub."),

@@ -81,7 +81,11 @@ Var Updating
 !macro Fail code label
     ${If} $Updating == "1"
         ; The settings process has already handed off. Never fail silently.
-        MessageBox MB_OK|MB_ICONEXCLAMATION "$(RetryUpdate)"
+        !ifdef TEST_AFTER_SWAP
+            MessageBox MB_OK|MB_ICONEXCLAMATION "$(RetryUpdate)" /SD IDOK
+        !else
+            MessageBox MB_OK|MB_ICONEXCLAMATION "$(RetryUpdate)"
+        !endif
     ${Else}
         MessageBox MB_OK|MB_ICONEXCLAMATION "$(${label})" /SD IDOK
     ${EndIf}
@@ -90,20 +94,17 @@ Var Updating
 !macroend
 
 !macro CheckFree file label
+    !insertmacro CheckFreeWithRetries "${file}" ${label} 10
+!macroend
+
+!macro CheckFreeWithRetries file label retries
     ; Do not attempt to stop a process. A write handle also detects mapped executables.
     ; Never follow a redirected product file, or begin a swap with a read-only file.
     System::Call 'kernel32::GetFileAttributesW(w "${file}") i.r5'
     IntOp $5 $5 & 0x411 ; FILE_ATTRIBUTE_REPARSE_POINT | DIRECTORY | READONLY
     StrCmp $5 0 0 ${label}
-    ; A just-exited process can still have its image mapped. Recheck for
-    ; at most one second, without sharing, forcing release, or bypassing a lock.
-    StrCpy $R8 10
-    !if "${file}" == "$INSTDIR\${APP}"
-        ${If} $Updating == "1"
-            ; The tray may still be stopping background workers.
-            StrCpy $R8 150
-        ${EndIf}
-    !endif
+    ; A just-exited process can still have its image mapped.
+    StrCpy $R8 ${retries}
     ${Do}
         System::Call 'kernel32::CreateFileW(w "${file}", i 0x40000000, i 0, p 0, i 3, i 128, p 0) p.r6 ?e'
         Pop $R9
@@ -289,9 +290,19 @@ Function AwaitEditor
     StrCmp $2 "$INSTDIR\${APP}" 0 rejected
     System::Call 'kernel32::OpenEventW(i 2, i 0, w "Local\AgentMochi.Update.$UpdatePid") p.r2'
     StrCmp $2 0 rejected
+    System::Call 'kernel32::OpenEventW(i 0x100000, i 0, w "Local\AgentMochi.Update.$UpdatePid.Accepted") p.r4'
+    StrCmp $4 0 rejected
     System::Call 'kernel32::SetEvent(p r2) i.r3'
     System::Call 'kernel32::CloseHandle(p r2)'
     StrCmp $3 0 rejected
+    ; Application exit alone cannot acknowledge readiness after a timeout.
+    ; Prefer consent if both objects are signaled. Exit alone cancels immediately.
+    System::Call '*(p r4, p r1) p.r5'
+    StrCmp $5 0 rejected
+    System::Call 'kernel32::WaitForMultipleObjects(i 2, p r5, i 0, i 15000) i.r3'
+    System::Free $5
+    System::Call 'kernel32::CloseHandle(p r4)'
+    StrCmp $3 0 0 rejected
     StrCpy $Updating "1"
     System::Call 'kernel32::WaitForSingleObject(p r1, i 30000) i.r3'
     System::Call 'kernel32::CloseHandle(p r1)'
@@ -379,8 +390,11 @@ Section "AgentMochi"
             ${If} $Mode == "user"
                 !insertmacro CheckRegistration occupied
             ${EndIf}
+            ; The tray may still be stopping background workers.
+            !insertmacro CheckFreeWithRetries "$INSTDIR\${APP}" occupied 150
+        ${Else}
+            !insertmacro CheckFree "$INSTDIR\${APP}" occupied
         ${EndIf}
-        !insertmacro CheckFree "$INSTDIR\${APP}" occupied
         !insertmacro CheckImage "$INSTDIR\${APP}" "$Before" occupied
         StrCpy $Restore $Backup
         ${If} $Before != "${VERSION}"

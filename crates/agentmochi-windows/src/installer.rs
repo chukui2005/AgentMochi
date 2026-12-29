@@ -21,14 +21,14 @@ use windows_sys::Win32::{
     },
     System::{
         Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegGetValueW},
-        Threading::{CREATE_NO_WINDOW, CreateEventW, WaitForMultipleObjects},
+        Threading::{CREATE_NO_WINDOW, CreateEventW, SetEvent, WaitForMultipleObjects},
         WindowsProgramming::GetPrivateProfileStringW,
     },
 };
 use windows_sys::core::w;
 
 fn registration(name: &str) -> Option<String> {
-    let mut data = [0u16; 1024];
+    let mut data = [0u8; 2048];
     let mut bytes = size_of_val(&data) as u32;
     let status = unsafe {
         RegGetValueW(
@@ -41,10 +41,10 @@ fn registration(name: &str) -> Option<String> {
             &mut bytes,
         )
     };
-    if status != 0 || bytes < 2 || !bytes.is_multiple_of(2) {
+    if status != 0 {
         return None;
     }
-    String::from_utf16(&data[..bytes as usize / 2 - 1]).ok()
+    crate::autostart::decode_reg_sz(data.get(..bytes as usize)?)
 }
 
 fn matches_installation(exe: &Path, location: &Path) -> bool {
@@ -133,19 +133,26 @@ pub fn start(package: &Release, dir: &Path, cancel: &AtomicBool) -> Result<()> {
     launch(&file)
 }
 
-fn launch(file: &Path) -> Result<()> {
-    let pid = process::id();
-    let name = crate::wide(&format!(r"Local\AgentMochi.Update.{pid}"));
+fn handshake_event(name: &str) -> Result<OwnedHandle> {
+    let name = crate::wide(name);
     let event = unsafe { CreateEventW(null(), 0, 0, name.as_ptr()) };
     if event.is_null() {
         return Err(Issue::Installer);
     }
     let existing = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     // CreateEvent returned a non-null owned handle, including on collision.
-    let ready = unsafe { OwnedHandle::from_raw_handle(event) };
+    let handle = unsafe { OwnedHandle::from_raw_handle(event) };
     if existing {
         return Err(Issue::Busy);
     }
+    Ok(handle)
+}
+
+fn launch(file: &Path) -> Result<()> {
+    let pid = process::id();
+    let name = format!(r"Local\AgentMochi.Update.{pid}");
+    let ready = handshake_event(&name)?;
+    let accepted = handshake_event(&format!("{name}.Accepted"))?;
     let setup = Command::new(file)
         .args(["/S", &format!("/MOCHIUPDATE={pid}")])
         .creation_flags(CREATE_NO_WINDOW)
@@ -158,7 +165,8 @@ fn launch(file: &Path) -> Result<()> {
     // A spawn alone does not imply setup accepted this app. Keep running
     // if Windows blocks setup, it rejects the target, or it times out.
     let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 15_000) };
-    if wait != WAIT_OBJECT_0 + 1 {
+    // After a timeout a late setup must not interpret an ordinary exit as consent.
+    if wait != WAIT_OBJECT_0 + 1 || unsafe { SetEvent(accepted.as_raw_handle()) } == 0 {
         return Err(Issue::Installer);
     }
     Ok(())

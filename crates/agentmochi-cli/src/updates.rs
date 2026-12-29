@@ -30,28 +30,26 @@ pub fn execute(root: &Path, job: Job, cancel: &AtomicBool) -> Result<Info> {
             || remote::discover(cancel),
         ),
         Job::Download { version, kind } => {
-            let package = update::selected(root, &version)?;
-            let dir = directory()?;
-            let file = remote::download(&package, kind, &dir, cancel)?;
-            let mut info = update::load(root)?;
-            if info.latest.as_deref() != Some(&version) {
-                return Err(Issue::Manifest);
-            }
-            #[cfg(windows)]
-            {
-                info.can_install = kind == update::Artifact::Installer
-                    && info.newer()
-                    && agentmochi_windows::installer::registered();
-            }
-            info.downloaded = Some(file);
+            let (package, mut info) = update::selected(root, &version)?;
+            // A concurrent check can offer a newer release during the transfer.
+            // Return the file we verified. Installation rechecks the cache.
+            let file = remote::download(&package, kind, &directory()?, cancel)?;
+            info.downloaded = Some(update::Download {
+                path: file,
+                kind,
+                #[cfg(windows)]
+                managed: kind == update::Artifact::Installer
+                    && agentmochi_windows::installer::registered(),
+                #[cfg(not(windows))]
+                managed: false,
+            });
             Ok(info)
         }
         #[cfg(windows)]
         Job::Install { version } => {
-            let package = update::selected(root, &version)?;
-            let info = update::load(root)?;
-            if !info.newer() || info.latest.as_deref() != Some(&version) {
-                return Err(Issue::Manifest);
+            let (package, info) = update::selected(root, &version)?;
+            if !info.newer() {
+                return Err(Issue::Downgrade);
             }
             agentmochi_windows::installer::start(&package, &directory()?, cancel)?;
             Ok(info)

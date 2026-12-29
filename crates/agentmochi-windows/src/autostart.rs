@@ -29,7 +29,7 @@ const INVALID_VALUE_MARKER: &str = "<无法识别或非法的 Run 值>";
 
 /// 严格解析 REG_SZ 字节：偶数长度、合法 UTF-16、单个末尾 NUL，无嵌入 NUL。
 #[cfg(windows)]
-fn decode_reg_sz(bytes: &[u8]) -> Option<String> {
+pub(crate) fn decode_reg_sz(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return None;
     }

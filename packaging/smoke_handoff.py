@@ -11,12 +11,10 @@ from pathlib import Path
 import subprocess as sp
 import tempfile
 import time
-import uuid
-import winreg
 
-from build_release import VERSION, run
+from build_release import VERSION, compile_installer, run
 from smoke_install import digest, invoke, registration, require
-from smoke_registration import VIEW, read, redirect_script
+from smoke_registration import read, redirect_script, temporary_registration
 
 
 def fixture(root, args):
@@ -47,18 +45,12 @@ fn main() {
 def exercise(root, args, key):
     binary = fixture(root, args)
     script = redirect_script(key, root)
-    # A failed swap reports an error after the tray is gone. Acknowledge
-    # the test copy's modal dialog without any desktop interaction.
-    script.write_text(script.read_text("utf8").replace('"$(RetryUpdate)"',
-                                                       '"$(RetryUpdate)" /SD IDOK'), "utf8")
     baseline, setup, fault = [root / (v + ".exe") for v in ("first", "second", "fault")]
     old = run(args.baseline, "--version").decode("ascii").strip().split()[-1]
     for image, version, dest in [(args.baseline, old, baseline), (binary, VERSION, setup),
                                  (binary, VERSION, fault)]:
-        flags = ["/DTEST_AFTER_SWAP"] if dest == fault else []
-        run(args.compiler, "/WX", "/V2", "/INPUTCHARSET", "UTF8", *flags,
-            f"/DVERSION={version}", f"/DBINARY={image}", f"/DICON_PATH={args.icon}",
-            f"/DOUTPUT={dest}", script)
+        compile_installer(args.compiler, args.icon, image, dest, version,
+                          fault=dest == fault, script=script)
     before = registration()
     env = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE")}
     env.update(dict.fromkeys(("APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "HOME",
@@ -71,6 +63,8 @@ def exercise(root, args, key):
     original = digest(app)
     invoke(setup, f"/S /MOCHIUPDATE={os.getpid()}", env, 31)
     require(digest(app) == original and not started.exists(), "unrelated caller was accepted")
+    handoff(setup, app, env, 31, accept=False)
+    require(digest(app) == original and not started.exists(), "ordinary exit authorized an update")
     handoff(fault, app, env, 32)
     require(digest(app) == original and not started.exists(), "failed swap restarted or replaced app")
     require(read(key + r"\ARP", "DisplayVersion") == old, "failed swap changed registration")
@@ -85,17 +79,18 @@ def exercise(root, args, key):
     require(digest(target / "agentmochi.previous.exe") == original, "backup lost")
     invoke(target / "AgentMochi-uninstall.exe", f"/S /ROLLBACK _?={target}", env)
     require(digest(app) == original and registration() == before, "rollback failed")
-    print("PASS rejected foreign caller and missing event, waited for editor, "
+    print("PASS rejected foreign caller, missing event and unacknowledged exit, waited for editor, "
           "recovered from failed swap, upgraded, launched one tray, rolled back, preserved registration")
 
 
-def handoff(setup, app, env, expected):
+def handoff(setup, app, env, expected, *, accept=True):
     root = app.parent.parent
     original = digest(app)
     kernel = ct.WinDLL("kernel32", use_last_error=True)
     kernel.CreateEventW.argtypes = [win.LPVOID, win.BOOL, win.BOOL, win.LPCWSTR]
     kernel.CreateEventW.restype = win.HANDLE
     kernel.WaitForSingleObject.argtypes = [win.HANDLE, win.DWORD]
+    kernel.SetEvent.argtypes = [win.HANDLE]
     kernel.CloseHandle.argtypes = [win.HANDLE]
     # The older settings child waits on its inherited input pipe. EOF releases
     # it without displaying a form, changing preferences or touching the tray.
@@ -104,19 +99,25 @@ def handoff(setup, app, env, expected):
         cmd = f"/S /MOCHIUPDATE={editor.pid}"
         invoke(setup, cmd, env, 31)
         require(editor.poll() is None, "setup stopped the editor before readiness")
-        event = kernel.CreateEventW(None, False, False, rf"Local\AgentMochi.Update.{editor.pid}")
+        name = rf"Local\AgentMochi.Update.{editor.pid}"
+        event = kernel.CreateEventW(None, False, False, name)
         require(event and ct.get_last_error() != 183, "could not create fresh event")
+        accepted = kernel.CreateEventW(None, False, False, name + ".Accepted")
+        require(accepted and ct.get_last_error() != 183, "could not create acceptance event")
         try:
             with sp.Popen(f'"{setup}" {cmd}', cwd=root, env=env,
                           creationflags=sp.CREATE_NO_WINDOW) as updater:
                 ready = kernel.WaitForSingleObject(event, 12000)
                 waiting = updater.poll() is None and digest(app) == original
+                if accept:
+                    require(kernel.SetEvent(accepted), "could not acknowledge setup")
                 editor.stdin.close()
                 editor.wait(timeout=8)
                 result = updater.wait(timeout=45)
                 require(ready == 0 and waiting, f"handoff not ready, setup returned {result}")
                 require(result == expected, f"unexpected setup result after editor exit ({result})")
         finally:
+            kernel.CloseHandle(accepted)
             kernel.CloseHandle(event)
 
 
@@ -126,12 +127,5 @@ if __name__ == "__main__":
         parser.add_argument("--" + flag, type=lambda raw: Path(raw).resolve(strict=True), required=True)
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=options.work, prefix="handoff-") as tmp:
-        base = "Software\\AgentMochi-QA-" + uuid.uuid4().hex
-        try:
+        with temporary_registration() as base:
             exercise(Path(tmp), options, base)
-        finally:
-            for key in (base + r"\ARP", base + r"\Startup", base):
-                try:
-                    winreg.DeleteKeyEx(winreg.HKEY_CURRENT_USER, key, VIEW, 0)
-                except FileNotFoundError:
-                    pass

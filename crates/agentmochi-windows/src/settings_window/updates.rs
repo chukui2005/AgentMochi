@@ -21,7 +21,6 @@ pub(super) struct Form {
     pub info: Info,
     pending: Option<Pending>,
     error: Option<Issue>,
-    check_error: Option<Issue>,
     pub(super) confirming: bool,
 }
 fn hint(u: &mut Ui, text: impl Into<String>) {
@@ -94,18 +93,13 @@ impl Form {
                     && info.latest == self.info.latest
                 {
                     info.downloaded = self.info.downloaded.take();
-                    info.can_install = self.info.can_install;
-                }
-                if matches!(job, Job::Check) || info.checked != self.info.checked {
-                    self.check_error = None;
                 }
                 self.info = info;
             }
-            Err(e) if matches!(job, Job::Check) => self.check_error = Some(e),
+            Err(e) if matches!(job, Job::Check) => self.info.check_error = Some(e),
             Err(e) if matches!(job, Job::Install { .. } | Job::Download { .. }) => {
                 if !matches!(e, Issue::Installer | Issue::Busy | Issue::Cancelled) {
                     self.info.downloaded = None;
-                    self.info.can_install = false;
                 }
                 self.error = Some(e);
             }
@@ -115,7 +109,7 @@ impl Form {
 }
 
 fn feedback(issue: Issue, en: bool, now: i64) -> String {
-    if let Issue::RateLimited(Some(at)) = issue {
+    if let Issue::RateLimited(Some(at)) = issue.bounded(now) {
         if at <= now {
             return if en {
                 "You can retry now."
@@ -138,7 +132,7 @@ pub(super) fn open_folder(state: &RefCell<Draft>, open: impl FnOnce(&Path) -> bo
     // ShellExecuteW may dispatch WM_PAINT before returning. Release the
     // draft borrow before calling it, including on the error path.
     let file = state.borrow().updates.info.downloaded.clone();
-    let Some(dir) = file.as_deref().and_then(Path::parent) else {
+    let Some(dir) = file.as_ref().and_then(|d| d.path.parent()) else {
         return;
     };
     let opened = open(dir);
@@ -175,27 +169,14 @@ impl Form {
             .is_some_and(|p| matches!(p.action, Job::Install { .. }))
     }
 
-    fn offer_install(&self) -> bool {
-        self.info.can_install
-            && self.info.newer()
-            && self.info.downloaded.as_ref().is_some_and(|p| {
-                let Some(version) = &self.info.latest else {
-                    return false;
-                };
-                Artifact::Installer
-                    .name(version)
-                    .is_ok_and(|file| p.file_name() == Some(file.as_ref()))
-            })
-    }
-
     pub fn draw(&mut self, ui: &mut Ui, en: bool, transferring: bool) -> Option<Command> {
         let t = |zh, eng| if en { eng } else { zh };
         let mut job = None;
         let mut action = None;
         let busy = self.pending.is_some();
-        let ready = self.offer_install();
+        let ready = self.info.offer_install();
         let now = agentmochi_ui::now();
-        let wait_until = match self.check_error {
+        let wait_until = match self.info.check_error.map(|e| e.bounded(now)) {
             Some(Issue::RateLimited(Some(at))) if at > now => Some(at),
             _ => None,
         };
@@ -225,7 +206,7 @@ impl Form {
                         }
                         _ => t("正在读取设置…", "Reading preferences…"),
                     }
-                } else if let Some(issue) = self.check_error {
+                } else if let Some(issue) = self.info.check_error {
                     &feedback(issue, en, now)
                 } else if self.info.failed {
                     t(
@@ -297,9 +278,13 @@ impl Form {
                             }
                         }
                     });
-                    if let Some(path) = &self.info.downloaded {
+                    if let Some(download) = &self.info.downloaded {
                         u.add_space(6.);
-                        let name = path.file_name().and_then(|v| v.to_str()).unwrap_or("");
+                        let name = download
+                            .path
+                            .file_name()
+                            .and_then(|v| v.to_str())
+                            .unwrap_or("");
                         hint(u, format!("{}   {name}", t("校验通过", "Verified")));
                         if ready && self.confirming {
                             hint(
@@ -391,7 +376,7 @@ impl Form {
                 action = Some(Command::Close);
             }
             if let Some(error) = self.error {
-                hint(u, feedback(error, en, agentmochi_ui::now()));
+                hint(u, feedback(error, en, now));
             }
         });
         if let Some(job) = job {
@@ -404,6 +389,7 @@ impl Form {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agentmochi_core::update::Download;
     use agentmochi_ui::surface::Surface;
 
     fn ready() -> Draft {
@@ -417,8 +403,11 @@ mod tests {
             checked: Some(1798906200),
             installer_bytes: 4691053,
             portable_bytes: 6103000,
-            downloaded: Some(Artifact::Installer.name("1.2.3").unwrap().into()),
-            can_install: true,
+            downloaded: Some(Download {
+                kind: Artifact::Installer,
+                managed: true,
+                path: Artifact::Installer.name("1.2.3").unwrap().into(),
+            }),
             ..Default::default()
         };
         draft
@@ -427,16 +416,15 @@ mod tests {
     #[test]
     fn only_newer_installer_in_managed_copy_offers_restart() {
         let mut page = ready().updates;
-        assert!(page.offer_install());
-        page.info.can_install = false;
-        assert!(!page.offer_install());
-        page.info.can_install = true;
-        page.info.downloaded = Some(Artifact::Portable.name("1.2.3").unwrap().into());
-        assert!(!page.offer_install());
-        page.info.downloaded = Some(Artifact::Installer.name(CURRENT).unwrap().into());
-        assert!(!page.offer_install());
+        assert!(page.info.offer_install());
+        page.info.downloaded.as_mut().unwrap().managed = false;
+        assert!(!page.info.offer_install());
+        page.info.downloaded.as_mut().unwrap().managed = true;
+        page.info.downloaded.as_mut().unwrap().kind = Artifact::Portable;
+        assert!(!page.info.offer_install());
+        page.info.downloaded.as_mut().unwrap().kind = Artifact::Installer;
         page.info.latest = Some(CURRENT.into());
-        assert!(!page.offer_install());
+        assert!(!page.info.offer_install());
         let mut page = ready().updates;
         page.complete(
             Job::Install {
@@ -444,7 +432,7 @@ mod tests {
             },
             Err(Issue::Package),
         );
-        assert!(!page.offer_install());
+        assert!(!page.info.offer_install());
         assert!(page.info.downloaded.is_none());
     }
 
@@ -501,7 +489,11 @@ mod tests {
             SettingsForm::from_parts(&Settings::default(), &Preferences::default(), 180),
             "",
         ));
-        let path = Path::new("updates").join("example.exe");
+        let path = Download {
+            path: Path::new("updates").join("example.exe"),
+            managed: false,
+            kind: Artifact::Installer,
+        };
         state.borrow_mut().updates.info.downloaded = Some(path.clone());
         for ok in [false, true] {
             open_folder(&state, |dir| {
@@ -524,10 +516,18 @@ mod tests {
         let limit = Issue::RateLimited(Some(1800000012));
         page.complete(Job::Check, Err(limit));
         assert_eq!(page.info.checked, Some(10));
-        assert_eq!(page.check_error, Some(limit));
+        assert_eq!(page.info.check_error, Some(limit));
+        let saved = page.info;
+        let mut page = Form::default();
+        page.complete(Job::View, Ok(saved));
+        assert_eq!(page.info.check_error, Some(limit));
         for en in [false, true] {
             assert!(feedback(limit, en, 1800000000).contains(":12"));
             assert!(!feedback(limit, en, 1800000012).contains(":12"));
+            assert_eq!(
+                feedback(Issue::RateLimited(Some(i64::MAX)), en, 100),
+                Issue::RateLimited(None).label(en)
+            );
         }
         page.complete(
             Job::Check,
@@ -537,7 +537,7 @@ mod tests {
             }),
         );
         assert_eq!(page.info.checked, Some(20));
-        assert_eq!(page.check_error, None);
+        assert_eq!(page.info.check_error, None);
     }
 
     #[test]
@@ -560,7 +560,11 @@ mod tests {
             }
             if n == 2 {
                 draft.form.language = Language::EnUs;
-                info.downloaded = Some(Artifact::Installer.name(CURRENT).unwrap().into());
+                info.downloaded = Some(Download {
+                    path: Artifact::Installer.name(CURRENT).unwrap().into(),
+                    kind: Artifact::Installer,
+                    managed: false,
+                });
             }
             for _ in 0..2 {
                 s.frame(824, 574, 1., |u| {
