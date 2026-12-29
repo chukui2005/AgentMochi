@@ -1,6 +1,6 @@
 # 精灵接入与素材来源（0.0.12 · 任务 5.5）
 
-以下保留早期版本的实现与验收记录。公开包的外置素材范围和高清格式见[当前皮肤指南](skins.md)。
+以下保留早期版本的实现与验收记录。公开包的外置素材范围和高清格式见[当前皮肤指南](skins.md)。 当前开发分支的精灵和文字卡共用提醒位置，多账号文字合并和抑制规则见[提醒说明](alerts.md)。
 
 [文档目录](README.md) · [精灵设计边界](ai-characters.md) · [风险与提醒](alerts.md) · [素材目录说明](../crates/agentmochi-windows/assets/characters/README.md)
 

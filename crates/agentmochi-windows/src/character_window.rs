@@ -1,19 +1,19 @@
-//! 精灵透明分层窗口（按服务绑定、按事件播放）。
-//!
-//! 使用 `UpdateLayeredWindow` 逐像素预乘 Alpha；窗口无边框、无任务栏按钮、不抢焦点。
-//! 仅在预警时播放一次，结束隐藏并释放位图。
+//! Shared non-activating alert window for sprites and text.
+//! 使用逐像素预乘 Alpha，无边框、无任务栏按钮、不抢焦点。结束后隐藏并释放位图。
+mod notice;
 use crate::{
-    UiEvent,
+    UiEvent, alert_position,
     character::{CharacterState, FrameSet, HdStream, animation},
-    interact::{Request, SpriteSource, View},
-    overlay::{create_font, normalize_dpi, primary_monitor, scale},
+    interact::{Preview, Request, SpriteCue, SpriteSource, View},
+    overlay::{create_font, normalize_dpi, scale},
     tray::post_request,
     wide,
 };
 use agentmochi_core::{
-    alerts::{EventKind, MUTE_ONE_HOUR_SECONDS},
+    alerts::MUTE_ONE_HOUR_SECONDS,
     model::Provider,
-    settings::localized,
+    scheduler::{Clock, SystemClock},
+    settings::{AlertPosition, AlertSettings, Language, localized},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -33,7 +33,7 @@ use windows_sys::Win32::{
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
-        HiDpi::GetDpiForSystem,
+        HiDpi::GetDpiForWindow,
         WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
             DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST,
@@ -432,33 +432,51 @@ impl Drop for Surface {
     }
 }
 
-struct Presentation {
-    kind: EventKind,
-    title: String,
-    alert: Option<UiEvent>,
+enum Visual {
+    Sprite {
+        state: CharacterState,
+        title: String,
+    },
+    Text(notice::Card),
 }
 
-fn may_preview(event: Option<&Presentation>) -> bool {
-    event.is_none_or(|e| e.alert.is_none())
-}
+impl Visual {
+    fn enabled(&self, settings: &AlertSettings) -> bool {
+        match self {
+            Self::Text(_) => settings.toast_enabled,
+            Self::Sprite { .. } => settings.character_enabled,
+        }
+    }
 
-pub(crate) fn alert_priority(kind: EventKind) -> u8 {
-    match kind {
-        EventKind::Wilted => 3,
-        EventKind::Panic => 2,
-        EventKind::Sleepy => 1,
-        EventKind::Error | EventKind::Recovered => 0,
+    fn interval(&self) -> u32 {
+        match self {
+            Self::Text(_) => 200,
+            Self::Sprite { .. } => STEP_MS as u32,
+        }
+    }
+
+    fn size_dip(&self) -> (i32, i32) {
+        match self {
+            Self::Text(_) => notice::size(96),
+            Self::Sprite { .. } => (WIDTH_DIP, HEIGHT_DIP),
+        }
     }
 }
 
-fn may_interrupt(current: Option<&Presentation>, next: &UiEvent) -> bool {
-    crate::event_shows_character(next.kind)
-        && current.and_then(|p| p.alert.as_ref()).is_none_or(|old| {
-            let rank = alert_priority(next.kind);
-            rank > alert_priority(old.kind)
-                || (rank == alert_priority(old.kind)
-                    && (next.provider, next.account_id) != (old.provider, old.account_id))
-        })
+struct Presentation {
+    visual: Visual,
+    alert: Option<UiEvent>,
+    position: AlertPosition,
+}
+
+impl Presentation {
+    fn expired(&self, elapsed_ms: u128) -> bool {
+        elapsed_ms >= DURATION_MS as u128
+            || self
+                .alert
+                .as_ref()
+                .is_some_and(|e| e.quota_expired_at(SystemClock.now_unix()))
+    }
 }
 
 // An inactive Win32 test desktop reports QUNS_BUSY even when it has no
@@ -468,7 +486,7 @@ thread_local! {
     static TEST_SUPPRESSION: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
-fn blocked() -> bool {
+pub(crate) fn blocked() -> bool {
     #[cfg(test)]
     if let Some(value) = TEST_SUPPRESSION.get() {
         return value;
@@ -503,11 +521,20 @@ impl CharState {
             .is_some_and(|shown| Rc::ptr_eq(shown, event))
     }
 
-    fn showing(&self, provider: Provider, account_id: u64) -> bool {
-        self.event
-            .as_ref()
-            .and_then(|p| p.alert.as_ref())
-            .is_some_and(|e| (e.provider, e.account_id) == (provider, account_id))
+    fn current_alert(&self) -> Option<&UiEvent> {
+        self.event.as_ref()?.alert.as_ref()
+    }
+
+    fn alert_for(&self, provider: Provider, account_id: u64) -> Option<&UiEvent> {
+        self.current_alert()
+            .filter(|e| (e.provider, e.account_id) == (provider, account_id))
+    }
+
+    fn can_play(&self, next: &UiEvent) -> bool {
+        crate::event_shows_character(next.kind)
+            && self
+                .current_alert()
+                .is_none_or(|old| next.priority() >= old.priority())
     }
 }
 
@@ -516,6 +543,8 @@ struct Shared {
     tray_hwnd: HWND,
     requests: Rc<RefCell<Vec<Request>>>,
     dpi: Cell<u32>,
+    suppressed: Cell<Option<Instant>>,
+    placing: Cell<bool>,
     closed: Cell<bool>,
 }
 
@@ -566,12 +595,14 @@ impl CharacterWindow {
         if hwnd.is_null() {
             return None;
         }
-        let dpi = normalize_dpi(unsafe { GetDpiForSystem() });
+        let dpi = normalize_dpi(unsafe { GetDpiForWindow(hwnd) });
         let shared = Rc::new(Shared {
             state: RefCell::new(CharState::idle()),
             tray_hwnd,
             requests,
             dpi: Cell::new(dpi),
+            suppressed: Cell::new(None),
+            placing: Cell::new(false),
             closed: Cell::new(false),
         });
         let window = Rc::new(Self {
@@ -594,95 +625,186 @@ impl CharacterWindow {
         self.shared.state.borrow().event.is_some() && unsafe { IsWindowVisible(self.hwnd) != 0 }
     }
 
-    /// True only when this account is covered by a visible alert. A duplicate
-    /// must neither restart the timer nor fall through to a Windows banner.
-    pub fn play(&self, event: UiEvent) -> bool {
-        if event.kind == EventKind::Recovered {
-            self.dismiss_account(event.provider, event.account_id);
+    /// Manual previews never block actual delivery or open an account.
+    pub(crate) fn active_alert(&self) -> bool {
+        self.shared.state.borrow().current_alert().is_some()
+    }
+
+    fn record_if_blocked(&self) -> bool {
+        if !blocked() {
             return false;
         }
+        self.shared.suppressed.set(Some(Instant::now()));
+        true
+    }
+
+    /// The tray can observe a short full-screen interval between frame ticks.
+    pub(crate) fn dismiss_if_blocked(&self) -> bool {
+        if !self.record_if_blocked() {
+            return false;
+        }
+        self.hide();
+        true
+    }
+
+    pub(crate) fn last_suppression(&self) -> Option<Instant> {
+        self.shared.suppressed.get()
+    }
+
+    /// A new status supersedes even a text card when sprites are disabled.
+    /// Exact repeats keep the original expiry and never enter the waiting queue.
+    pub(crate) fn reconcile_event(&self, next: &UiEvent) -> bool {
+        let st = self.shared.state.borrow();
+        let Some(old) = st.alert_for(next.provider, next.account_id) else {
+            return false;
+        };
+        if old.same_trigger(next) {
+            return true;
+        }
+        drop(st);
+        self.hide();
+        false
+    }
+
+    pub(crate) fn reconcile(
+        &self,
+        settings: &AlertSettings,
+        quiet: bool,
+        enabled: impl FnOnce(&UiEvent) -> bool,
+    ) {
         self.expire();
-        if !may_interrupt(self.shared.state.borrow().event.as_deref(), &event) {
-            return crate::event_shows_character(event.kind)
-                && self.playing()
-                && self
-                    .shared
-                    .state
-                    .borrow()
-                    .showing(event.provider, event.account_id);
+        let Some(shown) = self.shared.state.borrow().event.clone() else {
+            return;
+        };
+        if let Some(alert) = shown.alert.as_ref()
+            && (quiet || !shown.visual.enabled(settings) || !enabled(alert))
+        {
+            self.hide();
+        }
+    }
+
+    /// The router already reconciled same-account replacements and duplicates.
+    pub(crate) fn play(&self, mut event: UiEvent, position: AlertPosition) -> bool {
+        if !self.shared.state.borrow().can_play(&event) {
+            return false;
         }
 
-        self.present(
-            SpriteSource::Service(event.provider),
-            Presentation {
+        self.show_sprite(
+            SpriteCue {
+                source: SpriteSource::Service(event.provider),
                 kind: event.kind,
-                title: event.title.clone(),
-                alert: Some(event),
+                title: std::mem::take(&mut event.title),
             },
+            Some(event),
+            position,
         )
     }
 
-    pub fn preview(&self, source: SpriteSource, kind: EventKind, title: String) -> bool {
+    pub(crate) fn preview(&self, sample: Preview) -> bool {
         self.expire();
-        if !may_preview(self.shared.state.borrow().event.as_deref()) {
+        if !sample.position.valid() || self.active_alert() {
             return false;
         }
-        self.present(
-            source,
-            Presentation {
-                kind,
-                title,
-                alert: None,
-            },
-        )
+        if let Some(cue) = sample.skin {
+            self.show_sprite(cue, None, sample.position)
+        } else {
+            self.show_text(None, sample.language, 0, sample.position)
+        }
+    }
+
+    pub(crate) fn notify(&self, event: UiEvent, more: usize, position: AlertPosition) -> bool {
+        let language = event.language;
+        self.show_text(Some(event), language, more, position)
+    }
+
+    fn show_text(
+        &self,
+        alert: Option<UiEvent>,
+        language: Language,
+        more: usize,
+        position: AlertPosition,
+    ) -> bool {
+        let event = Presentation {
+            visual: Visual::Text(notice::Card { language, more }),
+            alert,
+            position,
+        };
+        self.publish(event, CharState::idle())
     }
 
     // A posted alert may arrive before the low-priority expiry timer.
     fn expire(&self) {
         let st = self.shared.state.borrow();
-        if st.playback.is_some() && st.started.elapsed().as_millis() >= DURATION_MS as u128 {
+        if st
+            .event
+            .as_ref()
+            .is_some_and(|event| event.expired(st.started.elapsed().as_millis()))
+        {
             drop(st);
             self.hide();
         }
     }
 
     pub(crate) fn dismiss_account(&self, provider: Provider, account_id: u64) {
-        if self.shared.state.borrow().showing(provider, account_id) {
+        if self
+            .shared
+            .state
+            .borrow()
+            .alert_for(provider, account_id)
+            .is_some()
+        {
             self.hide();
         }
     }
 
-    fn present(&self, source: SpriteSource, event: Presentation) -> bool {
+    fn show_sprite(&self, cue: SpriteCue, alert: Option<UiEvent>, position: AlertPosition) -> bool {
         if self.shared.closed.get() {
             return false;
         }
-        let state = CharacterState::from_event(event.kind);
-        let Some((stream, frames)) = animation(source, state) else {
-            // An unavailable upgrade must not leave this account's obsolete
-            // animation visible. Other accounts keep their own alert.
-            if let Some(alert) = event.alert {
-                self.dismiss_account(alert.provider, alert.account_id);
-            }
+        let state = CharacterState::from_event(cue.kind);
+        let Some((stream, frames)) = animation(cue.source, state) else {
             return false;
         };
-        if blocked() {
+        self.publish(
+            Presentation {
+                visual: Visual::Sprite {
+                    state,
+                    title: cue.title,
+                },
+                alert,
+                position,
+            },
+            CharState {
+                stream,
+                frames: Some(frames),
+                playback: Some(Playback::start(STEPS)),
+                ..CharState::idle()
+            },
+        )
+    }
+
+    fn publish(&self, event: Presentation, mut state: CharState) -> bool {
+        if event.expired(0) {
+            return false;
+        }
+        if self.shared.closed.get() || self.record_if_blocked() {
             self.hide();
             return false;
         }
+        // Never resize a visible, stale surface across screens.
+        if self.playing() {
+            self.hide();
+        }
+        let interval = event.visual.interval();
         let event = Rc::new(event);
-        let mut st = self.shared.state.borrow_mut();
-        st.event = Some(Rc::clone(&event));
-        st.surface = None; // New account or preview, do not reuse the old label.
-        st.stream = stream;
-        st.frames = Some(frames);
-        st.playback = Some(Playback::start(STEPS));
-        st.started = Instant::now();
-
-        drop(st);
-        self.ensure_placed();
+        state.event = Some(Rc::clone(&event));
+        *self.shared.state.borrow_mut() = state;
         // Loading a pack and drawing the first frame can span a change of
         // foreground window. Never expose a previous frame on a failed draw.
-        let ready = self.render_current() && !blocked();
+        let ready = self.ensure_placed(&event)
+            && self.render_current()
+            && !self.record_if_blocked()
+            && !event.expired(0);
         if !self.shared.state.borrow().is_current(&event) {
             return false;
         }
@@ -690,8 +812,9 @@ impl CharacterWindow {
             self.hide();
             return false;
         }
+        self.shared.state.borrow_mut().started = Instant::now();
         unsafe {
-            if SetTimer(self.hwnd, TIMER_ID, STEP_MS as u32, None) == 0 {
+            if SetTimer(self.hwnd, TIMER_ID, interval, None) == 0 {
                 self.hide();
                 return false;
             }
@@ -734,32 +857,48 @@ impl CharacterWindow {
         }
     }
 
-    fn ensure_placed(&self) {
-        let dpi = normalize_dpi(unsafe { GetDpiForSystem() });
-        if self.shared.dpi.replace(dpi) != dpi {
-            self.shared.state.borrow_mut().surface = None;
-        }
-        let (width, height, _, _, margin) = window_metrics(dpi);
-        let margin = margin + scale(12, dpi);
-        let (x, y) = primary_monitor()
-            .map(|info| {
-                (
-                    (info.work.right - width - margin).max(info.work.left),
-                    (info.work.bottom - height - margin).max(info.work.top),
+    fn ensure_placed(&self, event: &Presentation) -> bool {
+        let Some(work) = alert_position::work_area(event.position) else {
+            return false;
+        };
+        // WM_DPICHANGED can arrive synchronously during SetWindowPos. First
+        // move into the target monitor, then repeat once at its effective DPI.
+        self.shared.placing.set(true);
+        let mut ok = false;
+        for _ in 0..2 {
+            let monitor_dpi = normalize_dpi(unsafe { GetDpiForWindow(self.hwnd) });
+            let Some((r, dpi)) = alert_position::placement(
+                work,
+                event.position,
+                event.visual.size_dip(),
+                monitor_dpi,
+            ) else {
+                break;
+            };
+            if unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    r.left,
+                    r.top,
+                    r.width(),
+                    r.height(),
+                    SWP_NOACTIVATE | SWP_NOOWNERZORDER,
                 )
-            })
-            .unwrap_or((margin, margin));
-        unsafe {
-            SetWindowPos(
-                self.hwnd,
-                HWND_TOPMOST,
-                x,
-                y,
-                width,
-                height,
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            );
+            } == 0
+            {
+                break;
+            }
+            if normalize_dpi(unsafe { GetDpiForWindow(self.hwnd) }) == monitor_dpi {
+                if self.shared.dpi.replace(dpi) != dpi {
+                    self.shared.state.borrow_mut().surface = None;
+                }
+                ok = true;
+                break;
+            }
         }
+        self.shared.placing.set(false);
+        ok
     }
 
     fn render_current(&self) -> bool {
@@ -769,21 +908,24 @@ impl CharacterWindow {
             let Some(event) = st.event.clone() else {
                 return false;
             };
+            let (state, title) = match &event.visual {
+                Visual::Text(card) => {
+                    drop(st);
+                    return card.present(self.hwnd, event.alert.as_ref(), dpi);
+                }
+                Visual::Sprite { state, title } => (*state, title),
+            };
             let Some(mut canvas) = st
                 .surface
                 .take()
-                .or_else(|| SpriteSurface::create(dpi, &event.title))
+                .or_else(|| SpriteSurface::create(dpi, title))
             else {
                 return false;
             };
             let (Some(playback), Some(frames)) = (&st.playback, &st.frames) else {
                 return false;
             };
-            let (index, dy) = motion(
-                CharacterState::from_event(event.kind),
-                playback.index(),
-                frames.frames.len(),
-            );
+            let (index, dy) = motion(state, playback.index(), frames.frames.len());
             canvas.draw(frames, index, scale(dy.abs(), dpi) * dy.signum());
             (event, canvas)
         };
@@ -890,18 +1032,25 @@ enum FrameAction {
 
 impl CharState {
     fn advance(&mut self, elapsed_ms: u128, suppressed: bool) -> FrameAction {
-        let Some(playback) = &mut self.playback else {
+        let Some(event) = &self.event else {
             // KillTimer does not remove an already queued WM_TIMER.
             return FrameAction::Hold;
         };
-        let previous = playback.index();
-        let target = (elapsed_ms / STEP_MS as u128).min(STEPS as u128) as usize;
-        if suppressed || playback.advance_to(target) == PlaybackAction::HideAndRelease {
+        if suppressed || event.expired(elapsed_ms) {
             return FrameAction::Hide;
         }
-        let (Some(frames), Some(event)) = (&mut self.frames, &self.event) else {
+        let Visual::Sprite { state, .. } = event.visual else {
+            return FrameAction::Hold;
+        };
+        let (Some(playback), Some(frames)) = (&mut self.playback, &mut self.frames) else {
             return FrameAction::Hide;
         };
+        let previous = playback.index();
+        if playback.advance_to((elapsed_ms / STEP_MS as u128) as usize)
+            == PlaybackAction::HideAndRelease
+        {
+            return FrameAction::Hide;
+        }
         let changed = if let Some(stream) = &mut self.stream {
             let old = stream.current();
             if !stream.advance(frames, hd_index(elapsed_ms)) {
@@ -909,7 +1058,6 @@ impl CharState {
             }
             old != stream.current()
         } else {
-            let state = CharacterState::from_event(event.kind);
             let count = frames.frames.len();
             motion(state, playback.index(), count) != motion(state, previous, count)
         };
@@ -922,7 +1070,7 @@ impl CharState {
 }
 
 fn handle_timer(window: &CharacterWindow) {
-    let suppressed = blocked();
+    let suppressed = window.record_if_blocked();
     let action = {
         let mut st = window.shared.state.borrow_mut();
         let elapsed = st.started.elapsed().as_millis();
@@ -950,6 +1098,7 @@ fn handle_left_up(window: &CharacterWindow) {
         .as_ref()
         .and_then(|e| e.alert.clone());
     if let Some(event) = event {
+        window.hide();
         post_request(
             window.shared.tray_hwnd,
             &window.shared.requests,
@@ -998,7 +1147,7 @@ fn handle_right_click(window: &CharacterWindow) {
         append_menu(
             hmenu,
             ID_SETTINGS,
-            &localized(language, "精灵与皮肤设置…", "Sprite / skin settings…"),
+            &localized(language, "偏好设置…", "Settings…"),
         );
         let mut point = POINT { x: 0, y: 0 };
         GetCursorPos(&mut point);
@@ -1061,12 +1210,23 @@ unsafe extern "system" fn wnd_proc(
         hwnd,
         shared: Rc::clone(&shared),
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_SETHIGHCONTRAST, SPI_SETWORKAREA, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE,
+        WM_SYSCOLORCHANGE,
+    };
     match msg {
-        windows_sys::Win32::UI::WindowsAndMessaging::WM_DPICHANGED
-            if shared.state.borrow().playback.is_some() =>
+        WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE
+            if !shared.placing.get()
+                && (msg != WM_SETTINGCHANGE
+                    || matches!(wparam as u32, SPI_SETWORKAREA | SPI_SETHIGHCONTRAST)) =>
         {
-            window.ensure_placed();
-            if blocked() || !window.render_current() {
+            let current = shared.state.borrow().event.clone();
+            if let Some(event) = current
+                && (window.record_if_blocked()
+                    || event.expired(shared.state.borrow().started.elapsed().as_millis())
+                    || !window.ensure_placed(&event)
+                    || !window.render_current())
+            {
                 window.hide();
             }
             0
@@ -1118,41 +1278,36 @@ unsafe extern "system" fn wnd_proc(
 mod tests {
     use super::*;
     use crate::character::load_character;
-
-    fn sample(account_id: u64, kind: EventKind) -> UiEvent {
-        UiEvent {
-            provider: Provider::Deepseek,
-            account_id,
-            kind,
-            title: "AgentMochi · DeepSeek · Demo".into(),
-            body: String::new(),
-            language: agentmochi_core::settings::Language::ZhCn,
-        }
-    }
+    use agentmochi_core::alerts::EventKind;
 
     fn presentation(account_id: u64, kind: EventKind) -> Rc<Presentation> {
-        let event = sample(account_id, kind);
+        with_alert(UiEvent::sample(account_id, kind))
+    }
+
+    fn with_alert(event: UiEvent) -> Rc<Presentation> {
         Rc::new(Presentation {
-            kind,
-            title: event.title.clone(),
+            visual: Visual::Sprite {
+                state: CharacterState::from_event(event.kind),
+                title: event.title.clone(),
+            },
             alert: Some(event),
+            position: AlertPosition::default(),
         })
     }
 
     #[test]
-    fn only_upgrades_interrupt_the_same_account_and_weaker_alerts_cannot_overwrite() {
+    fn weaker_alerts_cannot_displace_a_more_urgent_account() {
         use EventKind::*;
-        let warning = presentation(1, Sleepy);
-        let critical = presentation(1, Wilted);
-        assert!(!may_interrupt(Some(&warning), &sample(1, Sleepy)));
-        assert!(may_interrupt(Some(&warning), &sample(1, Panic)));
-        assert!(may_interrupt(Some(&warning), &sample(1, Wilted)));
-        assert!(!may_interrupt(Some(&critical), &sample(2, Sleepy)));
-        assert!(!may_interrupt(Some(&critical), &sample(2, Panic)));
-        assert!(!may_interrupt(Some(&critical), &sample(1, Wilted)));
-        assert!(may_interrupt(Some(&critical), &sample(2, Wilted)));
-        assert!(!may_interrupt(None, &sample(1, Error)));
-        assert!(!may_interrupt(None, &sample(1, Recovered)));
+        let mut st = CharState::idle();
+        assert!(!st.can_play(&UiEvent::sample(1, Error)));
+        assert!(!st.can_play(&UiEvent::sample(1, Recovered)));
+        st.event = Some(presentation(1, Sleepy));
+        assert!(st.can_play(&UiEvent::sample(2, Panic)));
+        assert!(st.can_play(&UiEvent::sample(2, Wilted)));
+        st.event = Some(presentation(1, Wilted));
+        assert!(!st.can_play(&UiEvent::sample(2, Sleepy)));
+        assert!(!st.can_play(&UiEvent::sample(2, Panic)));
+        assert!(st.can_play(&UiEvent::sample(2, Wilted)));
     }
 
     #[test]
@@ -1163,9 +1318,9 @@ mod tests {
         assert!(st.is_current(&old));
         st.event = Some(presentation(2, EventKind::Wilted));
         assert!(!st.is_current(&old));
-        assert!(!st.showing(Provider::Deepseek, 1));
-        assert!(!st.showing(Provider::Codex, 2));
-        assert!(st.showing(Provider::Deepseek, 2));
+        assert!(st.alert_for(Provider::Deepseek, 1).is_none());
+        assert!(st.alert_for(Provider::Codex, 2).is_none());
+        assert!(st.alert_for(Provider::Deepseek, 2).is_some());
         st.event = Some(presentation(1, EventKind::Sleepy));
         assert!(!st.is_current(&old));
     }
@@ -1206,24 +1361,30 @@ mod tests {
     }
     #[test]
     fn real_alert_has_priority_over_every_preview_source() {
-        use agentmochi_core::{alerts::EventKind, model::Provider, settings::Language};
-        let mut showing = Presentation {
-            kind: EventKind::Wilted,
-            title: String::new(),
+        let mut st = CharState::idle();
+        assert!(st.current_alert().is_none());
+        st.event = Some(Rc::new(Presentation {
+            visual: Visual::Text(notice::Card {
+                language: Language::ZhCn,
+                more: 0,
+            }),
             alert: None,
-        };
-        assert!(may_preview(None));
-        assert!(may_preview(Some(&showing)));
-        showing.alert = Some(UiEvent {
-            account_id: 1,
-            provider: Provider::Kimi,
-            kind: EventKind::Wilted,
-            title: String::new(),
-            body: String::new(),
-            language: Language::ZhCn,
-        });
-        assert!(!may_preview(Some(&showing)));
+            position: AlertPosition::default(),
+        }));
+        assert!(st.current_alert().is_none());
+        st.event = Some(presentation(1, EventKind::Wilted));
+        assert!(st.current_alert().is_some());
     }
+    #[test]
+    fn an_active_quota_warning_expires_at_its_reset_even_before_the_first_second() {
+        let mut st = CharState::idle();
+        st.event = Some(with_alert(UiEvent {
+            reset_at_unix: Some(0),
+            ..UiEvent::sample(1, EventKind::Sleepy)
+        }));
+        assert_eq!(st.advance(200, false), FrameAction::Hide);
+    }
+
     #[test]
     fn sixty_source_frames_follow_elapsed_time() {
         let mut indices: Vec<_> = (0..5000).step_by(25).map(hd_index).collect();
@@ -1252,6 +1413,132 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a private Win32 desktop, no account or skin needed"]
+    fn desktop_notice_smoke() {
+        use windows_sys::Win32::UI::{
+            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
+            WindowsAndMessaging::*,
+        };
+        assert!(std::env::var_os("MOCHI_ISOLATED_DESKTOP").is_some());
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        TEST_SUPPRESSION.set(Some(false));
+        let requests = Rc::new(RefCell::new(vec![]));
+        let window = CharacterWindow::create(null_mut(), Rc::clone(&requests)).unwrap();
+        let sample_preview = |position| Preview {
+            position,
+            language: Language::ZhCn,
+            skin: None,
+        };
+        let mut position = AlertPosition::default();
+        for display in std::iter::once(0).chain(alert_position::displays().iter().map(|d| d.id)) {
+            for (x, y) in [(0, 0), (1000, 1000), (500, 500)] {
+                position = AlertPosition { display, x, y };
+                assert!(window.preview(sample_preview(position)));
+                assert!(!window.active_alert());
+                assert_ne!(window.hwnd, unsafe { GetForegroundWindow() });
+                let dpi = unsafe { GetDpiForWindow(window.hwnd) };
+                let mut actual = RECT::default();
+                unsafe { GetWindowRect(window.hwnd, &mut actual) };
+                let work = alert_position::work_area(position).unwrap();
+                assert_eq!(
+                    crate::overlay::rect_from(actual),
+                    alert_position::placement(work, position, notice::size(96), dpi)
+                        .unwrap()
+                        .0
+                );
+                eprintln!("display={display} dpi={dpi} position={x},{y}");
+                unsafe { SendMessageW(window.hwnd, WM_LBUTTONUP, 0, 0) };
+                assert!(requests.borrow().is_empty());
+                assert!(!window.playing());
+            }
+        }
+        let event = UiEvent::sample(8, EventKind::Recovered);
+        let settings = agentmochi_core::settings::AlertSettings::default();
+        assert!(window.notify(event.clone(), 2, position));
+        assert!(!window.preview(sample_preview(position)));
+        assert!(window.active_alert());
+        assert!(window.shared.state.borrow().playback.is_none());
+        unsafe { SendMessageW(window.hwnd, WM_LBUTTONUP, 0, 0) };
+        assert_eq!(requests.take(), [Request::Open(View::Account(8))]);
+        assert!(!window.playing());
+        for (quiet, enabled) in [(true, true), (false, false)] {
+            assert!(window.notify(event.clone(), 0, position));
+            window.reconcile(&settings, quiet, |_| enabled);
+            assert!(!window.playing());
+        }
+        assert!(window.notify(event.clone(), 0, position));
+        window.reconcile(
+            &agentmochi_core::settings::AlertSettings {
+                toast_enabled: false,
+                ..settings
+            },
+            false,
+            |_| true,
+        );
+        assert!(!window.playing());
+        assert!(window.notify(event.clone(), 0, position));
+        let start = window.shared.state.borrow().started;
+        assert!(window.reconcile_event(&event));
+        assert_eq!(window.shared.state.borrow().started, start);
+        assert!(!window.reconcile_event(&UiEvent::sample(9, EventKind::Wilted)));
+        assert!(window.playing());
+        assert!(!window.reconcile_event(&UiEvent::sample(8, EventKind::Wilted)));
+        assert!(!window.playing());
+        let warning = UiEvent::sample(8, EventKind::Sleepy);
+        for next in [
+            UiEvent {
+                metric_key: "weekly".into(),
+                ..warning.clone()
+            },
+            UiEvent {
+                period_key: "next".into(),
+                ..warning.clone()
+            },
+        ] {
+            assert!(window.notify(warning.clone(), 0, position));
+            assert!(!window.reconcile_event(&next));
+            assert!(!window.playing());
+        }
+        assert!(window.notify(event.clone(), 0, position));
+        TEST_SUPPRESSION.set(Some(true));
+        handle_timer(&window);
+        assert!(!window.playing());
+        TEST_SUPPRESSION.set(Some(false));
+        assert!(window.last_suppression().is_some());
+        assert!(window.notify(event.clone(), 0, position));
+        let before_poll = Instant::now();
+        TEST_SUPPRESSION.set(Some(true));
+        assert!(window.dismiss_if_blocked());
+        TEST_SUPPRESSION.set(Some(false));
+        assert!(!window.playing());
+        assert!(window.last_suppression().unwrap() >= before_poll);
+        assert!(!window.notify(
+            UiEvent {
+                reset_at_unix: Some(0),
+                ..event.clone()
+            },
+            0,
+            position
+        ));
+        assert!(window.notify(event, 0, position));
+        let start = window.shared.state.borrow().started;
+        let mut msg = MSG::default();
+        while window.playing() {
+            assert!(start.elapsed().as_millis() < 5600);
+            while unsafe { PeekMessageW(&mut msg, window.hwnd, 0, 0, PM_REMOVE) } != 0 {
+                unsafe { DispatchMessageW(&msg) };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        eprintln!("text notice {:?}", start.elapsed());
+        assert!(start.elapsed().as_millis() >= DURATION_MS as u128);
+        assert!(window.shared.state.borrow().event.is_none());
+        assert_eq!(unsafe { KillTimer(window.hwnd, TIMER_ID) }, 0);
+        window.destroy();
+        TEST_SUPPRESSION.set(None);
+    }
+
+    #[test]
     #[ignore = "interactive Windows desktop with preview art beside the test executable"]
     fn desktop_alert_smoke() {
         use windows_sys::Win32::UI::HiDpi::{
@@ -1263,19 +1550,25 @@ mod tests {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
         let window = CharacterWindow::create(null_mut(), Rc::new(RefCell::new(vec![]))).unwrap();
-        let mut event = sample(1, EventKind::Recovered);
-        window.play(event.clone());
+        let event = UiEvent::sample(1, EventKind::Recovered);
+        assert!(!window.reconcile_event(&event));
         assert_eq!(unsafe { IsWindowVisible(window.hwnd) }, 0);
         if std::env::var_os("MOCHI_ISOLATED_DESKTOP").is_some() {
             let was_blocked = blocked();
             eprintln!("OS suppression on inactive desktop: {was_blocked}");
             if was_blocked {
-                window.play(sample(1, EventKind::Sleepy));
+                window.play(
+                    UiEvent::sample(1, EventKind::Sleepy),
+                    AlertPosition::default(),
+                );
                 assert_eq!(unsafe { IsWindowVisible(window.hwnd) }, 0);
                 assert!(window.shared.state.borrow().event.is_none());
             }
             TEST_SUPPRESSION.set(Some(false));
-            window.play(sample(1, EventKind::Sleepy));
+            window.play(
+                UiEvent::sample(1, EventKind::Sleepy),
+                AlertPosition::default(),
+            );
             assert_ne!(unsafe { IsWindowVisible(window.hwnd) }, 0);
             TEST_SUPPRESSION.set(Some(true));
             handle_timer(&window);
@@ -1288,27 +1581,42 @@ mod tests {
         let settings = agentmochi_core::settings::Settings::default();
         let mut notices = crate::tray::alerts::Notices::default();
         for kind in [EventKind::Sleepy, EventKind::Wilted, EventKind::Panic] {
-            event.kind = kind;
+            let event = UiEvent::sample(1, kind);
             let start = std::time::Instant::now();
             notices.route(
                 &settings,
-                vec![event.clone()],
+                vec![(start, crate::AlertChange::Show(event.clone()))],
                 start,
-                |_| panic!(),
-                |e| window.play(e),
+                window.last_suppression(),
+                |change| match change {
+                    crate::AlertChange::Show(e) => window.reconcile_event(e),
+                    crate::AlertChange::Clear(..) => panic!(),
+                },
+                |e| window.play(e, AlertPosition::default()),
             );
             assert!(
                 notices.is_empty(),
-                "visible sprite also requested a Windows notification"
+                "visible sprite also requested a text alert"
             );
             assert!(window.playing());
             let started = window.shared.state.borrow().started;
-            assert!(window.play(event.clone()));
+            assert!(window.reconcile_event(&event));
             if kind == EventKind::Wilted {
-                assert!(!window.play(sample(2, EventKind::Sleepy)));
+                assert!(!window.play(
+                    UiEvent::sample(2, EventKind::Sleepy),
+                    AlertPosition::default()
+                ));
             }
             assert_eq!(window.shared.state.borrow().started, started);
-            assert!(!window.preview(SpriteSource::Gemini, kind, "Preview".into()));
+            assert!(!window.preview(Preview {
+                position: AlertPosition::default(),
+                language: Language::ZhCn,
+                skin: Some(SpriteCue {
+                    source: SpriteSource::Gemini,
+                    kind,
+                    title: "Preview".into()
+                })
+            }));
             assert_ne!(unsafe { IsWindowVisible(window.hwnd) }, 0);
             // The user can switch apps while this 15-second test runs.
             // Only activation of the alert window is a focus regression.
@@ -1317,7 +1625,7 @@ mod tests {
                 unsafe { GetWindowLongPtrW(window.hwnd, GWL_EXSTYLE) } as u32 & WS_EX_NOACTIVATE,
                 0
             );
-            let work = primary_monitor().unwrap().work;
+            let work = alert_position::work_area(AlertPosition::default()).unwrap();
             let mut rect = RECT::default();
             unsafe { GetWindowRect(window.hwnd, &mut rect) };
             assert!(
@@ -1376,25 +1684,42 @@ mod tests {
             drop(st);
         }
         if hd {
-            assert!(window.preview(SpriteSource::Gemini, EventKind::Panic, "Preview".into()));
+            assert!(window.preview(Preview {
+                position: AlertPosition::default(),
+                language: Language::ZhCn,
+                skin: Some(SpriteCue {
+                    source: SpriteSource::Gemini,
+                    kind: EventKind::Panic,
+                    title: "Preview".into()
+                })
+            }));
             unsafe {
                 SendMessageW(window.hwnd, WM_LBUTTONUP, 0, 0);
             }
             assert!(window.shared.requests.borrow().is_empty());
             assert_eq!(unsafe { IsWindowVisible(window.hwnd) }, 0);
         }
-        window.play(sample(1, EventKind::Sleepy));
-        window.play(sample(1, EventKind::Wilted));
-        assert_eq!(
-            window.shared.state.borrow().event.as_ref().unwrap().kind,
-            EventKind::Wilted
+        window.play(
+            UiEvent::sample(1, EventKind::Sleepy),
+            AlertPosition::default(),
         );
-        window.play(sample(2, EventKind::Recovered));
+        let upgrade = UiEvent::sample(1, EventKind::Wilted);
+        assert!(!window.reconcile_event(&upgrade));
+        assert!(!window.playing());
+        window.play(upgrade, AlertPosition::default());
+        assert_eq!(
+            window.shared.state.borrow().current_alert().map(|e| e.kind),
+            Some(EventKind::Wilted)
+        );
+        assert!(!window.reconcile_event(&UiEvent::sample(2, EventKind::Recovered)));
         assert_ne!(unsafe { IsWindowVisible(window.hwnd) }, 0);
-        window.play(sample(1, EventKind::Recovered));
+        assert!(!window.reconcile_event(&UiEvent::sample(1, EventKind::Recovered)));
         assert_eq!(unsafe { IsWindowVisible(window.hwnd) }, 0);
         assert_eq!(unsafe { KillTimer(window.hwnd, TIMER_ID) }, 0);
-        window.play(sample(1, EventKind::Sleepy));
+        window.play(
+            UiEvent::sample(1, EventKind::Sleepy),
+            AlertPosition::default(),
+        );
         assert_ne!(unsafe { IsWindowVisible(window.hwnd) }, 0);
         window.destroy();
         assert_eq!(unsafe { IsWindow(window.hwnd) }, 0);

@@ -259,6 +259,9 @@ pub struct AlertUpdate {
     pub events: Vec<AlertEvent>,
     /// 因全屏/勿扰/静音/免打扰时段被抑制且不补发的事件（供测试与审计）。
     pub suppressed_events: Vec<AlertEvent>,
+    /// The previous presentation no longer describes this account. A change
+    /// can invalidate a notice without creating a new notification.
+    pub supersedes_previous: bool,
 }
 
 fn notification_stamp(
@@ -408,6 +411,7 @@ pub fn observe(
         if !changed {
             return update;
         }
+        update.supersedes_previous = true;
         let kind = EventKind::Error;
         let metric_key = "error".to_owned();
         let period_key = String::new();
@@ -450,7 +454,7 @@ pub fn observe(
     let record = memory.record_mut(provider, account_id);
     anchor_codex_period(record, &mut valid, observation.sampled_unix);
     // 错误后重新拿到有效读数：清除错误记录；是否播放恢复只看上次有效额度状态。
-    record.last_error = None;
+    update.supersedes_previous = record.last_error.take().is_some();
     if record
         .ignored
         .as_ref()
@@ -467,6 +471,7 @@ pub fn observe(
     let previous = record.last_valid.as_ref().expect("checked above");
     let previous_tier = tier_for(previous.level);
     let new_tier = tier_for(valid.level);
+    update.supersedes_previous |= previous != &valid;
     if new_tier.is_none() {
         // 恢复正常（充值或新周期新读数）：只在之前处于告急状态时播放一次恢复。
         if previous_tier.is_some() {
@@ -963,6 +968,15 @@ mod tests {
             &policy(1_120),
         );
         assert!(update.events.is_empty());
+        assert!(update.supersedes_previous);
+        assert!(
+            !observe(
+                &mut memory,
+                &at(valid(RiskLevel::Normal, false, 10_000), 1_180),
+                &policy(1_180)
+            )
+            .supersedes_previous
+        );
     }
 
     #[test]

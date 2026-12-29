@@ -141,6 +141,38 @@ impl CurrencyThreshold {
     }
 }
 
+/// Position within the space in which the whole alert fits. Zero follows the
+/// primary screen. Other display numbers are resolved only by the presenter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertPosition {
+    pub display: u32,
+    pub x: u16,
+    pub y: u16,
+}
+
+impl AlertPosition {
+    pub const END: u16 = 1000;
+
+    pub fn valid(self) -> bool {
+        self.x <= Self::END && self.y <= Self::END
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for AlertPosition {
+    fn default() -> Self {
+        Self {
+            display: 0,
+            x: Self::END,
+            y: Self::END,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AlertSettings {
@@ -148,6 +180,8 @@ pub struct AlertSettings {
     pub emergency_percent: u32,
     pub toast_enabled: bool,
     pub character_enabled: bool,
+    #[serde(default, skip_serializing_if = "AlertPosition::is_default")]
+    pub position: AlertPosition,
     pub cooldown_minutes: u32,
     pub quiet_hours: QuietHours,
     pub currency_thresholds: BTreeMap<String, CurrencyThreshold>,
@@ -164,6 +198,7 @@ impl Default for AlertSettings {
             emergency_percent: DEFAULT_EMERGENCY_PERCENT,
             toast_enabled: true,
             character_enabled: true,
+            position: AlertPosition::default(),
             cooldown_minutes: DEFAULT_COOLDOWN_MINUTES,
             quiet_hours: QuietHours::default(),
             currency_thresholds: BTreeMap::new(),
@@ -177,6 +212,7 @@ impl AlertSettings {
         self.warning_percent <= 100
             && self.emergency_percent <= self.warning_percent
             && self.cooldown_minutes <= MAX_COOLDOWN_MINUTES
+            && self.position.valid()
             && self.quiet_hours.validate()
             && self
                 .currency_thresholds
@@ -322,6 +358,8 @@ pub struct SettingsForm {
     pub emergency_percent: u32,
     pub toast_enabled: bool,
     pub character_enabled: bool,
+    #[serde(default)]
+    pub alert_position: AlertPosition,
     pub cooldown_minutes: u32,
     pub quiet_hours_enabled: bool,
     pub quiet_start_minute: u16,
@@ -355,6 +393,7 @@ impl SettingsForm {
             emergency_percent: settings.alerts.emergency_percent,
             toast_enabled: settings.alerts.toast_enabled,
             character_enabled: settings.alerts.character_enabled,
+            alert_position: settings.alerts.position,
             cooldown_minutes: settings.alerts.cooldown_minutes,
             quiet_hours_enabled: settings.alerts.quiet_hours.enabled,
             quiet_start_minute: settings.alerts.quiet_hours.start_minute,
@@ -368,6 +407,7 @@ impl SettingsForm {
         self.warning_percent <= 100
             && self.emergency_percent <= self.warning_percent
             && self.cooldown_minutes <= MAX_COOLDOWN_MINUTES
+            && self.alert_position.valid()
             && self.quiet_hours_start_end_valid()
             && (MIN_RETENTION_DAYS..=MAX_RETENTION_DAYS).contains(&self.history_retention_days)
             && (MIN_REFRESH_SECONDS..=MAX_REFRESH_SECONDS).contains(&self.refresh_seconds)
@@ -408,6 +448,7 @@ impl SettingsForm {
         next.alerts.emergency_percent = self.emergency_percent;
         next.alerts.toast_enabled = self.toast_enabled;
         next.alerts.character_enabled = self.character_enabled;
+        next.alerts.position = self.alert_position;
         // 新版 5.5 已取消常驻静帧；旧字段保留兼容但始终规范为 false。
         next.alerts.character_resident = false;
         next.alerts.cooldown_minutes = self.cooldown_minutes;
@@ -695,6 +736,47 @@ mod tests {
         bad.quiet_start_minute = 60;
         bad.quiet_end_minute = 60;
         assert!(!bad.validate());
+    }
+
+    #[test]
+    fn alert_position_is_draft_only_until_save_and_defaults_to_the_primary_corner() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(temp.path());
+        let original = Settings::default();
+        let prefs = crate::summary::Preferences::default();
+        let mut draft = SettingsForm::from_parts(&original, &prefs, 180);
+        assert_eq!(
+            draft.alert_position,
+            AlertPosition {
+                display: 0,
+                x: 1000,
+                y: 1000
+            }
+        );
+        assert!(
+            serde_json::to_value(&original).unwrap()["alerts"]
+                .get("position")
+                .is_none()
+        );
+        draft.alert_position = AlertPosition {
+            display: 2,
+            x: 0,
+            y: 437,
+        };
+        assert!(draft.validate());
+        assert_eq!(store.load().unwrap(), original);
+        store.save(&draft.apply_to(&original, &prefs).0).unwrap();
+        let saved = SettingsStore::new(temp.path()).load().unwrap();
+        assert_eq!(saved.alerts.position, draft.alert_position);
+        for (x, y) in [(1001, 1), (1, u16::MAX)] {
+            draft.alert_position = AlertPosition { display: 0, x, y };
+            assert!(!draft.validate());
+            assert!(store.save(&draft.apply_to(&original, &prefs).0).is_err());
+        }
+        assert_eq!(store.load().unwrap(), saved);
+        draft.alert_position = AlertPosition::default();
+        store.save(&draft.apply_to(&saved, &prefs).0).unwrap();
+        assert_eq!(store.load().unwrap(), original);
     }
 
     #[test]

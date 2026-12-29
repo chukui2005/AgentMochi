@@ -399,22 +399,23 @@ impl Form {
         let t = |zh, eng| if en { eng } else { zh };
         let labels = labels(if en { Language::EnUs } else { Language::ZhCn });
         let mut action = None;
-        // Keep the import menu separate from the download buttons.
-        let rect = Rect::from_min_max(
-            pos2(SIDE + 290., 12.),
-            pos2(ui.max_rect().right() - 24., 48.),
-        );
-        area(ui, "local-skins", rect, |u| {
-            u.with_layout(Layout::right_to_left(Align::Center), |u| {
-                let r = button(u, true, labels.skin_note);
+        body(ui, "sprite-catalog", |u| {
+            group(u, |u| {
+                // The top 46 px belong to the Win32 title bar. Keep both
+                // actions inside the row, clear of the switch hit target.
+                let slot = toggle(u, labels.character, enabled);
+                let mut tools = u.new_child(
+                    UiBuilder::new()
+                        .max_rect(slot)
+                        .layout(Layout::right_to_left(Align::Center)),
+                );
+                let r = button(&mut tools, true, labels.skin_note);
                 if r.clicked() {
                     action = Some(Command::Skin(r.rect.left_bottom()));
                 }
-            });
-        });
-        body(ui, "sprite-catalog", |u| {
-            group(u, |u| {
-                toggle(u, labels.character, enabled);
+                if button(&mut tools, true, t("提醒位置", "Alert position")).clicked() {
+                    action = Some(Command::Position);
+                }
                 if !*enabled {
                     note(
                         u,
@@ -690,7 +691,7 @@ impl Form {
                 .show_ui(u, |u| {
                     for (kind, zh, eng) in PREVIEWS {
                         if u.button(t(zh, eng)).clicked() {
-                            action = Some(Command::Preview(p, kind));
+                            action = Some(Command::Preview(Some((p, kind))));
                             u.close();
                         }
                     }

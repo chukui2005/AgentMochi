@@ -9,7 +9,7 @@ use agentmochi_ui::egui::{
 const TERMS: [&str; PAGES.len()] = [
     "界面语言 简体中文 英文 自启动 开机自启 开机启动 隐私模式 隐藏 历史记录 language english startup autostart privacy mode",
     "用量球 用量环 显示样式 单行 进度条 indicator style inline single line progress bar 任务栏 显示 隐藏 余额 周期 重置 告急 优先 ring ball taskbar show hide balance reset priority urgent 展示方式 显示厂商 自动 轮换 轮询 并排 10 秒轮换 服务商 providers auto rotate parallel side by side",
-    "预警 通知 阈值 警告 紧急 冷却 免打扰 静音 notification toast threshold warning emergency critical cooldown quiet hours mute",
+    "提醒位置 精灵位置 文字提醒 屏幕 显示器 预览文字 拖动 副屏 alert position display location move sprite preview text 预警 通知 阈值 警告 紧急 冷却 免打扰 静音 notification toast threshold warning emergency critical cooldown quiet hours mute",
     "精灵皮肤 预警动画 推荐 预览 下载 安装 移除 本地皮肤 skin pack animation preview download install remove",
     "新增 新建 账户 名称 new create name",
     "账号 账户 后台监控 自动监控 自动刷新 登录 授权 测试连接 密钥 余额 account monitor login authorize test key balance codex deepseek",
@@ -198,22 +198,55 @@ mod tests {
             },
         }
     }
+    fn pointer_button(pos: agentmochi_ui::egui::Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
     fn click(d: &mut Draft, s: &mut Surface, x: f32, y: f32) {
         let pos = pos2(x, y);
         for pressed in [true, false] {
             frame(
                 d,
                 s,
-                vec![
-                    Event::PointerMoved(pos),
-                    Event::PointerButton {
-                        pos,
-                        button: PointerButton::Primary,
-                        pressed,
-                        modifiers: Default::default(),
-                    },
-                ],
+                vec![Event::PointerMoved(pos), pointer_button(pos, pressed)],
             );
+        }
+    }
+
+    #[test]
+    fn alert_preview_map_handles_a_drag_and_focus_stays_for_arrows() {
+        for language in [Language::ZhCn, Language::EnUs] {
+            let mut draft = sample(language);
+            draft.page = 2;
+            let initial = draft.form.clone();
+            let mut s = Surface::default();
+            frame(&mut draft, &mut s, vec![]);
+            click(&mut draft, &mut s, 633., 106.);
+            let position = |d: &Draft| (d.form.alert_position.x, d.form.alert_position.y);
+            assert_eq!(position(&draft), (0, 0));
+            let start = pos2(637., 110.);
+            let center = pos2(704., 141.);
+            frame(
+                &mut draft,
+                &mut s,
+                vec![Event::PointerMoved(start), pointer_button(start, true)],
+            );
+            frame(&mut draft, &mut s, vec![Event::PointerMoved(center)]);
+            frame(&mut draft, &mut s, vec![pointer_button(center, false)]);
+            assert_eq!(position(&draft), (500, 500));
+            frame(&mut draft, &mut s, vec![key(Key::ArrowUp, false)]);
+            frame(&mut draft, &mut s, vec![key(Key::ArrowLeft, false)]);
+            assert_eq!(position(&draft), (475, 475));
+            assert_eq!(
+                draft.validated().unwrap().alert_position,
+                draft.form.alert_position
+            );
+            click(&mut draft, &mut s, 366., 173.);
+            assert_eq!(draft.validated(), Ok(initial));
         }
     }
 
@@ -320,6 +353,9 @@ mod tests {
             ("start when i sign in", 0),
             ("免打扰时段", 2),
             ("预警时显示精灵", 3),
+            ("精灵位置", 2),
+            ("副屏", 2),
+            ("alert position", 2),
             ("隐私", 0),
             ("刷新间隔", 0),
             ("privacy", 0),

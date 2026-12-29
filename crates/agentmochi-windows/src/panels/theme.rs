@@ -146,7 +146,8 @@ pub fn primary(ui: &mut Ui, text: &str) -> Response {
     }
     response
 }
-pub fn toggle(ui: &mut Ui, text: &str, value: &mut bool) {
+/// Return the gap between the measured label and the actual switch for related actions.
+pub fn toggle(ui: &mut Ui, text: &str, value: &mut bool) -> Rect {
     let (id, r) = ui.allocate_space(vec2(ui.available_width(), ROW));
     let track = Rect::from_center_size(r.right_center() - vec2(19., 0.), vec2(38., 20.));
     let mut res = ui.interact(track, id, Sense::click());
@@ -197,7 +198,7 @@ pub fn toggle(ui: &mut Ui, text: &str, value: &mut bool) {
         res.scroll_to_me(None);
     }
     let p = ui.painter();
-    p.text(
+    let label = p.text(
         r.left_center(),
         Align2::LEFT_CENTER,
         text,
@@ -224,6 +225,10 @@ pub fn toggle(ui: &mut Ui, text: &str, value: &mut bool) {
     if res.has_focus() {
         p.rect_stroke(track.expand(3.), 13, (1_f32, FOCUS), StrokeKind::Inside);
     }
+    Rect::from_min_max(
+        pos2(label.right() + 12., r.top()),
+        pos2(track.left() - 16., r.bottom()),
+    )
 }
 
 pub fn account_icon(ui: &mut Ui, mark: &str) {

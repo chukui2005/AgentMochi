@@ -27,7 +27,7 @@ use agentmochi_core::{
     settings::{Language, RiskThresholds, Settings, SettingsStore, local_minute_of_day, localized},
     summary::{DataState, RiskCellOverride, Summary, Value as SummaryValue},
 };
-use agentmochi_windows::UiEvent;
+use agentmochi_windows::{AlertChange, UiEvent};
 use std::collections::BTreeMap;
 
 use crate::{
@@ -96,6 +96,14 @@ pub struct AccountRiskView {
     pub provider: Provider,
     pub assessment: RiskAssessment,
     pub metrics: Vec<MetricRiskView>,
+}
+
+impl AccountRiskView {
+    fn primary(&self) -> Option<&MetricRiskView> {
+        self.assessment
+            .primary_index
+            .and_then(|i| self.metrics.get(i))
+    }
 }
 
 struct HistoryPoint {
@@ -914,9 +922,7 @@ pub fn summary_overrides(
             continue;
         }
         let primary = view
-            .assessment
-            .primary_index
-            .and_then(|index| view.metrics.get(index))
+            .primary()
             .map(|metric| risk_to_summary_value(&metric.value));
         map.insert(
             *id,
@@ -1280,11 +1286,6 @@ pub fn suppression_for(
     }
 }
 
-fn event_title(_language: Language, provider: Provider, alias: &str) -> String {
-    let service = provider_display(provider);
-    format!("AgentMochi · {service} · {alias}")
-}
-
 pub fn provider_display(provider: Provider) -> &'static str {
     match provider {
         Provider::ClaudeCode => "Claude Code",
@@ -1308,157 +1309,86 @@ fn truncate_chars(text: &str, max: usize) -> String {
     out
 }
 
-fn event_body(
-    language: Language,
-    event: &AlertEvent,
-    view: &AccountRiskView,
-    alias: &str,
-) -> String {
-    let title = localized(
-        language,
-        &format!("账号：{alias}（{}）", provider_display(view.provider)),
-        &format!("Account: {alias} ({})", provider_display(view.provider)),
-    );
-    match event.kind {
-        EventKind::Recovered => {
-            let mut text = localized(
-                language,
-                &format!("{title} 新的有效读数已恢复正常。"),
-                &format!("{title} recovered to normal with a new valid reading."),
-            );
-            if let Some(metric) = view
-                .assessment
-                .primary_index
-                .and_then(|index| view.metrics.get(index))
-            {
-                text.push_str(&localized(
-                    language,
-                    &format!(
-                        "当前 {}：{}",
-                        metric.label(language),
-                        raw_value_text(language, &metric.value)
-                    ),
-                    &format!(
-                        " Current {}: {}",
-                        metric.label(language),
-                        raw_value_text(language, &metric.value)
-                    ),
-                ));
-            }
-            truncate_chars(&text, 250)
-        }
-        EventKind::Error => {
-            let zh = if matches!(
+/// Keep the value visible even if the account name or a custom metric label
+/// is long. Status lives in the card header. Full history stays in details.
+fn event_body(language: Language, event: &AlertEvent, view: &AccountRiskView) -> String {
+    let tr = |zh, en| localized(language, zh, en);
+    if event.kind == EventKind::Error {
+        return if view.assessment.auth_failed
+            || matches!(
                 view.assessment.reasons.first(),
                 Some(RiskReason::AuthFailed)
-            ) || view.assessment.auth_failed
-            {
-                format!("{title} 授权失效，请重新登录后刷新。")
-            } else {
-                format!("{title} 查询或授权异常，旧读数不参与告警；请稍后重试。")
-            };
-            let en = if view.assessment.auth_failed {
-                format!("{title} authorization failed; sign in again and refresh.")
-            } else {
-                format!("{title} query/authorization error; stale reading is not used for alerts.")
-            };
-            truncate_chars(&localized(language, &zh, &en), 250)
-        }
-        EventKind::Sleepy | EventKind::Wilted | EventKind::Panic => {
-            let prefix = match event.kind {
-                EventKind::Sleepy => localized(language, "困倦提醒", "Sleepy warning"),
-                EventKind::Wilted => localized(language, "额度告急", "Quota critical"),
-                EventKind::Panic => localized(language, "预测慌张", "Prediction panic"),
-                _ => String::new(),
-            };
-            let mut parts = vec![format!("{title} · {prefix}")];
-            if let Some(metric) = view
-                .assessment
-                .primary_index
-                .and_then(|index| view.metrics.get(index))
-            {
-                parts.push(format!(
-                    "{}：{}",
-                    metric.label(language),
-                    raw_value_text(language, &metric.value)
-                ));
-                if let Some(reset) = metric.reset_at_unix {
-                    parts.push(localized(
-                        language,
-                        &format!("重置 {}", format_utc(reset)),
-                        &format!("reset {}", format_utc(reset)),
-                    ));
-                }
-                if let ForecastView::Quota(estimate) = &metric.forecast {
-                    parts.push(localized(
-                        language,
-                        &format!(
-                            "按近 30 分钟 {} 样本 {}%→{}%，预计 {} 耗尽{}",
-                            estimate.sample_count,
-                            estimate.first_remaining.normalize(),
-                            estimate.last_remaining.normalize(),
-                            format_utc(estimate.eta_unix),
-                            if estimate.exhausts_before_reset {
-                                "（早于重置）"
-                            } else {
-                                ""
-                            }
-                        ),
-                        &format!(
-                            "{} samples in 30 min {}%->{}%, est. exhaustion {}{}",
-                            estimate.sample_count,
-                            estimate.first_remaining.normalize(),
-                            estimate.last_remaining.normalize(),
-                            format_utc(estimate.eta_unix),
-                            if estimate.exhausts_before_reset {
-                                " (before reset)"
-                            } else {
-                                ""
-                            }
-                        ),
-                    ));
-                } else if let ForecastView::Balance(estimate) = &metric.forecast {
-                    parts.push(localized(
-                        language,
-                        &format!(
-                            "七日均耗 {}，预计可用 {} 天",
-                            estimate.average_daily.normalize(),
-                            estimate.days_remaining.normalize()
-                        ),
-                        &format!(
-                            "7-day avg {}, about {} days left",
-                            estimate.average_daily.normalize(),
-                            estimate.days_remaining.normalize()
-                        ),
-                    ));
-                } else if matches!(
-                    metric.forecast,
-                    ForecastView::Unavailable(ForecastBlocker::RecoveredOrRefund)
-                ) {
-                    parts.push(localized(
-                        language,
-                        "近期有回升/充值，旧预测已停止",
-                        "recovery/top-up detected; old estimate stopped",
-                    ));
-                }
+            ) {
+            tr(
+                "授权失效，请重新登录后刷新。",
+                "Sign in again, then refresh.",
+            )
+        } else {
+            tr(
+                "暂时无法读取用量，请稍后重试。",
+                "Usage unavailable. Try again later.",
+            )
+        };
+    }
+    let Some(metric) = view.primary() else {
+        return if event.kind == EventKind::Recovered {
+            tr("用量已恢复正常。", "Usage is back to normal.")
+        } else {
+            tr("请查看最新用量。", "Check the latest usage.")
+        };
+    };
+    let value = raw_value_text(language, &metric.value);
+    if event.kind == EventKind::Panic {
+        match &metric.forecast {
+            ForecastView::Quota(estimate) => {
+                let time = agentmochi_ui::time(estimate.eta_unix);
+                return if language.is_en() {
+                    format!("{value} left · Empty by {time}")
+                } else {
+                    format!("剩余 {value} · 预计 {time} 耗尽")
+                };
             }
-            truncate_chars(&parts.join(" · "), 250)
+            ForecastView::Balance(estimate) => {
+                let days = estimate.days_remaining.round_dp(1).normalize();
+                return if language.is_en() {
+                    format!("{value} · About {days} days left")
+                } else {
+                    format!("{value} · 预计可用 {days} 天")
+                };
+            }
+            ForecastView::Unavailable(_) | ForecastView::NotApplicable => {}
         }
+    }
+    let label = metric.label(language);
+    match &metric.value {
+        RiskValue::Percent(_) if language.is_en() => format!("{value} left · {label}"),
+        RiskValue::Percent(_) => format!("剩余 {value} · {label}"),
+        RiskValue::Amount { .. } if language.is_en() => format!("{value} available"),
+        RiskValue::Amount { .. } => format!("可用 {value}"),
+        _ => format!("{label} · {value}"),
     }
 }
 
-pub fn ui_event_for(
-    event: &AlertEvent,
+fn ui_event_for(
+    event: AlertEvent,
     view: &AccountRiskView,
     alias: &str,
     language: Language,
 ) -> UiEvent {
+    let body = event_body(language, &event, view);
     UiEvent {
         account_id: event.account_id,
         provider: event.provider,
         kind: event.kind,
-        title: truncate_chars(&event_title(language, event.provider, alias), 62),
-        body: event_body(language, event, view, alias),
+        level: event.level,
+        metric_key: event.metric_key,
+        period_key: event.period_key,
+        reset_at_unix: view.primary().and_then(|metric| metric.reset_at_unix),
+        title: truncate_chars(
+            &format!("{} · {alias}", provider_display(event.provider)),
+            62,
+        ),
+        body,
         language,
     }
 }
@@ -1474,37 +1404,43 @@ pub(crate) fn observe_account_alerts_with(
     emit: bool,
     fullscreen: bool,
     system_dnd: bool,
-) -> Vec<UiEvent> {
+) -> Vec<AlertChange> {
     let assessment = &view.assessment;
-    let primary = assessment
-        .primary_index
-        .and_then(|index| view.metrics.get(index));
+    // Invalid data invalidates a displayed reading without reporting recovery
+    // or changing the last valid baseline in the alert store.
+    let clear = || {
+        if emit {
+            vec![AlertChange::Clear(local.account.provider, local.account.id)]
+        } else {
+            Vec::new()
+        }
+    };
     let (valid, error) = match (&local.data, local.observation.state) {
         // 新快照或 Claude 样本处于新鲜有效状态：交给状态机比较级别变化。
-        (_, DataState::Ok) => match primary {
-            Some(primary) => {
-                // DeepSeek 耗尽是整个账号的状态。币种顺序或零额项数量变化不应重复提醒。
-                // 未耗尽时仍按各币种独立判断阈值和冷却时间。
-                let (metric, period) = if local.account.provider == Provider::Deepseek
-                    && assessment.level == RiskLevel::Exhausted
-                {
-                    ("balance:all", "balance:all")
-                } else {
-                    (primary.metric_key.as_str(), primary.period_key.as_str())
-                };
-                (
-                    Some(ValidObservation {
-                        metric_key: metric.to_owned(),
-                        period_key: period.to_owned(),
-                        level: assessment.level,
-                        predicted_panic: assessment.predicted_panic,
-                    }),
-                    None,
-                )
-            }
-            // 窗口已过重置时间且尚无新样本：暂停旧预测，等待新数据，不报错也不恢复。
-            None => return Vec::new(),
-        },
+        (_, DataState::Ok) => {
+            // 重置后等待新样本，不报错也不恢复。
+            let Some(primary) = view.primary() else {
+                return clear();
+            };
+            // DeepSeek 耗尽是整个账号的状态。币种顺序或零额项数量变化不应重复提醒。
+            // 未耗尽时仍按各币种独立判断阈值和冷却时间。
+            let (metric, period) = if local.account.provider == Provider::Deepseek
+                && assessment.level == RiskLevel::Exhausted
+            {
+                ("balance:all", "balance:all")
+            } else {
+                (primary.metric_key.as_str(), primary.period_key.as_str())
+            };
+            (
+                Some(ValidObservation {
+                    metric_key: metric.to_owned(),
+                    period_key: period.to_owned(),
+                    level: assessment.level,
+                    predicted_panic: assessment.predicted_panic,
+                }),
+                None,
+            )
+        }
         // 快照明确授权失效/查询失败：单独记录错误事件。
         (LocalData::Snapshot(_), DataState::AuthFailed) => {
             (None, Some(ObservationError::AuthFailed))
@@ -1520,12 +1456,13 @@ pub(crate) fn observe_account_alerts_with(
         }
         // 过期旧值、被动的 Claude 样本过期/重置等待、尚未取得数据：不产生通知事件，
         // 保留上次有效状态，等待新的有效读数。
-        _ => return Vec::new(),
+        _ => return clear(),
     };
     let store = AlertStore::new(root);
     // 即使两个渠道都关闭也要消耗状态变化，重新打开时不补发。
-    let emit = emit && (settings.alerts.toast_enabled || settings.alerts.character_enabled);
-    let suppression = if emit {
+    let deliver_alerts =
+        emit && (settings.alerts.toast_enabled || settings.alerts.character_enabled);
+    let suppression = if deliver_alerts {
         // 账号静音由 AlertStore 在同一把写锁下检查。
         suppression_for(
             settings,
@@ -1552,37 +1489,35 @@ pub(crate) fn observe_account_alerts_with(
     let Ok(update) = store.observe(&observation, &policy) else {
         return Vec::new();
     };
-    if !emit {
+    if !deliver_alerts {
         return Vec::new();
+    }
+    if update.events.is_empty() && update.supersedes_previous {
+        return clear();
     }
     update
         .events
-        .iter()
+        .into_iter()
         .map(|event| {
             let mut ui = ui_event_for(event, view, &local.account.alias, settings.language);
             if settings.privacy {
                 ui.redact(provider_display(ui.provider), settings.language);
             }
-            ui
+            AlertChange::Show(ui)
         })
         .collect()
 }
 
-/// 刷新后按账号重新读取本地状态并处理告警；后台线程与托盘动作共用。
-pub fn process_account_alert(
-    root: &std::path::Path,
-    account: &Account,
-    emit: bool,
-) -> Vec<UiEvent> {
-    let (fullscreen, system_dnd) = if emit {
-        (
-            agentmochi_windows::desktop_fullscreen(),
-            agentmochi_windows::desktop_dnd(),
-        )
-    } else {
-        (false, false)
-    };
-    process_account_alert_with(root, account, emit, fullscreen, system_dnd)
+/// Both manual refresh and the scheduler must also forward silent invalidations.
+pub(crate) fn account_alert_changes(root: &std::path::Path, account: &Account) -> Vec<AlertChange> {
+    account_alert_changes_at(
+        root,
+        account,
+        crate::quota::now_unix(),
+        true,
+        agentmochi_windows::desktop_fullscreen(),
+        agentmochi_windows::desktop_dnd(),
+    )
 }
 
 /// 可注入桌面抑制状态的入口（测试与托盘共用同一逻辑）。
@@ -1612,6 +1547,23 @@ pub fn process_account_alert_at(
     fullscreen: bool,
     system_dnd: bool,
 ) -> Vec<UiEvent> {
+    account_alert_changes_at(root, account, now, emit, fullscreen, system_dnd)
+        .into_iter()
+        .filter_map(|change| match change {
+            AlertChange::Show(event) => Some(event),
+            AlertChange::Clear(..) => None,
+        })
+        .collect()
+}
+
+fn account_alert_changes_at(
+    root: &std::path::Path,
+    account: &Account,
+    now: i64,
+    emit: bool,
+    fullscreen: bool,
+    system_dnd: bool,
+) -> Vec<AlertChange> {
     let store = ConfigStore::new(root);
     let Ok(config) = store.load() else {
         return Vec::new();

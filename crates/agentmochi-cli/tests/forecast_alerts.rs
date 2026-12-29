@@ -222,14 +222,15 @@ fn alerts_baseline_direct_drop_repeat_upgrade_recovery_and_restart() {
     assert_eq!(events[0].provider, Provider::ClaudeCode);
     assert!(events[0].title.contains("Claude Code"));
     assert!(events[0].title.contains("工作号"));
-    assert!(events[0].body.contains("困倦提醒"));
+    assert!(events[0].body.starts_with("剩余 15%"));
+    assert!(!events[0].body.contains("工作号"));
 
     // 冷却内升级到 3%：立即提示萎靡，跳过重复警告。
     write_claude_sample(&root, 1, now, "97", reset);
     let events = risk::process_account_alert_with(&root, &claude, true, false, false);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kind, EventKind::Wilted);
-    assert!(events[0].body.contains("额度告急"));
+    assert!(events[0].body.starts_with("剩余 3%"));
     // 重复样本不再提示。
     let events = risk::process_account_alert_with(&root, &claude, true, false, false);
     assert!(events.is_empty());
@@ -486,7 +487,8 @@ fn prediction_panic_event_uses_panic_character_and_provider_title() {
     assert_eq!(events[0].provider, Provider::GithubCopilot);
     assert!(events[0].title.contains("GitHub Copilot"));
     assert!(events[0].title.contains("Copilot 工作"));
-    assert!(events[0].body.contains("预测慌张"));
+    assert!(events[0].body.starts_with("剩余 60% · 预计"));
+    assert!(events[0].body.ends_with("耗尽"));
 }
 
 #[test]
@@ -502,6 +504,7 @@ fn reset_passed_without_new_sample_waits_without_recovery_or_error_popup() {
     let events = risk::process_account_alert_with(&root, &claude, true, false, false);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kind, EventKind::Wilted);
+    assert_eq!(events[0].reset_at_unix, Some(reset));
 
     // 到达重置时间但尚无新样本：摘要显示未知/等待，不弹错误或恢复。
     write_claude_sample(&root, 7, now, "97", now - 1);

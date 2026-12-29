@@ -16,8 +16,9 @@ use windows_sys::Win32::{
     Graphics::Gdi::{
         CLEARTYPE_QUALITY, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DT_END_ELLIPSIS,
         DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, FW_SEMIBOLD,
-        FillRect, GetMonitorInfoW, HDC, HFONT, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-        MonitorFromPoint, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+        FillRect, GetMonitorInfoW, HDC, HFONT, HMONITOR, MONITOR_DEFAULTTONULL,
+        MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow, SelectObject,
+        SetBkMode, SetTextColor, TRANSPARENT,
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
@@ -149,7 +150,7 @@ pub fn detect_edge(taskbar: Rect, monitor: Rect) -> Option<Edge> {
         .map(|(edge, _)| edge)
 }
 
-/// 纯函数：前台窗口是否盖满主屏；最大化窗口、桌面与任务栏类不算全屏。
+/// 纯函数：前台窗口是否盖满所在屏幕；最大化窗口、桌面与任务栏类不算全屏。
 pub fn is_fullscreen(foreground: Rect, class_name: &str, maximized: bool, monitor: Rect) -> bool {
     const SHELL_CLASSES: [&str; 4] = [
         "Progman",
@@ -178,7 +179,7 @@ pub(crate) struct MonitorInfo {
 }
 pub(crate) mod discovery;
 mod embedded;
-fn rect_from(rect: RECT) -> Rect {
+pub(crate) fn rect_from(rect: RECT) -> Rect {
     Rect::new(rect.left, rect.top, rect.right, rect.bottom)
 }
 
@@ -193,7 +194,15 @@ fn to_rect(rect: Rect) -> RECT {
 
 pub(crate) fn primary_monitor() -> Option<MonitorInfo> {
     unsafe {
-        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        monitor_info(MonitorFromPoint(
+            POINT { x: 0, y: 0 },
+            MONITOR_DEFAULTTOPRIMARY,
+        ))
+    }
+}
+
+fn monitor_info(monitor: HMONITOR) -> Option<MonitorInfo> {
+    unsafe {
         if monitor.is_null() {
             return None;
         }
@@ -271,7 +280,12 @@ fn taskbar_rect() -> Option<Rect> {
     }
 }
 
-fn fullscreen_foreground(monitor: Rect) -> bool {
+/// Respect a full-screen presentation even when it is on an extended display.
+pub(crate) fn desktop_fullscreen() -> bool {
+    fullscreen_foreground(None)
+}
+
+fn fullscreen_foreground(screen: Option<Rect>) -> bool {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.is_null() {
@@ -281,6 +295,11 @@ fn fullscreen_foreground(monitor: Rect) -> bool {
         if IsZoomed(hwnd) != 0 {
             return false;
         }
+        let Some(screen) = screen.or_else(|| {
+            monitor_info(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL)).map(|info| info.monitor)
+        }) else {
+            return false;
+        };
         let mut rect: RECT = std::mem::zeroed();
         if GetWindowRect(hwnd, &mut rect) == 0 {
             return false;
@@ -292,15 +311,8 @@ fn fullscreen_foreground(monitor: Rect) -> bool {
         } else {
             String::new()
         };
-        is_fullscreen(rect_from(rect), &class, false, monitor)
+        is_fullscreen(rect_from(rect), &class, false, screen)
     }
-}
-
-/// 供提醒抑制使用：前台窗口是否盖满主屏（排除最大化与 Shell 窗口）。
-pub(crate) fn desktop_fullscreen() -> bool {
-    primary_monitor()
-        .map(|info| fullscreen_foreground(info.monitor))
-        .unwrap_or(false)
 }
 
 #[derive(Default)]
@@ -681,6 +693,9 @@ mod tests {
     #[test]
     fn fullscreen_detection_ignores_maximized_and_shell_windows() {
         let monitor = Rect::new(0, 0, 1920, 1080);
+        let secondary = Rect::new(-1920, -300, 0, 780);
+        assert!(is_fullscreen(secondary, "Slides", false, secondary));
+        assert!(!is_fullscreen(secondary, "Slides", false, monitor));
         assert!(is_fullscreen(
             Rect::new(0, 0, 1920, 1080),
             "Chrome_WidgetWin_1",

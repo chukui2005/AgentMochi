@@ -4,7 +4,7 @@
 //! `DestroyWindow`、`TrackPopupMenuEx`、`MessageBoxW` 等可能重入的调用不会造成重叠借用。
 
 use crate::{
-    Action, Panel, TrayBackground, TrayError, UiEvent,
+    Action, AlertChange, Panel, TrayBackground, TrayError, UiEvent,
     autostart::{self, AutostartError, AutostartState, HkcuRun},
     character_window, details, icon,
     interact::{Request, View},
@@ -39,8 +39,7 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
         Shell::{
-            NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_STATE, NIF_TIP, NIIF_ERROR, NIIF_INFO,
-            NIIF_RESPECT_QUIET_TIME, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIS_HIDDEN,
+            NIF_ICON, NIF_MESSAGE, NIF_STATE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIS_HIDDEN,
             NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW,
         },
         WindowsAndMessaging::{
@@ -688,12 +687,12 @@ fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
             .alerts
             .quiet_hours
             .contains(agentmochi_core::settings::local_minute_of_day());
-    if (entered_privacy || !settings.alerts.character_enabled || quiet)
-        && let Some(window) = runtime.character.borrow().clone()
-    {
-        window.hide();
+    if let Some(window) = runtime.character.borrow().clone() {
+        window.reconcile(&settings.alerts, quiet || entered_privacy, |e| {
+            alerts::enabled(&panel, e)
+        });
     }
-    if quiet || !settings.alerts.toast_enabled {
+    if quiet || entered_privacy || !settings.alerts.toast_enabled {
         runtime.notices.take();
     }
     if !quiet && (!ui_events.is_empty() || !runtime.notices.borrow().is_empty()) {
@@ -715,73 +714,75 @@ fn handle_ui_events(
     runtime: &TrayRuntime,
     settings: &agentmochi_core::settings::Settings,
     panel: &Panel,
-    events: Vec<UiEvent>,
+    changes: Vec<(std::time::Instant, AlertChange)>,
 ) {
-    // Keep the RefCell free while creating a window or calling the Shell.
+    // Recheck the snapshot before delivery: an account may just have been disabled.
     let mut notices = runtime.notices.take();
+    let active = runtime.character.borrow().clone();
+    if active.as_ref().is_none_or(|w| !w.active_alert())
+        && notices.is_empty()
+        && changes
+            .iter()
+            .all(|(_, change)| matches!(change, AlertChange::Clear(..)))
+    {
+        return;
+    }
     if (!settings.alerts.toast_enabled && !settings.alerts.character_enabled)
-        || crate::desktop_fullscreen()
-        || crate::desktop_dnd()
+        || active.as_deref().map_or_else(
+            character_window::blocked,
+            character_window::CharacterWindow::dismiss_if_blocked,
+        )
     {
         return;
     }
     notices.retain_enabled(panel);
+    let started = std::time::Instant::now();
     notices.route(
         settings,
-        events,
-        std::time::Instant::now(),
-        |event| {
-            let window = runtime.character.borrow().clone();
-            if let Some(window) = window {
-                window.dismiss_account(event.provider, event.account_id);
+        changes,
+        started,
+        active.as_ref().and_then(|w| w.last_suppression()),
+        |change| match change {
+            AlertChange::Show(event) => {
+                !alerts::enabled(panel, event)
+                    || active.as_ref().is_some_and(|w| w.reconcile_event(event))
+            }
+            AlertChange::Clear(provider, id) => {
+                if let Some(window) = &active {
+                    window.dismiss_account(*provider, *id);
+                }
+                true
             }
         },
-        |event| ensure_character(runtime).is_some_and(|w| w.play(event)),
+        |event| ensure_character(runtime).is_some_and(|w| w.play(event, settings.alerts.position)),
     );
-    if notices.is_empty() || runtime.destroyed.get() {
+    // A sprite load or first paint can span a transition into Do Not Disturb.
+    let interrupted = |window: Option<&character_window::CharacterWindow>| {
+        runtime.destroyed.get()
+            || window
+                .and_then(|w| w.last_suppression())
+                .is_some_and(|at| at >= started)
+    };
+    let window = runtime.character.borrow().clone();
+    if notices.is_empty() || interrupted(window.as_deref()) {
         return;
     }
-    if runtime
-        .character
-        .borrow()
-        .as_ref()
-        .is_some_and(|w| w.playing())
-    {
+    if window.is_some_and(|w| w.active_alert()) {
         runtime.notices.replace(notices);
         return;
     }
-    // Pack loading and first-frame drawing can straddle a change in DND.
-    let icon = runtime.icon.get();
-    if !icon.is_null() && !crate::desktop_fullscreen() && !crate::desktop_dnd() {
-        for event in notices.into_events() {
-            show_toast(runtime.hwnd, icon, &event);
+    use agentmochi_core::scheduler::{Clock, SystemClock};
+    while let Some((event, more)) = notices.batch(SystemClock.now_unix())
+        && let Some(window) = ensure_character(runtime)
+    {
+        let reset = event.reset_at_unix;
+        if window.notify(event, more, settings.alerts.position)
+            || interrupted(Some(&window))
+            || reset.is_none_or(|deadline| deadline > SystemClock.now_unix())
+        {
+            break;
         }
     }
-}
-
-fn show_toast(hwnd: HWND, hicon: HICON, event: &UiEvent) {
-    let mut title = [0u16; 64];
-    let mut body = [0u16; 256];
-    copy_wide_fixed(&mut title, &event.title);
-    copy_wide_fixed(&mut body, &event.body);
-    let info_flag = match event.kind {
-        agentmochi_core::alerts::EventKind::Error => NIIF_ERROR,
-        agentmochi_core::alerts::EventKind::Recovered => NIIF_INFO,
-        _ => NIIF_WARNING,
-    };
-    let data = NOTIFYICONDATAW {
-        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd,
-        uID: TRAY_ICON_ID,
-        // A notification must not replace the live quota icon.
-        uFlags: NIF_INFO,
-        hIcon: hicon,
-        szInfoTitle: title,
-        szInfo: body,
-        dwInfoFlags: info_flag | NIIF_RESPECT_QUIET_TIME,
-        ..Default::default()
-    };
-    let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
 }
 
 /// 取出并处理界面请求；Win32 调用期间不持有队列借用。
@@ -841,30 +842,23 @@ fn apply_request(runtime: &TrayRuntime, request: Request) {
         Request::OpenAccounts => open_settings(runtime, settings_host::Page::Add),
         Request::OpenConnection(id) => open_settings(runtime, settings_host::Page::Connection(id)),
         Request::OpenRelay(id) => open_settings(runtime, settings_host::Page::Relay(id)),
-        Request::Preview(source, kind, title, lang) => {
-            let en = lang == Language::EnUs;
-            if crate::desktop_dnd() || crate::desktop_fullscreen() {
-                show_message(
-                    runtime.hwnd,
-                    "AgentMochi",
-                    if en {
-                        "Preview paused in full screen or Do Not Disturb."
-                    } else {
-                        "全屏或勿扰期间暂停预览。"
-                    },
-                    0,
-                );
-            } else if !ensure_character(runtime).is_some_and(|w| w.preview(source, kind, title)) {
-                show_message(
-                    runtime.hwnd,
-                    "AgentMochi",
-                    if en {
-                        "Check the skin files or wait for the active alert to finish."
-                    } else {
-                        "请检查皮肤文件，或等待当前预警结束后重试。"
-                    },
-                    0,
-                );
+        Request::Preview(preview) => {
+            let en = preview.language.is_en();
+            let error = if crate::desktop_dnd() || crate::desktop_fullscreen() {
+                if en {
+                    "Preview paused in full screen or Do Not Disturb."
+                } else {
+                    "全屏或勿扰期间暂停预览。"
+                }
+            } else if ensure_character(runtime).is_some_and(|w| w.preview(preview)) {
+                return;
+            } else if en {
+                "Preview unavailable. Wait for active alerts to finish or check the skin."
+            } else {
+                "无法预览。请等待当前提醒结束，或检查皮肤文件。"
+            };
+            if let Some(client) = runtime.settings_window.borrow().as_ref() {
+                client.error(error.into());
             }
         }
         Request::SaveSettings(form) => save_settings(runtime, *form),
@@ -906,8 +900,8 @@ fn settings_events(runtime: &TrayRuntime) {
             Some(Ok(Reply::Details(id))) if id != 0 => {
                 open_details(runtime, View::Account(id), None)
             }
-            Some(Ok(Reply::Preview(source, kind, title, lang))) => {
-                apply_request(runtime, Request::Preview(source, kind, title, lang));
+            Some(Ok(Reply::Preview(preview))) => {
+                apply_request(runtime, Request::Preview(preview));
             }
             _ => {}
         }
@@ -1049,7 +1043,7 @@ fn open_dashboard_at(runtime: &TrayRuntime, account: Option<u64>) {
     open_details(runtime, View::All, None);
 }
 
-// Keep the registration for NIF_INFO even when the Shell entry is invisible.
+// Keep the registration ready in case taskbar embedding becomes unavailable.
 fn hide_shell(runtime: &TrayRuntime) -> bool {
     if runtime.shell_hidden.get() {
         return true;
@@ -1387,8 +1381,6 @@ unsafe extern "system" fn wnd_proc(
         }
         _ => {
             if msg == runtime.callback_msg {
-                #[cfg(test)]
-                desktop_notify::callback(wparam, lparam);
                 if (lparam as u32) & 0xffff
                     == windows_sys::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE
                 {

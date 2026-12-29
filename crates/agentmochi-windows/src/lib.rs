@@ -4,6 +4,8 @@
 //! 已授权账号在单实例成功后按配置间隔后台采集。
 
 #[cfg(windows)]
+mod alert_position;
+#[cfg(windows)]
 mod autostart;
 #[cfg(windows)]
 mod character;
@@ -90,6 +92,7 @@ impl std::error::Error for TrayError {}
 use agentmochi_core::{
     alerts::EventKind,
     model::{Account, Provider},
+    risk::RiskLevel,
     settings::{Language, Settings, SettingsForm},
     summary::{Preferences, Summary},
 };
@@ -170,18 +173,85 @@ impl Detail {
     }
 }
 
+/// A refresh may invalidate an old notice without announcing a recovery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AlertChange {
+    Show(UiEvent),
+    Clear(Provider, u64),
+}
+
+impl AlertChange {
+    pub fn account(&self) -> (Provider, u64) {
+        match self {
+            Self::Show(event) => (event.provider, event.account_id),
+            Self::Clear(provider, id) => (*provider, *id),
+        }
+    }
+}
+
 /// 提醒事件到托盘 UI 的安全载荷：角色由 provider 决定，账号标签在标题/正文中。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiEvent {
     pub account_id: u64,
     pub provider: Provider,
     pub kind: EventKind,
+    pub level: RiskLevel,
+    pub metric_key: String,
+    pub period_key: String,
+    /// A quota warning must not outlive the window it describes.
+    pub reset_at_unix: Option<i64>,
     pub title: String,
     pub body: String,
     pub language: Language,
 }
 
 impl UiEvent {
+    #[cfg(windows)]
+    fn quota_expired_at(&self, now_unix: i64) -> bool {
+        self.reset_at_unix.is_some_and(|reset| reset <= now_unix)
+    }
+
+    #[cfg(windows)]
+    fn same_trigger(&self, next: &Self) -> bool {
+        self.kind == next.kind
+            && self.level == next.level
+            && self.metric_key == next.metric_key
+            && self.period_key == next.period_key
+            && self.reset_at_unix == next.reset_at_unix
+    }
+
+    /// Authentication failures and transient errors share a visual, not a severity.
+    #[cfg(windows)]
+    fn priority(&self) -> (RiskLevel, u8) {
+        let order = match self.kind {
+            EventKind::Wilted => 3,
+            EventKind::Panic => 2,
+            EventKind::Sleepy => 1,
+            EventKind::Error | EventKind::Recovered => 0,
+        };
+        (self.level, order)
+    }
+
+    #[cfg(all(test, windows))]
+    fn sample(account_id: u64, kind: EventKind) -> Self {
+        Self {
+            provider: Provider::Deepseek,
+            account_id,
+            kind,
+            metric_key: "quota".into(),
+            period_key: "today".into(),
+            reset_at_unix: None,
+            level: match kind {
+                EventKind::Wilted | EventKind::Panic => RiskLevel::Emergency,
+                EventKind::Sleepy | EventKind::Error => RiskLevel::Warning,
+                EventKind::Recovered => RiskLevel::Normal,
+            },
+            title: "AgentMochi · DeepSeek · Demo".into(),
+            body: String::new(),
+            language: Language::ZhCn,
+        }
+    }
+
     pub fn redact(&mut self, service: &str, language: Language) {
         self.title = service.into();
         self.language = language;
@@ -194,7 +264,7 @@ impl UiEvent {
 }
 
 /// 只有额度首次进入预警或风险升级（含预测慌张）才弹 精灵；
-/// 恢复与查询异常只更新摘要/明细（并可走独立 Toast 渠道），不弹角色。
+/// 恢复与查询异常只更新摘要/明细（并可走应用内文字渠道），不弹角色。
 pub fn event_shows_character(kind: EventKind) -> bool {
     matches!(
         kind,
@@ -277,8 +347,8 @@ pub trait TrayBackground {
     fn refresh_seconds(&self) -> u32 {
         180
     }
-    /// 取出待展示的提醒事件；默认无事件。
-    fn take_events(&self) -> Vec<UiEvent> {
+    /// Preserve enqueue times so the UI can apply any suppression since the last poll.
+    fn take_events(&self) -> Vec<(std::time::Instant, AlertChange)> {
         Vec::new()
     }
 }
@@ -352,6 +422,27 @@ fn launch(background: Option<Box<dyn TrayBackground>>, interactive: bool) -> Res
         let _ = (background, interactive);
         Err(TrayError::Unsupported)
     }
+}
+
+#[cfg(all(test, windows))]
+fn save_frame(
+    name: &str,
+    width: u32,
+    height: u32,
+    color: png::ColorType,
+    bytes: impl FnOnce() -> Vec<u8>,
+) {
+    let Some(dir) = std::env::var_os("MOCHI_SETTINGS_FRAMES") else {
+        return;
+    };
+    let file = std::path::PathBuf::from(dir).join(format!("{name}.png"));
+    let mut encoder = png::Encoder::new(std::fs::File::create(file).unwrap(), width, height);
+    encoder.set_color(color);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&bytes())
+        .unwrap();
 }
 
 #[cfg(windows)]
