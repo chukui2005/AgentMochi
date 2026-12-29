@@ -24,6 +24,10 @@ pub(super) fn enabled(panel: &Panel, event: &UiEvent) -> bool {
     })
 }
 
+fn fresh(event: &UiEvent, created: Instant, limit: Duration, now: Instant, unix_now: i64) -> bool {
+    now.saturating_duration_since(created) < limit && !event.quota_expired_at(unix_now)
+}
+
 impl Notices {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -58,13 +62,12 @@ impl Notices {
         // Full screen may have started and ended between two polls. Use the
         // original timestamps for both incoming and already waiting notices.
         let unix_now = SystemClock.now_unix();
-        let fresh = |created, limit, event: &UiEvent| {
+        let eligible = |created, limit, event: &UiEvent| {
             suppressed_through.is_none_or(|at| created > at)
-                && now.saturating_duration_since(created) < limit
-                && !event.quota_expired_at(unix_now)
+                && fresh(event, created, limit, now, unix_now)
         };
         self.0.retain_mut(|(created, e)| {
-            if !settings.alerts.toast_enabled || !fresh(*created, MAX_WAIT, e) {
+            if !settings.alerts.toast_enabled || !eligible(*created, MAX_WAIT, e) {
                 return false;
             }
             redact(e);
@@ -85,7 +88,7 @@ impl Notices {
             }
             self.dismiss(provider, id);
             let change = match change {
-                AlertChange::Show(ref e) if !fresh(created, MAX_AGE, e) => {
+                AlertChange::Show(ref e) if !eligible(created, MAX_AGE, e) => {
                     AlertChange::Clear(provider, id)
                 }
                 other => other,
@@ -117,14 +120,24 @@ impl Notices {
         }
     }
 
-    /// Present one account and indicate how many other accounts also changed.
-    pub fn batch(self) -> Option<(UiEvent, usize)> {
-        let more = self.0.len().saturating_sub(1);
-        let event = self.into_events().max_by_key(UiEvent::priority)?;
-        Some((event, more))
+    /// Loading a sprite or rendering a card can cross a reset. Re-evaluate
+    /// both the winner and the count, leaving other accounts available if
+    /// the selected quota expires during the first paint.
+    pub fn batch(&mut self, unix_now: i64) -> Option<(UiEvent, usize)> {
+        let now = Instant::now();
+        self.0
+            .retain(|(at, event)| fresh(event, *at, MAX_WAIT, now, unix_now));
+        let (index, _) = self
+            .0
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, (_, e))| e.priority())?;
+        let (_, event) = self.0.remove(index);
+        Some((event, self.0.len()))
     }
 
-    pub fn into_events(self) -> impl Iterator<Item = UiEvent> {
+    #[cfg(test)]
+    fn into_events(self) -> impl Iterator<Item = UiEvent> {
         self.0.into_iter().map(|(_, e)| e)
     }
 }
@@ -197,7 +210,7 @@ mod tests {
             |_| panic!(),
         );
         assert_eq!(closed, [(Provider::Deepseek, 1)]);
-        assert_eq!(queue.batch(), Some((item(2, Error), 0)));
+        assert_eq!(queue.batch(0), Some((item(2, Error), 0)));
     }
 
     #[test]
@@ -229,7 +242,7 @@ mod tests {
             |_| panic!("stale warning"),
         );
         assert_eq!(closed, [1, 2]);
-        assert_eq!(queue.batch(), Some((item(3, Error), 0)));
+        assert_eq!(queue.batch(0), Some((item(3, Error), 0)));
     }
 
     #[test]
@@ -254,11 +267,41 @@ mod tests {
     }
 
     #[test]
+    fn reset_during_first_paint_does_not_consume_other_accounts() {
+        let reset = i64::MAX - 1;
+        let expiring = UiEvent {
+            reset_at_unix: Some(reset),
+            ..item(1, Wilted)
+        };
+        let sign_in = UiEvent {
+            level: RiskLevel::Emergency,
+            ..item(2, Error)
+        };
+        for reached_text_paint in [false, true] {
+            let mut queue = Notices::default();
+            queue.samples(
+                &Settings::default(),
+                vec![expiring.clone(), sign_in.clone()],
+                Instant::now(),
+                |e| {
+                    assert_eq!(e, expiring);
+                    false
+                },
+            );
+            if reached_text_paint {
+                assert_eq!(queue.batch(reset - 1), Some((expiring.clone(), 1)));
+            }
+            assert_eq!(queue.batch(reset), Some((sign_in.clone(), 0)));
+            assert!(queue.is_empty());
+        }
+    }
+
+    #[test]
     fn batch_selects_the_most_urgent_and_counts_distinct_remaining_accounts() {
         let mut settings = Settings::default();
         settings.alerts.character_enabled = false;
         let mut queue = Notices::default();
-        assert!(Notices::default().batch().is_none());
+        assert!(Notices::default().batch(0).is_none());
         queue.samples(
             &settings,
             vec![
@@ -270,7 +313,7 @@ mod tests {
             Instant::now(),
             |_| panic!(),
         );
-        assert_eq!(queue.batch(), Some((item(2, Wilted), 2)));
+        assert_eq!(queue.batch(0), Some((item(2, Wilted), 2)));
     }
 
     #[test]
@@ -287,7 +330,7 @@ mod tests {
                 Instant::now(),
                 |_| panic!(),
             );
-            let (selected, more) = queue.batch().unwrap();
+            let (selected, more) = queue.batch(0).unwrap();
             assert_eq!((selected.account_id, more), (winner, 1));
         }
     }
@@ -313,7 +356,7 @@ mod tests {
             |_| false,
             |_| panic!("suppressed sprite was played"),
         );
-        assert_eq!(queue.batch(), Some((item(4, Error), 0)));
+        assert_eq!(queue.batch(0), Some((item(4, Error), 0)));
     }
 
     #[test]

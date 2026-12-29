@@ -756,26 +756,32 @@ fn handle_ui_events(
         },
         |event| ensure_character(runtime).is_some_and(|w| w.play(event, settings.alerts.position)),
     );
+    // A sprite load or first paint can span a transition into Do Not Disturb.
+    let interrupted = |window: Option<&character_window::CharacterWindow>| {
+        runtime.destroyed.get()
+            || window
+                .and_then(|w| w.last_suppression())
+                .is_some_and(|at| at >= started)
+    };
     let window = runtime.character.borrow().clone();
-    // Loading a sprite may itself observe a transition into Do Not Disturb.
-    if window
-        .as_ref()
-        .and_then(|w| w.last_suppression())
-        .is_some_and(|at| at >= started)
-    {
-        return;
-    }
-    if notices.is_empty() || runtime.destroyed.get() {
+    if notices.is_empty() || interrupted(window.as_deref()) {
         return;
     }
     if window.is_some_and(|w| w.active_alert()) {
         runtime.notices.replace(notices);
         return;
     }
-    if let Some((event, more)) = notices.batch()
+    use agentmochi_core::scheduler::{Clock, SystemClock};
+    while let Some((event, more)) = notices.batch(SystemClock.now_unix())
         && let Some(window) = ensure_character(runtime)
     {
-        window.notify(event, more, settings.alerts.position);
+        let reset = event.reset_at_unix;
+        if window.notify(event, more, settings.alerts.position)
+            || interrupted(Some(&window))
+            || reset.is_none_or(|deadline| deadline > SystemClock.now_unix())
+        {
+            break;
+        }
     }
 }
 
