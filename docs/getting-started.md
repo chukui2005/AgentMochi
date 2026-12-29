@@ -79,6 +79,8 @@ In **Settings → Taskbar**, select providers, a display mode and a style, then 
 - **Click** to inspect the trend. Open **24h resets** to compare upcoming reset times in your local timezone. The pace indicator compares quota used with time elapsed at the last valid sample.
 - **Right-click** for settings and exit. If Windows cannot fit the ring inside the main taskbar, check the notification area and its overflow menu.
 
+**Recent use in development builds.** If quota falls from 60% to 54% in 15 minutes, the rate is 24 percentage points per hour (24 pp/h). Select a period to see its rate beside the chart title. If this pace would empty the quota before reset, the footer estimates how long it may last. [How estimates work](panel.md#近期消耗速度开发版)
+
 ## See daily token totals
 
 In **Settings → Usage → Daily**, import a `ccusage` daily JSON file. Review the preview before saving. The saved report contains dates and counts. Importing a new report replaces the previous one. AgentMochi does not scan conversations to build this chart.

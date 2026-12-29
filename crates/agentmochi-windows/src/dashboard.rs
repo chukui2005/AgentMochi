@@ -27,6 +27,7 @@ use windows_sys::Win32::{
 // of the two local data timers. Allow back-to-back switches to share the GPU.
 const DROP_RENDER_CACHE: usize = 3;
 const DRAW_IDLE_MS: u32 = 350;
+const READING_DEADLINE: usize = 4;
 // Activation can change synchronously twice before posted messages are read.
 // Keep automatic dismissal separate from explicit close and navigation.
 const DISMISS_IF_INACTIVE: u32 = WM_APP + 1;
@@ -39,6 +40,7 @@ struct Popup {
     fallback: Option<Box<Surface>>,
     glass: bool,
     view: Dashboard,
+    armed_reading: Option<i64>,
     renderer: view::Renderer,
     rx: Receiver<Board>,
     _cancel: mpsc::Sender<()>,
@@ -188,6 +190,7 @@ pub fn show(
                 tray,
                 requests,
                 view: Dashboard::new(id, en),
+                armed_reading: None,
                 renderer: view::Renderer::default(),
                 fallback: None,
                 board: None,
@@ -321,6 +324,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     DestroyWindow(hwnd);
                 }
             }
+            WM_TIMECHANGE | WM_TIMER if msg == WM_TIMECHANGE || wp == READING_DEADLINE => {
+                // Redraw cached data once. Never reload the provider or history here.
+                KillTimer(hwnd, READING_DEADLINE);
+                STATE.with_borrow_mut(|state| {
+                    if let Some(p) = state.as_mut() {
+                        p.armed_reading = None;
+                    }
+                });
+                InvalidateRect(hwnd, null_mut(), 0);
+            }
             WM_TIMER if wp == DROP_RENDER_CACHE => {
                 KillTimer(hwnd, DROP_RENDER_CACHE);
                 // Drop the COM target outside the borrow (COM can re-enter).
@@ -349,7 +362,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             p.board.get_or_insert_default();
                             return true;
                         }
-                        _ => return false,
+                        _ => {
+                            return p
+                                .view
+                                .next_reading_change()
+                                .is_some_and(|when| when <= agentmochi_ui::now());
+                        }
                     }
                     true
                 });
@@ -476,6 +494,23 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             &bmi,
                             DIB_RGB_COLORS,
                         );
+                        let deadline = p.view.next_reading_change();
+                        if deadline != p.armed_reading {
+                            if let Some(when) = deadline {
+                                let seconds = u32::try_from(when.saturating_sub(at).max(1))
+                                    .unwrap_or(u32::MAX);
+                                let timer = SetTimer(
+                                    hwnd,
+                                    READING_DEADLINE,
+                                    seconds.saturating_mul(1000),
+                                    None,
+                                );
+                                p.armed_reading = (timer != 0).then_some(when);
+                            } else {
+                                KillTimer(hwnd, READING_DEADLINE);
+                                p.armed_reading = None;
+                            }
+                        }
                         if native && SetTimer(hwnd, DROP_RENDER_CACHE, DRAW_IDLE_MS, None) == 0 {
                             // A failed timer must not pin a renderer indefinitely.
                             PostMessageW(hwnd, WM_TIMER, DROP_RENDER_CACHE, 0);

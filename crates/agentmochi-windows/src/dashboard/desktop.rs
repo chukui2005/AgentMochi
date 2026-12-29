@@ -146,6 +146,47 @@ fn desktop_dashboard_switching() {
             SendMessageW(h, 0x02A3, 0, 0); // WM_MOUSELEAVE clears the row hover.
             assert_eq!(repaint().0, credits, "row and trend controls disagree");
             eprintln!("software={software}: 16 switches, refresh and repaint OK");
+
+            // No more data arrives. The visible rate must still disappear at
+            // the deadline, with no reload or pointer input.
+            KillTimer(h, 1);
+            KillTimer(h, 2);
+            let now = agentmochi_ui::now();
+            let mut temporary = data();
+            let entry = &mut temporary.entries[1];
+            entry.updated = Some(now);
+            let q = &mut entry.series[0];
+            q.key = "quota/weekly".into();
+            q.reset = Some(now + 3600);
+            q.points = vec![(now - 300, 56.), (now - 150, 55.), (now, 54.)];
+            q.recent = vec![agentmochi_ui::RecentUsage {
+                points_per_hour: "24".into(),
+                valid_through: now + 1,
+                exhaustion: None,
+            }];
+            STATE.with_borrow_mut(|s| {
+                let popup = s.as_mut().unwrap();
+                popup.board = Some(temporary);
+                popup.view = Dashboard::new(Some(2), false);
+            });
+            let active = repaint().0;
+            let next = || STATE.with_borrow(|s| s.as_ref().unwrap().view.next_reading_change());
+            assert_eq!(next(), Some(now + 2));
+            let start = std::time::Instant::now();
+            let mut timer = MSG::default();
+            while next().is_some() {
+                assert!(
+                    start.elapsed().as_secs() < 6,
+                    "timed out waiting for cached reading expiry"
+                );
+                if PeekMessageW(&mut timer, h, WM_TIMER, WM_TIMER, PM_REMOVE) != 0 {
+                    DispatchMessageW(&timer);
+                    UpdateWindow(h);
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            assert_ne!(active, frame().0, "stale rate still painted");
             DestroyWindow(h);
         }
         DestroyWindow(owner);

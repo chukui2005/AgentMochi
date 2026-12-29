@@ -71,55 +71,68 @@ pub enum QuotaForecast {
 /// `max_gap_seconds` 由调用方结合刷新周期注入（建议 2 × refresh_seconds），
 /// 以避免把长断档前后的样本拼成一条连续序列。
 pub fn forecast_quota(points: &[QuotaPoint], now_unix: i64, max_gap_seconds: i64) -> QuotaForecast {
+    match quota_window(points, now_unix, max_gap_seconds) {
+        Err(reason) => QuotaForecast::Unavailable(reason),
+        Ok(window) => forecast_from_window(&window),
+    }
+}
+
+/// 逐次移出最早的样本，按窗口到期顺序返回预测。仅校验一次连续性，
+/// 调用方可以在当前读数过期时停止。断档、跨周期和回升不拼接。
+pub fn rolling_quota(
+    points: &[QuotaPoint],
+    now_unix: i64,
+    max_gap_seconds: i64,
+) -> impl Iterator<Item = QuotaEstimate> + '_ {
+    let window = quota_window(points, now_unix, max_gap_seconds).unwrap_or_default();
+    (0..window.len()).map_while(move |start| match forecast_from_window(&window[start..]) {
+        QuotaForecast::Estimate(estimate) => Some(estimate),
+        QuotaForecast::Unavailable(_) => None,
+    })
+}
+
+fn quota_window(
+    points: &[QuotaPoint],
+    now_unix: i64,
+    max_gap_seconds: i64,
+) -> Result<Vec<&QuotaPoint>, ForecastBlocker> {
     let max_gap = max_gap_seconds.max(SECONDS_PER_MINUTE);
     let window_start = now_unix.saturating_sub(QUOTA_WINDOW_SECONDS);
-    let mut window: Vec<QuotaPoint> = points
+    let mut window: Vec<_> = points
         .iter()
         .filter(|point| point.sampled_unix >= window_start && point.sampled_unix <= now_unix)
-        .cloned()
         .collect();
     window.sort_by_key(|point| point.sampled_unix);
-    // 同一时间戳保留最后一条，避免重复样本干扰首末差值。
+    // 同秒只计一次。持久化读数在调用前按最新写入记录合并。
     window.dedup_by_key(|point| point.sampled_unix);
     if window.len() < MIN_QUOTA_SAMPLES {
-        return QuotaForecast::Unavailable(ForecastBlocker::NotEnoughSamples);
+        return Err(ForecastBlocker::NotEnoughSamples);
     }
-    // 以最后一条样本所在周期为准；必须仍处于未来重置。
-    let last_reset = window.last().map(|point| point.reset_at_unix).unwrap_or(0);
-    if last_reset <= now_unix {
-        return QuotaForecast::Unavailable(ForecastBlocker::ResetPassed);
+    if window[window.len() - 1].reset_at_unix <= now_unix {
+        return Err(ForecastBlocker::ResetPassed);
     }
-    // 从最后一条向前寻找连续序列；跨周期、回升、断档分别返回明确原因。
-    let mut run: Vec<&QuotaPoint> = vec![window.last().expect("non-empty")];
-    let mut blocker: Option<ForecastBlocker> = None;
-    for point in window.iter().rev().skip(1) {
-        let next = run.last().expect("non-empty");
+    for pair in window.windows(2).rev() {
+        let (point, next) = (pair[0], pair[1]);
         if point.reset_at_unix != next.reset_at_unix {
-            blocker = Some(ForecastBlocker::CrossPeriod);
-            break;
-        }
-        if point.sampled_unix < window_start {
-            break;
+            return Err(ForecastBlocker::CrossPeriod);
         }
         if next.sampled_unix.saturating_sub(point.sampled_unix) > max_gap {
-            blocker = Some(ForecastBlocker::Gap);
-            break;
+            return Err(ForecastBlocker::Gap);
         }
         if point.remaining_percent < next.remaining_percent {
-            blocker = Some(ForecastBlocker::RecoveredOrRefund);
-            break;
+            return Err(ForecastBlocker::RecoveredOrRefund);
         }
-        run.push(point);
     }
-    if let Some(blocker) = blocker {
-        return QuotaForecast::Unavailable(blocker);
-    }
+    Ok(window)
+}
+
+fn forecast_from_window(run: &[&QuotaPoint]) -> QuotaForecast {
     if run.len() < MIN_QUOTA_SAMPLES {
         return QuotaForecast::Unavailable(ForecastBlocker::NotEnoughSamples);
     }
-    run.reverse();
     let first = run[0];
     let last = run[run.len() - 1];
+    let last_reset = last.reset_at_unix;
     let elapsed_seconds = last.sampled_unix.saturating_sub(first.sampled_unix);
     if elapsed_seconds <= 0 {
         return QuotaForecast::Unavailable(ForecastBlocker::NotEnoughSamples);
@@ -317,6 +330,27 @@ mod tests {
                 reset_at_unix: 1_000_000,
             })
             .collect()
+    }
+
+    #[test]
+    fn rolling_windows_match_individual_forecasts_without_crossing_a_bad_run() {
+        let mut points = quota_points(&[
+            ("58", 1_000),
+            ("55", 1_300),
+            ("50", 1_600),
+            ("48", 1_900),
+            ("42", 2_200),
+        ]);
+        let estimates: Vec<_> = rolling_quota(&points, 2_800, 360).collect();
+        assert_eq!(estimates.len(), 3);
+        for (at, estimate) in [2_800, 2_801, 3_101].into_iter().zip(estimates) {
+            assert_eq!(
+                forecast_quota(&points, at, 360),
+                QuotaForecast::Estimate(estimate)
+            );
+        }
+        points[1].remaining_percent = dec("60");
+        assert!(rolling_quota(&points, 2_800, 360).next().is_none());
     }
 
     #[test]

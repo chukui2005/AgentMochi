@@ -1,6 +1,7 @@
 //! Read-only conversion from validated local observations and SQLite samples.
+mod recent;
+
 use crate::{
-    records,
     report::{CliMetric, SafeMetric},
     summary::{DeepseekBalance, LocalData, deepseek_issue, local_accounts},
 };
@@ -178,6 +179,46 @@ pub fn load(root: &Path, urgent: &[agentmochi_core::model::Account]) -> Board {
     for local in locals {
         let issue = deepseek_issue(&local);
         let a = local.account;
+        const CHART_ROWS: usize = 168;
+        let since = if local.observation.state == DataState::Ok
+            && local.session_expires.is_none()
+            && matches!(a.provider, Provider::Codex | Provider::ClaudeCode)
+        {
+            crate::risk::forecast_start(&local.data, a.provider, now)
+        } else {
+            None
+        };
+        let history = reader.as_mut().and_then(|db| {
+            db.latest_sample_batch(a.provider, a.id, CHART_ROWS, now, since)
+                .ok()
+        });
+        let history_error = history.is_none();
+        let (history, invalid) = recent::validated_samples(history.unwrap_or_default(), CHART_ROWS);
+        let recent = if let Some(start) = since
+            && invalid.is_none_or(|t| t < start)
+        {
+            let count = history.partition_point(|s| s.sampled_unix >= start);
+            recent::Recent::new(
+                &history[..count],
+                a.provider,
+                local.observation.last_success_unix,
+                now,
+                config.refresh_seconds,
+            )
+        } else {
+            None
+        };
+        let current = |m: &SafeMetric| {
+            let mut item = metric(m);
+            if matches!(m, SafeMetric::Cli(CliMetric::Quota { .. }))
+                && item.reset.is_some_and(|t| t <= now)
+            {
+                item.value = None;
+            } else if let Some(recent) = &recent {
+                item.recent = recent.estimate(m).unwrap_or_default();
+            }
+            item
+        };
         let mut series: Vec<_> = match local.data {
             LocalData::Snapshot(mut s) => {
                 if a.provider == Provider::Deepseek {
@@ -194,12 +235,7 @@ pub fn load(root: &Path, urgent: &[agentmochi_core::model::Account]) -> Board {
                 s.metrics
                     .iter()
                     .map(|m| {
-                        let mut item = metric(m);
-                        if matches!(m, SafeMetric::Cli(CliMetric::Quota { .. }))
-                            && item.reset.is_some_and(|t| t <= now)
-                        {
-                            item.value = None;
-                        }
+                        let mut item = current(m);
                         match issue {
                             Some(DeepseekBalance::Unavailable) => {
                                 item.label = "API unavailable".into()
@@ -217,7 +253,7 @@ pub fn load(root: &Path, urgent: &[agentmochi_core::model::Account]) -> Board {
                 .windows
                 .iter()
                 .map(|w| {
-                    metric(&SafeMetric::Cli(CliMetric::Quota {
+                    current(&SafeMetric::Cli(CliMetric::Quota {
                         limit_id: w.limit_id.clone(),
                         duration_minutes: w.duration_minutes,
                         reset_at_unix: w.reset_at_unix,
@@ -229,15 +265,9 @@ pub fn load(root: &Path, urgent: &[agentmochi_core::model::Account]) -> Board {
                 .collect(),
             LocalData::None => vec![],
         };
-        let history = reader
-            .as_mut()
-            .and_then(|db| db.latest_samples(a.provider, a.id, 168, now).ok());
-        let history_error = history.is_none();
-        if let Some(data) = history {
-            for sample in records::report(a.provider, a.id, data).samples {
-                for m in &sample.metrics {
-                    append(&mut series, metric(m), sample.sampled_unix);
-                }
+        for sample in history.into_iter().take(CHART_ROWS) {
+            for m in &sample.metrics {
+                append(&mut series, metric(m), sample.sampled_unix);
             }
         }
         for s in &mut series {

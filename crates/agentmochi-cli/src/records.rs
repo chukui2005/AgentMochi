@@ -4,7 +4,7 @@
 //! 读取重新解析并校验 `SafeMetric`，不直接透传库内 `metrics_json` 原文。
 
 use agentmochi_core::{
-    history::{DiagnosticOutcome, HistoryError, HistoryStore, MAX_QUERY_LIMIT},
+    history::{DiagnosticOutcome, HistoryError, HistoryStore, MAX_QUERY_LIMIT, Sample},
     model::Provider,
     scheduler::AttemptOutcome,
 };
@@ -148,32 +148,21 @@ pub fn query_history(
 ) -> Result<HistoryReport, HistoryError> {
     let limit = limit.clamp(1, MAX_QUERY_LIMIT);
     let samples = store(root).latest_samples(provider, account_id, limit, now_unix)?;
-    Ok(report(provider, account_id, samples))
-}
-pub(crate) fn report(
-    provider: Provider,
-    account_id: u64,
-    samples: Vec<agentmochi_core::history::Sample>,
-) -> HistoryReport {
-    let mut views = Vec::with_capacity(samples.len());
-    for sample in samples {
-        let Ok(metrics) = serde_json::from_str::<Vec<SafeMetric>>(&sample.metrics_json) else {
-            continue;
-        };
-        if !metrics_valid_for_history(provider, &metrics) {
-            continue;
-        }
-        views.push(HistorySampleView {
-            sampled_unix: sample.sampled_unix,
-            metrics,
-        });
-    }
-    HistoryReport {
+    Ok(HistoryReport {
         schema_version: HISTORY_SCHEMA_VERSION,
         provider,
         account_id,
-        samples: views,
-    }
+        samples: samples.into_iter().filter_map(validated_sample).collect(),
+    })
+}
+
+/// Return only validated, typed metrics, never the raw JSON from disk.
+pub(crate) fn validated_sample(sample: Sample) -> Option<HistorySampleView> {
+    let metrics = serde_json::from_str::<Vec<SafeMetric>>(&sample.metrics_json).ok()?;
+    metrics_valid_for_history(sample.provider, &metrics).then_some(HistorySampleView {
+        sampled_unix: sample.sampled_unix,
+        metrics,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

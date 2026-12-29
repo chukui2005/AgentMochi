@@ -689,10 +689,7 @@ fn observe_claude(
     now_unix: i64,
     sample: &ClaudeSample,
 ) -> AccountObservation {
-    let stale = now_unix
-        > sample
-            .observed_at_unix
-            .saturating_add(i64::from(refresh_seconds).saturating_mul(2));
+    let stale = cache::is_stale(sample.observed_at_unix, refresh_seconds, now_unix);
     let values: Vec<Value> = sample
         .windows
         .iter()

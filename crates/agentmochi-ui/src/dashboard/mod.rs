@@ -89,6 +89,7 @@ pub struct View {
     focus: Option<Hit>,
     points: Vec<Point>,
     sample: Option<usize>,
+    reading_change: Option<i64>,
 }
 
 impl View {
@@ -108,6 +109,7 @@ impl View {
             focus: None,
             points: vec![],
             sample: None,
+            reading_change: None,
         }
     }
     /// A direct launch may open the dashboard before the tray finishes its
@@ -303,7 +305,13 @@ impl View {
         self.controls.push((b, hit));
         self.pointer.is_some_and(|p| inside(b, p))
     }
+    /// A visible countdown or rate can expire before the next local snapshot.
+    pub fn next_reading_change(&self) -> Option<i64> {
+        self.reading_change
+    }
+
     pub fn draw(&mut self, c: &mut dyn Paint, board: Option<&Board>, at: i64, glass: bool) {
+        self.reading_change = None;
         self.controls.clear();
         self.points.clear();
         self.header(c, board, glass);
