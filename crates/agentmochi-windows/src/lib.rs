@@ -164,6 +164,12 @@ pub struct Detail {
 }
 
 impl Detail {
+    fn refresh_scope(&self) -> Option<&str> {
+        self.confirmation
+            .as_deref()
+            .filter(|s| self.account.enabled && !self.private && !s.trim().is_empty())
+    }
+
     pub fn public_alias(&self) -> &str {
         if self.private {
             "••••"
@@ -272,9 +278,61 @@ pub fn event_shows_character(kind: EventKind) -> bool {
     )
 }
 
+/// A single user confirmation. Carry the scope up to the final enqueue check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefreshConsent {
+    account: Account,
+    text: String,
+    language: Language,
+}
+
+/// Created only after comparing the confirmation with the latest publication.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct VerifiedRefresh {
+    pub account: Account,
+    pub language: Language,
+}
+
+impl RefreshConsent {
+    pub fn for_row(row: &Detail, language: Language) -> Option<Self> {
+        let text = row.refresh_scope()?;
+        Some(Self {
+            account: row.account.clone(),
+            text: text.to_owned(),
+            language,
+        })
+    }
+
+    fn matches(&self, row: &Detail, language: Language) -> bool {
+        self.account == row.account
+            && self.language == language
+            && row.refresh_scope() == Some(self.text.as_str())
+    }
+
+    /// Use the latest published panel and privacy policy, not the last painted frame.
+    pub fn verify(self, current: &TraySnapshot, privacy: Option<bool>) -> Option<VerifiedRefresh> {
+        if privacy != Some(false)
+            || current.settings.privacy
+            || current.settings.language != self.language
+        {
+            return None;
+        }
+        current
+            .panel
+            .rows
+            .iter()
+            .any(|row| self.matches(row, current.panel.language))
+            .then_some(VerifiedRefresh {
+                account: self.account,
+                language: self.language,
+            })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    Refresh(Account),
+    Refresh(RefreshConsent),
     Pin(Provider, bool),
     Urgent(bool),
     Visible(bool),
@@ -418,20 +476,28 @@ pub fn run_tray() -> Result<(), TrayError> {
 pub fn run_tray_with(background: Option<Box<dyn TrayBackground>>) -> Result<(), TrayError> {
     launch(background, false)
 }
+#[cfg(windows)]
+fn app_data_root() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join("AgentMochi"))
+}
+
 /// Interactive launch also activates an existing instance.
 pub fn launch_dashboard(background: Option<Box<dyn TrayBackground>>) -> Result<(), TrayError> {
     let result = launch(background, true);
     #[cfg(windows)]
     if let Err(error) = &result {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
-        unsafe {
-            MessageBoxW(
-                std::ptr::null_mut(),
-                wide(&error.to_string()).as_ptr(),
-                wide("AgentMochi").as_ptr(),
-                MB_ICONERROR,
-            );
-        }
+        // A failed launch may precede the first published settings snapshot.
+        let language = app_data_root()
+            .map(|root| {
+                agentmochi_core::settings::SettingsStore::new(root)
+                    .load_or_default()
+                    .language
+            })
+            .unwrap_or_default();
+        tray::launch_error(error, language).standalone();
     }
     result
 }

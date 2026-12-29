@@ -416,6 +416,22 @@ impl Form {
                 if button(&mut tools, true, t("提醒位置", "Alert position")).clicked() {
                     action = Some(Command::Position);
                 }
+                if self.jobs.writing() {
+                    note(u, t("正在更新本地皮肤…", "Updating local skin…"));
+                } else if let Some((provider, ok)) = self.jobs.local_outcome {
+                    let name = service_name(provider);
+                    let message = match (ok, en) {
+                        (true, true) => {
+                            format!("{name} will use the updated skin on the next alert.")
+                        }
+                        (true, false) => format!("{name} 皮肤已更新，下次提醒时生效。"),
+                        (false, true) => format!(
+                            "Could not update {name}. Check the skin files and write access."
+                        ),
+                        (false, false) => format!("{name} 皮肤更新失败，请检查文件和写入权限。"),
+                    };
+                    u.label(RichText::new(message).size(13.).color(INK));
+                }
                 if !*enabled {
                     note(
                         u,

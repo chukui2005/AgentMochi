@@ -1,8 +1,7 @@
-//! Read-only detail view. Capture the account before opening a modal confirmation.
+//! Read-only account details with per-account, one-shot refresh consent.
 use crate::{
-    Detail, Panel,
+    Detail, Panel, RefreshConsent,
     interact::{self, Request, View},
-    overlay,
     panels::*,
 };
 use agentmochi_core::settings::localized;
@@ -17,6 +16,7 @@ pub struct Accounts {
     view: View,
     selected: Option<u64>,
     notice: Option<String>,
+    pending: Option<RefreshConsent>,
 }
 impl Default for Accounts {
     fn default() -> Self {
@@ -26,6 +26,7 @@ impl Default for Accounts {
             view: View::All,
             selected: None,
             notice: None,
+            pending: None,
         }
     }
 }
@@ -37,7 +38,7 @@ impl Details {
         {
             let mut s = self.state.borrow_mut();
             s.panel = panel.clone();
-
+            s.pending = None;
             s.view = view;
             s.notice = hint.map(str::to_owned);
         }
@@ -52,16 +53,54 @@ impl Details {
             return;
         }
         s.panel = panel.clone();
-
+        s.validate_consent();
         drop(s);
         self.redraw();
     }
-    pub fn set_notice(&self, notice: Option<String>) {
+    pub fn action_result(&self, accepted: bool) {
+        let message = (!accepted).then(|| {
+            localized(
+                self.state.borrow().panel.language,
+                "操作未提交，请核对账号和设置后再试。",
+                "Action not submitted. Review the account and settings, then try again.",
+            )
+        });
+        self.set_notice(message);
+    }
+    fn set_notice(&self, notice: Option<String>) {
         self.state.borrow_mut().notice = notice;
         self.redraw();
     }
 }
 impl Accounts {
+    fn page_label(&self) -> &'static str {
+        if self.english() {
+            "Account details"
+        } else {
+            "账号详情"
+        }
+    }
+
+    fn validate_consent(&mut self) {
+        if self.pending.as_ref().is_some_and(|ask| {
+            self.selection()
+                .is_none_or(|r| !ask.matches(r, self.panel.language))
+        }) {
+            self.pending = None;
+            self.notice = Some(localized(
+                self.panel.language,
+                "账号信息已变化，请重新确认。",
+                "Account details changed. Review the account again.",
+            ));
+        }
+    }
+
+    fn accept_refresh(&mut self) -> Option<Request> {
+        self.validate_consent();
+        Some(Request::Action(crate::Action::Refresh(
+            self.pending.take()?,
+        )))
+    }
     fn rows(&mut self) -> Vec<usize> {
         let rows = interact::view_rows(&self.panel, &self.view);
         if !rows
@@ -80,7 +119,8 @@ impl Accounts {
     }
 }
 pub enum Command {
-    Refresh(Detail),
+    Refresh,
+    Decide(dialog::Choice),
     Connect(u64),
     Switch(Detail),
     Provider,
@@ -119,6 +159,9 @@ fn reading(u: &mut Ui, line: &str) {
 }
 impl Content for Accounts {
     type Action = Command;
+    fn handle_escape(&mut self) -> bool {
+        self.pending.take().is_some()
+    }
     fn closing(&mut self) {
         // Hidden details windows outlive their surfaces. Do not retain aliases,
         // consent prompts or the full set of readings between openings.
@@ -129,14 +172,29 @@ impl Content for Accounts {
         self.panel.language.is_en()
     }
     fn title(&self) -> String {
-        format!(
-            "AgentMochi · {}",
-            interact::view_title(&self.panel, &self.view)
-        )
+        // Alt+Tab and hidden HWNDs must not keep aliases, account IDs or the consent text.
+        format!("AgentMochi · {}", self.page_label())
     }
     fn draw(&mut self, ui: &mut Ui) -> Option<Command> {
         let mut action = None;
         let en = self.panel.language.is_en();
+        self.validate_consent();
+        if let Some(request) = &self.pending {
+            let service = crate::settings_window::service_name(request.account.provider);
+            let title = if en {
+                format!("Refresh {service}?")
+            } else {
+                format!("刷新 {service} 账号？")
+            };
+            return dialog::confirm(
+                ui,
+                en,
+                &title,
+                &request.text,
+                if en { "Refresh once" } else { "确认刷新" },
+            )
+            .map(Command::Decide);
+        }
         let rows = self.rows();
         let labels = interact::list_labels(&self.panel, &rows);
         sidebar(
@@ -175,15 +233,7 @@ impl Content for Accounts {
         } else {
             interact::view_title(&self.panel, &self.view)
         };
-        header(
-            ui,
-            if en {
-                "Account details"
-            } else {
-                "账号详情"
-            },
-            &title,
-        );
+        header(ui, self.page_label(), &title);
         let row = self.selection();
         let notice = self.notice.as_deref().unwrap_or(&self.panel.notice);
         body(ui, self.selected, |u| {
@@ -276,13 +326,13 @@ impl Content for Accounts {
                         action = Some(Command::Connect(r.account.id));
                     }
                 } else if u
-                    .add_enabled_ui(r.confirmation.is_some() && r.account.enabled, |u| {
+                    .add_enabled_ui(r.refresh_scope().is_some(), |u| {
                         primary(u, if en { "Refresh" } else { "刷新账号" })
                     })
                     .inner
                     .clicked()
                 {
-                    action = Some(Command::Refresh(r.clone()));
+                    action = Some(Command::Refresh);
                 }
                 if u.add_enabled_ui(r.account.enabled, |u| {
                     u.button(if en {
@@ -321,21 +371,21 @@ impl Content for Accounts {
         let mut notice = None;
         match a {
             Command::Connect(id) => w.send(Request::OpenConnection(id)),
-            Command::Refresh(r) => {
-                if r.account.enabled
-                    && let (Some(prompt), Some(action)) =
-                        (&r.confirmation, interact::refresh_action(&r))
-                {
-                    if overlay::confirm(
-                        w.hwnd,
-                        &localized(lang, "刷新账号", "Refresh account"),
-                        prompt,
-                    ) {
-                        w.send(Request::Action(action));
-                    } else {
-                        notice = Some(localized(lang, "已取消刷新。", "Refresh cancelled."));
-                    }
+            Command::Refresh => {
+                let mut s = w.state.borrow_mut();
+                s.pending = s.selection().and_then(|r| RefreshConsent::for_row(r, lang));
+            }
+            Command::Decide(dialog::Choice::Accept) => {
+                let request = w.state.borrow_mut().accept_refresh();
+                if let Some(request) = request {
+                    w.send(request);
+                } else {
+                    return;
                 }
+            }
+            Command::Decide(dialog::Choice::Cancel) => {
+                w.state.borrow_mut().pending = None;
+                notice = Some(localized(lang, "已取消刷新。", "Refresh cancelled."));
             }
             Command::Switch(r) => {
                 if r.account.enabled {
@@ -393,6 +443,120 @@ mod tests {
         }
         panel
     }
+    fn reviewing() -> Accounts {
+        let mut panel = sample();
+        let row = &mut panel.rows[1];
+        row.confirmation = Some(
+            concat!(
+                "账号 #2\n将查询 DeepSeek 的余额，固定地址 https://api.deepseek.com/user/balance\n",
+                "读取本机 DPAPI 凭据并联网查询一次。\n仅本次授权，不写入后台监控授权。"
+            )
+            .into(),
+        );
+        let pending = RefreshConsent::for_row(row, panel.language);
+        Accounts {
+            panel,
+            selected: Some(2),
+            view: View::Account(2),
+            pending,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn refresh_requires_confirmation_and_keeps_original_account() {
+        let mut s = reviewing();
+        let row = &mut s.panel.rows[1];
+        let expected = row.account.clone();
+        row.confirmation = None;
+        assert!(RefreshConsent::for_row(row, s.panel.language).is_none());
+        assert!(s.accept_refresh().is_none());
+        let mut s = reviewing();
+        let Some(Request::Action(crate::Action::Refresh(consent))) = s.accept_refresh() else {
+            panic!("expected the reviewed account");
+        };
+        assert_eq!(consent.account, expected);
+    }
+
+    #[test]
+    fn consent_is_one_shot_and_expires_on_identity_or_authorization_changes() {
+        let mut s = reviewing();
+        s.panel.rows[1].lines.clear();
+        s.panel.rows.swap(0, 1);
+        assert!(
+            matches!(s.accept_refresh(),Some(Request::Action(crate::Action::Refresh(c))) if c.account.id == 2)
+        );
+        assert!(s.accept_refresh().is_none());
+        for change in 0..8 {
+            let mut s = reviewing();
+            let r = &mut s.panel.rows[1];
+            match change {
+                0 => s.selected = Some(1),
+                1 => r.account.enabled = false,
+                2 => r.private = true,
+                3 => r.account.alias = "Changed alias".into(),
+                4 => r.confirmation = None,
+                5 => r.confirmation = Some("Changed scope".into()),
+                6 => s.panel.language = agentmochi_core::settings::Language::EnUs,
+                _ => {
+                    s.panel.rows.remove(1);
+                }
+            }
+            assert!(s.accept_refresh().is_none());
+            assert!(s.pending.is_none());
+        }
+        let mut s = reviewing();
+        assert!(s.handle_escape());
+        assert!(s.accept_refresh().is_none());
+        assert_eq!(s.selected, Some(2));
+        let mut s = reviewing();
+        s.closing();
+        assert!(s.pending.is_none());
+    }
+
+    #[test]
+    fn refresh_proposal_uses_the_tool_window_at_every_scale() {
+        use agentmochi_core::settings::Language;
+        let mut s = reviewing();
+        for (language, code) in [(Language::ZhCn, "zh"), (Language::EnUs, "en")] {
+            if language.is_en() {
+                s.panel.language = language;
+                s.panel.rows[1].confirmation = Some(
+                    concat!(
+                        "Account #2 · Account balance\nhttps://api.deepseek.com/user/balance\n",
+                        "Read this account’s local DPAPI credential for one online query. ",
+                        "This will not enable background monitoring."
+                    )
+                    .into(),
+                );
+                s.pending = RefreshConsent::for_row(&s.panel.rows[1], language);
+            }
+            let mut surface = agentmochi_ui::surface::Surface::default();
+            for scale in [1., 1.25, 1.5, 2.] {
+                let [w, h] = Accounts::SIZE.map(|n| (n * scale) as usize);
+                surface.frame(w, h, scale, |ui| {
+                    assert!(s.frame(ui).0.is_none());
+                });
+                assert!(s.pending.is_some());
+                assert_eq!(
+                    s.title(),
+                    if language.is_en() {
+                        "AgentMochi · Account details"
+                    } else {
+                        "AgentMochi · 账号详情"
+                    }
+                );
+                crate::settings_window::save_settings_frame(
+                    &surface,
+                    &format!("refresh-{code}-{w}"),
+                    w,
+                    h,
+                );
+                assert!(surface.pixels.contains(&[235, 99, 37, 255]));
+            }
+        }
+    }
+
     #[test]
     fn hiding_details_discards_previous_account_and_prompt() {
         let mut state = Accounts {
@@ -421,7 +585,7 @@ mod tests {
         s.panel.rows.remove(0);
         s.rows();
         assert_eq!(s.selected, Some(3));
-        assert!(interact::refresh_action(s.selection().unwrap()).is_none());
+        assert!(RefreshConsent::for_row(s.selection().unwrap(), s.panel.language).is_none());
         s.view = View::Account(2);
         s.rows();
         assert!(s.selection().is_none());
@@ -738,6 +902,71 @@ mod tests {
         }
         pump(details.hwnd, 80);
         assert!(!details.visible());
+        // Direct only the submitted action to a local queue. No refresh is executed.
+        let review = reviewing();
+        let review = review.panel;
+        let initial = q.borrow().len();
+        details.show(View::Account(2), None, &review);
+        pump(details.hwnd, 80);
+        let check_title = || {
+            let mut text = [0u16; 128];
+            let n = unsafe { GetWindowTextW(details.hwnd, text.as_mut_ptr(), text.len() as i32) };
+            assert_eq!(
+                String::from_utf16_lossy(&text[..n as usize]),
+                "AgentMochi · 账号详情"
+            );
+        };
+        check_title();
+        let begin = || {
+            click(details.hwnd, 740., 540.);
+            pump(details.hwnd, 80);
+            assert!(details.state.borrow().pending.is_some());
+        };
+        let key = |h, k| unsafe {
+            SendMessageW(h, WM_KEYDOWN, k, 0);
+            SendMessageW(h, WM_KEYUP, k, 0);
+            pump(h, 60);
+        };
+        begin();
+        check_title();
+        key(details.hwnd, 27);
+        assert!(details.visible());
+        assert!(details.state.borrow().pending.is_none());
+        begin();
+        key(details.hwnd, 13);
+        assert_eq!(q.borrow().len(), initial);
+        if details.state.borrow().pending.is_some() {
+            key(details.hwnd, 27);
+        }
+        begin();
+        let mut private = review.clone();
+        private.rows[1].private = true;
+        details.update(&private);
+        assert!(details.state.borrow().pending.is_none());
+        details.update(&review);
+        pump(details.hwnd, 80);
+        begin();
+        click(details.hwnd, 475., 377.);
+        pump(details.hwnd, 80);
+        assert!(details.state.borrow().pending.is_none());
+        assert_eq!(q.borrow().len(), initial);
+        begin();
+        click(details.hwnd, 584., 377.);
+        pump(details.hwnd, 80);
+        click(details.hwnd, 584., 377.);
+        pump(details.hwnd, 80);
+        assert_eq!(q.borrow().len(), initial + 1);
+        assert!(
+            matches!(q.borrow().last(),Some(Request::Action(crate::Action::Refresh(c))) if c.account.id == 2)
+        );
+        begin();
+        unsafe {
+            SendMessageW(details.hwnd, WM_CLOSE, 0, 0);
+        }
+        assert!(!details.visible());
+        check_title();
+        assert!(details.state.borrow().pending.is_none());
+        assert_eq!(q.borrow().len(), initial + 1);
         details.destroy();
     }
 }

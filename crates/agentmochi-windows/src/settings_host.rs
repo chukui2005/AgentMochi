@@ -126,7 +126,7 @@ impl Client {
             AllowSetForegroundWindow(child.id());
         }
         let mut input = child.stdin.take().ok_or_else(invalid)?;
-        let mut output = BufReader::new(child.stdout.take().ok_or_else(invalid)?);
+        let output = BufReader::new(child.stdout.take().ok_or_else(invalid)?);
         let (tx, commands) = mpsc::sync_channel::<Input>(8);
         let (answers, replies) = mpsc::sync_channel(16);
         let hwnd = tray as isize;
@@ -144,19 +144,9 @@ impl Client {
         thread::Builder::new()
             .name("settings-recv".into())
             .spawn(move || {
-                loop {
-                    let reply = receive(&mut output).unwrap_or(Reply::Closed);
-                    let done = matches!(reply, Reply::Closed);
-                    if answers.send(reply).is_err() {
-                        break;
-                    }
-                    unsafe {
-                        PostMessageW(hwnd as HWND, MESSAGE, 0, 0);
-                    }
-                    if done {
-                        break;
-                    }
-                }
+                read_replies(output, answers, || unsafe {
+                    PostMessageW(hwnd as HWND, MESSAGE, 0, 0);
+                });
             })?;
         let privacy = form.privacy;
         let links = if privacy {
@@ -239,6 +229,23 @@ impl Client {
     pub fn error(&self, message: String) {
         let _ = self.tx.try_send(Input::Error(message));
     }
+}
+
+// Only the editor can signal an orderly close. Wake the tray after dropping the
+// channel on EOF, so even a child that fails before creating its window is seen.
+fn read_replies(mut output: impl BufRead, answers: SyncSender<Reply>, wake: impl Fn()) {
+    while let Ok(reply) = receive(&mut output) {
+        let done = matches!(reply, Reply::Closed);
+        if answers.send(reply).is_err() {
+            return;
+        }
+        wake();
+        if done {
+            return;
+        }
+    }
+    drop(answers);
+    wake();
 }
 
 fn reply(value: Reply) -> io::Result<()> {
@@ -364,6 +371,24 @@ pub fn run(creator: AccountCreator, mut services: crate::services::Services) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_an_explicit_close_counts_as_an_orderly_exit() {
+        use std::sync::mpsc::TryRecvError;
+        for data in [b"".as_slice(), b"broken\n"] {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let notified = std::cell::Cell::new(false);
+            read_replies(data, tx, || {
+                assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+                notified.set(true);
+            });
+            assert!(notified.get());
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        read_replies(b"\"Closed\"\n".as_slice(), tx, || {
+            assert!(matches!(rx.try_recv(), Ok(Reply::Closed)));
+        });
+    }
+
     #[test]
     fn pipe_rejects_unrelated_actions_and_truncated_or_oversize_messages() {
         for mut raw in [

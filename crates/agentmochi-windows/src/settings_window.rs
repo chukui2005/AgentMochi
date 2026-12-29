@@ -200,7 +200,7 @@ pub struct Draft {
     updates: updates::Form,
     sprites: sprites::Form,
     placement: placement::Editor,
-    skin_jobs: Vec<std::thread::JoinHandle<()>>,
+    restore: Option<Provider>,
     query: String,
     form: SettingsForm,
     refresh: String,
@@ -233,6 +233,7 @@ pub enum Command {
     Close,
     Skin(Pos2),
     Position,
+    Restore(dialog::Choice),
     Preview(
         Option<(
             agentmochi_core::sprites::Pack,
@@ -249,6 +250,10 @@ pub enum Command {
     UpdateFolder,
 }
 impl Draft {
+    fn can_edit_local_skin(&self) -> bool {
+        self.page == 3 && !self.updates.installing() && self.sprites.local_available()
+    }
+
     fn clear_secrets(&mut self) {
         self.connections.clear_key();
         self.account.clear_key();
@@ -256,6 +261,7 @@ impl Draft {
     }
 
     fn sync_privacy(&mut self, enabled: bool) {
+        self.restore = None;
         self.saved_privacy = enabled;
         // Also update the editable copy: saving an unrelated field must
         // not undo privacy enabled from a different window.
@@ -268,6 +274,7 @@ impl Draft {
 
     fn recall_page(&mut self, page: crate::settings_host::Page) {
         use crate::settings_host::Page;
+        self.restore = None;
         self.query.clear();
         if matches!(page, Page::General) {
             self.connections.clear_key();
@@ -306,7 +313,7 @@ impl Draft {
             updates: Default::default(),
             sprites: Default::default(),
             placement: Default::default(),
-            skin_jobs: Vec::new(),
+            restore: None,
             query: String::new(),
             refresh: f.refresh_seconds.to_string(),
             retention: f.history_retention_days.to_string(),
@@ -446,9 +453,6 @@ impl SettingsWindow {
         draft.updates.finish();
         draft.sprites.finish();
         draft.statistics.finish();
-        for work in draft.skin_jobs.drain(..) {
-            let _ = work.join();
-        }
     }
     pub fn create(tray: HWND, q: Rc<RefCell<Vec<Request>>>) -> Option<Rc<Self>> {
         Self::build(
@@ -585,7 +589,10 @@ fn editor(ui: &mut Ui, name: &str, value: &mut String, width: f32, focus: bool) 
 }
 impl Content for Draft {
     type Action = Command;
-    fn dismiss_filter(&mut self) -> bool {
+    fn handle_escape(&mut self) -> bool {
+        if self.restore.take().is_some() {
+            return true;
+        }
         let filtered = !self.query.is_empty();
         self.query.clear();
         filtered
@@ -605,6 +612,7 @@ impl Content for Draft {
         }
     }
     fn closing(&mut self) {
+        self.restore = None;
         self.sprites.cancel();
         self.updates.cancel();
         self.clear_secrets();
@@ -618,16 +626,39 @@ impl Content for Draft {
     }
     fn draw(&mut self, ui: &mut Ui) -> Option<Command> {
         let mut action = None;
-        let f = &mut self.form;
-        let en = f.language.is_en();
-        let t = labels(f.language);
-        let private = f.privacy || self.saved_privacy;
+        let en = self.english();
+        let private = self.form.privacy || self.saved_privacy;
         self.updates.poll(ui);
         if self.updates.installing() {
             ui.disable();
         }
-        self.skin_jobs.retain(|job| !job.is_finished());
-        self.sprites.poll(ui, private, !self.skin_jobs.is_empty());
+        self.sprites.poll(ui, private);
+        if let Some(service) = self.restore {
+            if self.can_edit_local_skin() {
+                let name = service_name(service);
+                let (title, message, button) = if en {
+                    (
+                        "Restore default skin?",
+                        format!(
+                            "Remove the custom skin for {name}.\nThe next alert will use the service’s animation pack if installed."
+                        ),
+                        "Restore",
+                    )
+                } else {
+                    (
+                        "恢复默认皮肤？",
+                        format!(
+                            "将移除 {name} 的本地自定义皮肤。\n若已安装该服务的精灵动画包，下次提醒将使用该动画包。"
+                        ),
+                        "确认恢复",
+                    )
+                };
+                return dialog::confirm(ui, en, title, &message, button).map(Command::Restore);
+            }
+            self.restore = None;
+        }
+        let f = &mut self.form;
+        let t = labels(f.language);
         let recommendations = self.sprites.count();
         let results = search::filter(ui, &mut self.query, en);
         sidebar(ui, "", |u| {
@@ -763,11 +794,7 @@ impl Content for Draft {
             return self.connections.draw(ui, en, &mut self.sprites);
         }
         if self.page == 9 {
-            return self.updates.draw(
-                ui,
-                en,
-                self.sprites.transferring() || !self.skin_jobs.is_empty(),
-            );
+            return self.updates.draw(ui, en, self.sprites.transferring());
         }
         if self.page == 8 {
             return self.statistics.draw(ui, en);
@@ -943,10 +970,19 @@ impl Content for Draft {
                     w.state.borrow_mut().connections.set_path(path);
                 }
             }
+            Command::Restore(choice) => {
+                let mut d = w.state.borrow_mut();
+                if let Some(service) = d.restore.take()
+                    && choice == dialog::Choice::Accept
+                    && d.can_edit_local_skin()
+                {
+                    d.sprites
+                        .apply_local(service, skin_menu::LocalSkin::Restore);
+                }
+            }
             Command::Skin(pos) => {
                 let en = w.state.borrow().form.language.is_en();
                 skin_menu::show(w.hwnd, en, w, w.screen(pos));
-                w.state.borrow_mut().sprites.refresh();
                 w.redraw();
             }
         }
@@ -1059,6 +1095,38 @@ mod tests {
             assert_eq!(draft.validated().unwrap_err().2, Repair::QuietStart);
             draft.start = draft.end.clone();
             assert_eq!(draft.validated().unwrap_err().2, Repair::QuietEnd);
+        }
+    }
+
+    #[test]
+    fn restore_can_be_dismissed_without_editing_the_draft() {
+        let f = SettingsForm::from_parts(&Settings::default(), &Preferences::default(), 300);
+        let mut d = Draft::new(f, "");
+        d.page = 3;
+        d.query = "skin".to_owned();
+        d.cooldown = "62".into();
+        d.restore = Some(Provider::Deepseek);
+        assert!(d.handle_escape());
+        assert_eq!(d.restore, None);
+        assert_eq!(d.query, "skin");
+        assert_eq!(d.cooldown, "62");
+        assert!(!d.sprites.transferring());
+        d.restore = Some(Provider::Codex);
+        d.recall_page(crate::settings_host::Page::Add);
+        assert!(d.restore.is_none());
+        d.page = 3;
+        let mut surface = agentmochi_ui::surface::Surface::default();
+        for (language, name) in [(Language::ZhCn, "zh"), (Language::EnUs, "en")] {
+            d.form.language = language;
+            d.restore = Some(Provider::ClaudeCode);
+            let [w, h] = Draft::SIZE.map(|n| n as usize);
+            surface.frame(w, h, 1., |ui| {
+                assert!(d.frame(ui).0.is_none());
+            });
+            save_settings_frame(&surface, &format!("restore-{name}"), w, h);
+            assert_eq!(d.restore, Some(Provider::ClaudeCode));
+            d.closing();
+            assert_eq!(d.restore, None);
         }
     }
 

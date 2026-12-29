@@ -27,8 +27,7 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GWLP_USERDATA,
             GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST,
-            IDYES, IsZoomed, MA_NOACTIVATE, MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND,
-            MB_YESNO, MessageBoxW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
+            IsZoomed, MA_NOACTIVATE, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
             SWP_NOACTIVATE, SWP_NOOWNERZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow,
             WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
             WM_MOUSEMOVE, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
@@ -592,20 +591,6 @@ fn clear_hover(shared: &Shared) {
         tip.hide();
     }
     post_request(shared.tray_hwnd, &shared.requests, Request::Relayout);
-}
-/// 原生确认框：默认按钮为“否”，取消或关闭不派发任何操作。
-pub(crate) fn confirm(hwnd: HWND, title: &str, text: &str) -> bool {
-    let title = wide(title);
-    let text = wide(text);
-    let result = unsafe {
-        MessageBoxW(
-            hwnd,
-            text.as_ptr(),
-            title.as_ptr(),
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND,
-        )
-    };
-    result == IDYES
 }
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,

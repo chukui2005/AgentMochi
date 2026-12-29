@@ -9,6 +9,7 @@ use agentmochi_adapters::Transport;
 use agentmochi_core::{
     config::{Config, ConfigError, ConfigStore},
     model::{Account, Provider},
+    settings::Language,
 };
 use std::path::Path;
 
@@ -18,7 +19,7 @@ use crate::{
     codex::{CodexConnectionFactory, run_codex_quota},
     coordination,
     copilot::{CopilotRuntimeFactory, SdkCopilotRuntime},
-    query::{KeyQueryContext, KeyQueryOutcome, QueryAuthorization, query_key_account},
+    query::{KeyIssue, KeyQueryContext, KeyQueryOutcome, QueryAuthorization, query_key_account},
     quota::QuotaError,
     records,
     report::{
@@ -203,6 +204,14 @@ fn empty_outcome() -> RefreshOutcome {
     }
 }
 
+pub(crate) fn settings_changed_message(language: Language) -> &'static str {
+    if language.is_en() {
+        "Settings changed or could not be verified. Review the refresh again."
+    } else {
+        "设置已更改或无法核对，请重新确认刷新。"
+    }
+}
+
 /// 已校验调用方（如托盘面板）的入口：直接使用传入的同一配置与账号，不重新选择账号。
 ///
 /// 调用方须先确认 `account` 与 `config` 中同 ID 账号完整相同且启用。Claude 只重读
@@ -214,7 +223,7 @@ pub(crate) fn refresh_validated_account(
     config: &Config,
     account: &Account,
     transport: Option<&dyn Transport>,
-    confirm: &dyn Fn(&Account) -> bool,
+    authorization: QueryAuthorization<'_>,
     now: &dyn Fn() -> i64,
     arrived_ns: u64,
 ) -> (AccountReport, bool) {
@@ -233,15 +242,26 @@ pub(crate) fn refresh_validated_account(
             let Some(transport) = transport else {
                 return (entry(account, "error", false, None, Vec::new()), true);
             };
-            let outcome = refresh_key_service(
-                root, store, config, account, transport, confirm, now, arrived_ns,
-            );
+            let outcome = query_key_account(KeyQueryContext {
+                root,
+                store,
+                config,
+                account,
+                transport,
+                authorization,
+                now,
+                arrived_ns,
+            });
             // Only the interactive panel receives this fixed, transient explanation.
             // Do not include the response body or change the command's JSON output.
-            let reason = outcome
-                .issue
-                .as_ref()
-                .map(|_| crate::connections::key_state(&outcome).label(false));
+            let reason = match outcome.issue {
+                Some(KeyIssue::SettingsChanged(display)) => Some(settings_changed_message(display)),
+                Some(_) => {
+                    let en = matches!(authorization, QueryAuthorization::Panel { language, .. } if language.is_en());
+                    Some(crate::connections::key_state(&outcome).label(en))
+                }
+                None => None,
+            };
             key_report(account, outcome, reason)
         }
         Provider::Codex | Provider::Cursor | Provider::GithubCopilot | Provider::Siliconflow => {
@@ -313,9 +333,16 @@ fn refresh_account(
             }
         },
         Provider::Deepseek | Provider::Kimi | Provider::Openrouter | Provider::Glm => {
-            let outcome = refresh_key_service(
-                root, store, config, account, transport, confirm, now, arrived_ns,
-            );
+            let outcome = query_key_account(KeyQueryContext {
+                root,
+                store,
+                config,
+                account,
+                transport,
+                authorization: QueryAuthorization::Manual(confirm),
+                now,
+                arrived_ns,
+            });
             key_report(account, outcome, None)
         }
         Provider::Cursor | Provider::Siliconflow => {
@@ -440,29 +467,6 @@ fn refresh_codex(
             (entry(account, "error", false, None, Vec::new()), true)
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn refresh_key_service(
-    root: &Path,
-    store: &ConfigStore,
-    config: &Config,
-    account: &Account,
-    transport: &dyn Transport,
-    confirm: &dyn Fn(&Account) -> bool,
-    now: &dyn Fn() -> i64,
-    arrived_ns: u64,
-) -> KeyQueryOutcome {
-    query_key_account(KeyQueryContext {
-        root,
-        store,
-        config,
-        account,
-        transport,
-        authorization: QueryAuthorization::Manual(confirm),
-        now,
-        arrived_ns,
-    })
 }
 
 fn key_report(

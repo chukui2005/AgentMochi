@@ -83,13 +83,6 @@ pub fn view_rows(panel: &Panel, view: &View) -> Vec<usize> {
     }
 }
 
-/// 只有服务给出确认文案时才允许刷新，并把面板里的原始账号对象原样派发。
-pub fn refresh_action(row: &Detail) -> Option<Action> {
-    row.confirmation
-        .as_ref()
-        .map(|_| Action::Refresh(row.account.clone()))
-}
-
 /// 超过上限的文本截断并加省略号；按字符计数，不切断多字节字符。
 pub fn truncate(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
@@ -370,18 +363,6 @@ mod tests {
         let ab = crate::icon::ring(Some(&fallback), 36, true);
         fallback.mark = "CD".into();
         assert_ne!(ab, crate::icon::ring(Some(&fallback), 36, true));
-    }
-
-    #[test]
-    fn refresh_requires_confirmation_and_keeps_original_account() {
-        let mut p = panel();
-        let row = &mut p.rows[3];
-        assert_eq!(
-            refresh_action(row),
-            Some(Action::Refresh(row.account.clone()))
-        );
-        row.confirmation = None;
-        assert_eq!(refresh_action(row), None);
     }
 
     #[test]

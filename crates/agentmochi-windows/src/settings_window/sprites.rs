@@ -27,7 +27,6 @@ pub(super) struct Form {
     offer: Option<(Pack, i64)>,
     invalid_until: [i64; 8],
     inline: Option<Pack>,
-    awaiting_import: bool,
 }
 
 fn mib(n: u64) -> String {
@@ -91,7 +90,14 @@ impl Form {
         self.jobs.finish();
     }
     pub fn transferring(&self) -> bool {
-        self.jobs.progress().is_some()
+        self.jobs.progress().is_some() || self.jobs.writing()
+    }
+    pub fn local_available(&self) -> bool {
+        !self.jobs.busy() && !self.selecting && self.confirm.is_none()
+    }
+    pub fn apply_local(&mut self, provider: Provider, edit: skin_menu::LocalSkin) {
+        self.jobs
+            .write_local(provider, move || skin_menu::apply(provider, edit));
     }
     pub fn allow_close(&mut self) -> bool {
         if self.force_close || self.jobs.progress().is_none_or(|p| p.stopping) {
@@ -119,18 +125,14 @@ impl Form {
         }
         self.private = private;
     }
-    pub fn poll(&mut self, ui: &Ui, private: bool, importing: bool) {
+    pub fn poll(&mut self, ui: &Ui, private: bool) {
         self.privacy(private);
         self.now = now();
-        if self.awaiting_import && !importing {
-            self.refresh();
-        }
-        self.awaiting_import = importing;
         self.jobs.poll();
         if self.jobs.progress().is_none() {
             self.confirm_close = false;
         }
-        if self.jobs.busy() || importing {
+        if self.jobs.busy() {
             ui.ctx().request_repaint_after(Duration::from_millis(90));
         }
         if !self.private {

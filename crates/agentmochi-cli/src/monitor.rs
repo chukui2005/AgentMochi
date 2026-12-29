@@ -18,7 +18,7 @@ use agentmochi_core::{
     settings::{Settings, SettingsStore, localized},
     summary::{MAX_PINS, Preferences, Summary},
 };
-use agentmochi_windows::{Action, AlertChange, Panel, TraySnapshot};
+use agentmochi_windows::{Action, AlertChange, Panel, TraySnapshot, VerifiedRefresh};
 use std::{
     collections::HashSet,
     error::Error,
@@ -38,11 +38,11 @@ use crate::{
     claude::read_claude_quota,
     coordination::{self, Authorization, QueryResult},
     query::{
-        KeyQueryContext, QueryAuthorization, failure_result, jitter_for, key_plan,
-        query_key_account,
+        KeyQueryContext, QueryAuthorization, check_panel_settings, failure_result, jitter_for,
+        key_plan, query_key_account,
     },
     records,
-    refresh::load_config,
+    refresh::{load_config, settings_changed_message},
     report::quota_metrics,
 };
 
@@ -750,7 +750,7 @@ pub struct MonitorService {
     summary_wake: Option<SyncSender<()>>,
     summary_done: Option<std::sync::mpsc::Receiver<()>>,
     summary_handle: Option<JoinHandle<()>>,
-    action_tx: Option<SyncSender<Action>>,
+    action_tx: Option<SyncSender<VerifiedRefresh>>,
     action_stop: Arc<AtomicBool>,
     action_done: Option<std::sync::mpsc::Receiver<()>>,
     action_handle: Option<JoinHandle<()>>,
@@ -982,7 +982,7 @@ impl MonitorService {
         if self.action_handle.is_some() {
             return;
         }
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Action>(ACTION_QUEUE_CAPACITY);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<VerifiedRefresh>(ACTION_QUEUE_CAPACITY);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let root = self.root.clone();
         let stop = Arc::clone(&self.action_stop);
@@ -996,27 +996,25 @@ impl MonitorService {
         self.action_handle = Some(std::thread::spawn(move || {
             while !stop.load(Ordering::SeqCst) {
                 // stop() drops the sole sender, waking this thread without idle polling.
-                let Ok(action) = rx.recv() else { break };
-                let message = match action {
-                    Action::Refresh(account) => {
-                        let message = if stop.load(Ordering::SeqCst) {
-                            format!("账号 #{} 未刷新：服务正在退出", account.id)
-                        } else {
-                            let now = || crate::quota::now_unix();
-                            execute_refresh(&root, transport.as_ref(), &account, &now)
-                        };
-                        match pending.lock() {
-                            Ok(mut guard) => {
-                                guard.remove(&account.id);
-                            }
-                            Err(poisoned) => {
-                                poisoned.into_inner().remove(&account.id);
-                            }
-                        }
-                        events_slot.observe(&root, &account);
+                let Ok(request) = rx.recv() else {
+                    break;
+                };
+                let outcome = if stop.load(Ordering::SeqCst) {
+                    RefreshOutcome::Skipped(account_message(
+                        &request,
+                        "服务正在退出，未刷新",
+                        "AgentMochi is exiting. Refresh cancelled.",
+                    ))
+                } else {
+                    execute_refresh(&root, transport.as_ref(), &request, &crate::quota::now_unix)
+                };
+                clear_pending(&pending, request.account.id);
+                let message = match outcome {
+                    RefreshOutcome::Skipped(reason) => reason,
+                    RefreshOutcome::Attempted(message) => {
+                        events_slot.observe(&root, &request.account);
                         message
                     }
-                    other => apply_setting(&root, other),
                 };
                 publish_notice(&notice, wake.as_ref(), message);
             }
@@ -1069,25 +1067,50 @@ impl MonitorService {
     }
 
     fn set_notice(&self, message: String) {
-        match self.notice.lock() {
-            Ok(mut slot) => *slot = message,
-            Err(poisoned) => *poisoned.into_inner() = message,
-        }
-        if let Some(wake) = &self.summary_wake {
-            let _ = wake.try_send(());
-        }
+        publish_notice(&self.notice, self.summary_wake.as_ref(), message);
     }
 
-    fn clear_pending(&self, account_id: u64) {
-        match self.refresh_pending.lock() {
-            Ok(mut pending) => {
-                pending.remove(&account_id);
-            }
-            Err(poisoned) => {
-                poisoned.into_inner().remove(&account_id);
+    fn enqueue_refresh(&self, request: VerifiedRefresh) -> bool {
+        let Some(tx) = self.action_tx.as_ref() else {
+            return false;
+        };
+        let id = request.account.id;
+        let language = request.language;
+        let inserted = self
+            .refresh_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id);
+        if !inserted {
+            self.set_notice(account_message(
+                &request,
+                "正在刷新，已忽略重复请求",
+                "A refresh is already in progress.",
+            ));
+            return false;
+        }
+        match tx.try_send(request) {
+            Ok(()) => true,
+            Err(err) => {
+                clear_pending(&self.refresh_pending, id);
+                if matches!(err, TrySendError::Full(_)) {
+                    self.set_notice(localized(
+                        language,
+                        "操作队列已满，请稍后再试",
+                        "The queue is full. Try again shortly.",
+                    ));
+                }
+                false
             }
         }
     }
+}
+
+fn clear_pending(pending: &Mutex<HashSet<u64>>, id: u64) {
+    pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id);
 }
 
 // Retain the task-to-account association until completion. A failed
@@ -1118,29 +1141,59 @@ fn publish_notice(notice: &Mutex<String>, wake: Option<&SyncSender<()>>, message
     }
 }
 
+enum RefreshOutcome {
+    Skipped(String),
+    Attempted(String),
+}
+
+fn account_message(request: &VerifiedRefresh, zh: &str, en: &str) -> String {
+    let id = request.account.id;
+    if request.language.is_en() {
+        format!("Account #{id} · {en}")
+    } else {
+        format!("账号 #{id} {zh}")
+    }
+}
+
 /// 执行单账号刷新：执行前复核账号与配置完整相同且启用，确认闭包再校验一次，
 /// 直接使用已校验的同一配置调用刷新路径，不再重新选择账号；限流、合并与历史
 /// 写入沿用既有实现，不写入任何后台监控授权。
 fn execute_refresh(
     root: &Path,
     transport: &SharedTransport,
-    dispatched: &Account,
+    request: &VerifiedRefresh,
     now: &dyn Fn() -> i64,
-) -> String {
+) -> RefreshOutcome {
+    let dispatched = &request.account;
+    let language = request.language;
+    // A previous request may have held the worker while the settings changed.
+    if let Err(display) = check_panel_settings(root, language) {
+        return RefreshOutcome::Skipped(settings_changed_message(display).into());
+    }
     let store = ConfigStore::new(root);
     let config = match store.load() {
         Ok(config) => config,
-        Err(_) => return format!("无法读取本地配置，未刷新账号 #{}", dispatched.id),
+        Err(_) => {
+            return RefreshOutcome::Skipped(account_message(
+                request,
+                "无法读取本地配置，未刷新",
+                "Could not read the local configuration. Refresh cancelled.",
+            ));
+        }
     };
     let current = config
         .accounts
         .iter()
         .find(|account| account.id == dispatched.id);
     if current != Some(dispatched) || !dispatched.enabled {
-        return format!("账号 #{} 已变更或未启用，未刷新", dispatched.id);
+        return RefreshOutcome::Skipped(account_message(
+            request,
+            "已变更或未启用，未刷新",
+            "This account changed or is disabled. Refresh cancelled.",
+        ));
     }
     if crate::panel::refresh_confirmation(dispatched).is_none() {
-        return format!("账号 #{} 的服务暂不支持在面板刷新", dispatched.id);
+        return RefreshOutcome::Skipped(refresh_notice(request, "unsupported"));
     }
     let transport: Option<&dyn Transport> = Some(transport);
     let confirm = |candidate: &Account| candidate == dispatched && candidate.enabled;
@@ -1150,31 +1203,45 @@ fn execute_refresh(
         &config,
         dispatched,
         transport,
-        &confirm,
+        QueryAuthorization::Panel {
+            confirm: &confirm,
+            language,
+        },
         now,
         coordination::now_ns(),
     );
-    let mut notice = refresh_notice(dispatched.id, report.status);
+    if report.status == "cancelled" {
+        return RefreshOutcome::Skipped(
+            report
+                .reason
+                .unwrap_or_else(|| settings_changed_message(language))
+                .into(),
+        );
+    }
+    let mut notice = refresh_notice(request, report.status);
     if matches!(report.status, "error" | "needs_auth")
         && let Some(reason) = report.reason
     {
-        notice.push('。');
+        notice.push_str(if language.is_en() { ". " } else { "。" });
         notice.push_str(reason);
     }
-    notice
+    RefreshOutcome::Attempted(notice)
 }
 
-fn refresh_notice(account_id: u64, status: &str) -> String {
-    match status {
-        "ok" => format!("账号 #{account_id} 刷新完成"),
-        "waiting" => format!("账号 #{account_id} 暂无新的本地样本"),
-        "expired" => format!("账号 #{account_id} 样本已过期"),
-        "needs_auth" => format!("账号 #{account_id} 需要重新授权"),
-        "cancelled" => format!("账号 #{account_id} 未通过复核，已取消"),
-        "disabled" => format!("账号 #{account_id} 未启用，未刷新"),
-        "unsupported" => format!("账号 #{account_id} 的服务暂不支持刷新"),
-        _ => format!("账号 #{account_id} 刷新失败"),
-    }
+fn refresh_notice(request: &VerifiedRefresh, status: &str) -> String {
+    let (zh, en) = match status {
+        "ok" => ("刷新完成", "Refresh complete"),
+        "waiting" => ("暂无新的本地样本", "No new local sample yet"),
+        "expired" => ("样本已过期", "The local sample has expired"),
+        "needs_auth" => ("需要重新授权", "Authorization required"),
+        "disabled" => ("未启用，未刷新", "This account is disabled"),
+        "unsupported" => (
+            "暂不支持手动刷新",
+            "Refresh is unavailable for this service",
+        ),
+        _ => ("刷新失败", "Refresh failed"),
+    };
+    account_message(request, zh, en)
 }
 
 /// 仅任务栏选择动作需要读取 summary.json，其他设置可以独立更新。
@@ -1388,68 +1455,54 @@ impl agentmochi_windows::TrayBackground for MonitorService {
 
     /// 非阻塞入队；重复刷新与队列满时返回 false 并给出简明提示。
     fn dispatch(&self, action: Action) -> bool {
-        if let Action::Refresh(account) = &action {
-            let Some(tx) = self.action_tx.as_ref() else {
-                return false;
-            };
-            let id = account.id;
-            let inserted = match self.refresh_pending.lock() {
-                Ok(mut pending) => pending.insert(id),
-                Err(poisoned) => poisoned.into_inner().insert(id),
-            };
-            if !inserted {
-                self.set_notice(format!("账号 #{id} 正在刷新，已忽略重复请求"));
-                return false;
+        match action {
+            Action::Refresh(consent) => {
+                // Hold a single publication through the nonblocking enqueue. New privacy
+                // writes and published panels cannot overtake this decision.
+                let current = self.current();
+                let Some(request) = consent.verify(&current.view, current.menu_privacy()) else {
+                    return false;
+                };
+                self.enqueue_refresh(request)
             }
-            match tx.try_send(action) {
-                Ok(()) => true,
-                Err(TrySendError::Full(_)) => {
-                    self.clear_pending(id);
-                    self.set_notice("操作队列已满，请稍后再试".to_owned());
-                    false
-                }
-                Err(TrySendError::Disconnected(_)) => {
-                    self.clear_pending(id);
-                    false
-                }
-            }
-        } else {
-            let Some(tx) = self.settings_tx.as_ref() else {
-                return false;
-            };
-            let muted = match &action {
-                Action::MuteAlerts {
-                    provider,
-                    account_id,
-                    ..
-                } => Some((*provider, *account_id)),
-                _ => None,
-            };
-            // Mark an accepted write before the worker can acknowledge it. The
-            // bounded channel never waits while the publication lock is held.
-            let sent = if action.edits_privacy() {
-                let mut state = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
-                let sent = tx.try_send(action);
-                if sent.is_ok() {
-                    state.queued();
-                }
-                sent
-            } else {
-                tx.try_send(action)
-            };
-            match sent {
-                Ok(()) => {
-                    // Drop even if the tray drains before the settings worker writes the mute.
-                    if let Some((provider, id)) = muted {
-                        self.events.dismiss(provider, id);
+            action => {
+                let Some(tx) = self.settings_tx.as_ref() else {
+                    return false;
+                };
+                let muted = match &action {
+                    Action::MuteAlerts {
+                        provider,
+                        account_id,
+                        ..
+                    } => Some((*provider, *account_id)),
+                    _ => None,
+                };
+                // Mark an accepted write before the worker can acknowledge it. The
+                // bounded channel never waits while the publication lock is held.
+                let sent = if action.edits_privacy() {
+                    let mut state = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
+                    let sent = tx.try_send(action);
+                    if sent.is_ok() {
+                        state.queued();
                     }
-                    true
+                    sent
+                } else {
+                    tx.try_send(action)
+                };
+                match sent {
+                    Ok(()) => {
+                        // Drop even if the tray drains before the settings worker writes the mute.
+                        if let Some((provider, id)) = muted {
+                            self.events.dismiss(provider, id);
+                        }
+                        true
+                    }
+                    Err(TrySendError::Full(_)) => {
+                        self.set_notice("设置队列已满，请稍后再试".to_owned());
+                        false
+                    }
+                    Err(TrySendError::Disconnected(_)) => false,
                 }
-                Err(TrySendError::Full(_)) => {
-                    self.set_notice("设置队列已满，请稍后再试".to_owned());
-                    false
-                }
-                Err(TrySendError::Disconnected(_)) => false,
             }
         }
     }

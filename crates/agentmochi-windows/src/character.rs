@@ -372,10 +372,7 @@ pub(crate) fn animation(
     source: crate::interact::SpriteSource,
     state: CharacterState,
 ) -> Option<Animation> {
-    let root = std::env::var_os("APPDATA")
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .map(|p| p.join("AgentMochi"));
+    let root = crate::app_data_root();
     resolve(
         source,
         |provider| load_pack(&custom_path(root.as_ref()?, provider), state),

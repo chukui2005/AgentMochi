@@ -5,7 +5,6 @@ pub const ROW: f32 = 40.; // 44 logical pixels including the gap
 pub fn background(ui: &Ui) {
     let r = ui.max_rect();
     ui.painter().rect_filled(r, 0, BASE);
-    ui.painter().vline(SIDE, r.y_range(), (1_f32, LINE));
 }
 pub fn area(ui: &mut Ui, name: &str, r: Rect, f: impl FnOnce(&mut Ui)) {
     ui.scope_builder(UiBuilder::new().id_salt(name).max_rect(r), |ui| {
@@ -15,6 +14,7 @@ pub fn area(ui: &mut Ui, name: &str, r: Rect, f: impl FnOnce(&mut Ui)) {
 }
 pub fn sidebar(ui: &mut Ui, title: &str, f: impl FnOnce(&mut Ui)) {
     let p = ui.painter();
+    p.vline(SIDE, ui.max_rect().y_range(), (1_f32, LINE));
     agentmochi_ui::brand(p, pos2(30., 32.), 22.);
     p.text(
         pos2(50., 32.),

@@ -434,8 +434,8 @@ mod tests {
         assert_eq!(d.page, 2);
         assert!(d.query.is_empty());
         d.query = "更新".into();
-        assert!(d.dismiss_filter());
-        assert!(!d.dismiss_filter());
+        assert!(d.handle_escape());
+        assert!(!d.handle_escape());
         assert_eq!(d.page, 2);
     }
 
