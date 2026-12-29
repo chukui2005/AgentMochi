@@ -1,7 +1,7 @@
 //! 原生 Win32 托盘宿主：隐藏顶层窗口、单实例互斥、图标、右键菜单与退出清理。
 //!
 //! 窗口过程只通过共享引用和 `Cell` 修改状态，不保留 `&mut`；
-//! `DestroyWindow`、`TrackPopupMenuEx`、`MessageBoxW` 等可能重入的调用不会造成重叠借用。
+//! 可能重入的系统调用之前必须释放界面借用。
 
 use crate::{
     Action, AlertChange, Panel, TrayBackground, TrayError, UiEvent,
@@ -10,6 +10,7 @@ use crate::{
     interact::{Request, View},
     lifecycle::{EnsureOutcome, TrayLifecycle},
     menu, overlay,
+    panels::{Window, dialog::Information},
     ring::Face,
     settings_host, wide,
 };
@@ -18,7 +19,7 @@ use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
     mem::size_of,
-    path::{Path, PathBuf},
+    path::PathBuf,
     ptr::{null, null_mut},
     rc::Rc,
 };
@@ -47,13 +48,12 @@ use windows_sys::Win32::{
             AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
             DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EndMenu, GWLP_USERDATA,
             GetCursorPos, GetMessageW, GetWindowLongPtrW, HICON, HMENU, ICONINFO, KillTimer,
-            MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MF_CHECKED, MF_GRAYED,
-            MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-            RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-            TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx,
-            TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
-            WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
-            WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+            MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+            RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+            SetWindowLongPtrW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
+            TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+            WM_ENDSESSION, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP,
+            WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
         },
     },
 };
@@ -228,6 +228,7 @@ pub fn run(
         released: Cell::new(false),
         overlay: RefCell::new(summary_window),
         details: RefCell::new(None),
+        information: RefCell::new(None),
         settings_window: RefCell::new(None),
         character: RefCell::new(None),
         notices: RefCell::default(),
@@ -398,6 +399,7 @@ struct TrayRuntime {
     released: Cell<bool>,
     overlay: RefCell<Option<Rc<overlay::Overlay>>>,
     details: RefCell<Option<Rc<details::Details>>>,
+    information: RefCell<Option<Rc<Window<Information>>>>,
     settings_window: RefCell<Option<settings_host::Client>>,
     character: RefCell<Option<Rc<character_window::CharacterWindow>>>,
     notices: RefCell<alerts::Notices>,
@@ -935,7 +937,12 @@ fn settings_events(runtime: &TrayRuntime) {
             .map(|c| c.replies.try_recv());
         match next {
             None | Some(Err(std::sync::mpsc::TryRecvError::Empty)) => break,
-            Some(Err(_)) | Some(Ok(Reply::Closed)) => {
+            Some(Err(_)) => {
+                runtime.settings_window.borrow_mut().take();
+                settings_unavailable(runtime);
+                break;
+            }
+            Some(Ok(Reply::Closed)) => {
                 runtime.settings_window.borrow_mut().take();
                 break;
             }
@@ -1006,17 +1013,29 @@ fn open_settings(runtime: &TrayRuntime, page: settings_host::Page) {
         Ok(client) => {
             runtime.settings_window.replace(Some(client));
         }
-        Err(_) => show_message(
-            runtime.hwnd,
-            "AgentMochi",
-            &localized(
-                settings.language,
-                "无法启动设置窗口。",
-                "Could not open settings.",
-            ),
-            MB_ICONWARNING,
-        ),
+        Err(_) => settings_unavailable(runtime),
     }
+}
+
+fn settings_unavailable(runtime: &TrayRuntime) {
+    let language = runtime
+        .background
+        .try_borrow()
+        .ok()
+        .and_then(|bg| bg.as_ref().map(|service| service.settings().language))
+        .unwrap_or_default();
+    show_information(
+        runtime,
+        Information {
+            language,
+            title: localized(language, "设置窗口不可用", "Settings unavailable"),
+            message: localized(
+                language,
+                "请重新打开设置。如果仍然无法打开，请退出 AgentMochi 后重试，或检查程序文件是否完整。",
+                "Open Settings again. If the problem continues, restart AgentMochi or check that the application files are intact.",
+            ),
+        },
+    );
 }
 
 fn save_settings(runtime: &TrayRuntime, mut form: agentmochi_core::settings::SettingsForm) {
@@ -1278,6 +1297,10 @@ fn release_resources(runtime: &TrayRuntime) {
     if let Some(details) = details {
         details.destroy();
     }
+    let information = runtime.information.borrow_mut().take();
+    if let Some(window) = information {
+        window.destroy();
+    }
     runtime.settings_window.borrow_mut().take();
     let character = runtime.character.borrow_mut().take();
     if let Some(window) = character {
@@ -1474,17 +1497,26 @@ unsafe fn append_menu(menu: HMENU, flags: u32, id: u32, label: &str) {
     }
 }
 
-fn show_message(hwnd: HWND, title: &str, text: &str, flags: u32) {
-    let title = wide(title);
-    let text = wide(text);
-    unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
-            hwnd,
-            text.as_ptr(),
-            title.as_ptr(),
-            flags,
-        );
+fn show_information(runtime: &TrayRuntime, info: Information) {
+    if runtime.destroyed.get() {
+        return;
     }
+    let existing = runtime.information.borrow().clone();
+    let window = if let Some(window) = existing {
+        window.state.replace(info);
+        window
+    } else {
+        let Some(window) = Window::build(runtime.hwnd, Rc::clone(&runtime.requests), info) else {
+            return;
+        };
+        if runtime.destroyed.get() {
+            window.destroy();
+            return;
+        }
+        runtime.information.replace(Some(window.clone()));
+        window
+    };
+    window.open();
 }
 
 #[cfg(test)]
@@ -1493,44 +1525,78 @@ fn about_text() -> String {
 }
 
 fn about_text_for(language: Language) -> String {
-    format!(
-        "{}\n{}",
-        localized(
-            language,
-            &format!("AgentMochi {}", env!("CARGO_PKG_VERSION")),
-            &format!("AgentMochi {}", env!("CARGO_PKG_VERSION"))
-        ),
-        localized(
-            language,
-            "Windows 托盘入口。\n当前版本提供托盘图标、关于、设置、登录时自动启动和退出；\n未授权账号不读取凭据、不联网；已授权账号在单实例托盘启动后按配置间隔后台采集。\n\n右键托盘图标可打开菜单。",
-            "Windows tray entry.\nThis version provides the tray icon, About, Settings, sign-in startup and Exit.\nUnauthorized accounts never read credentials or access the network; authorized accounts refresh in the background after the single-instance tray starts.\n\nRight-click the tray icon for the menu."
-        )
-    )
+    let scope = localized(
+        language,
+        "右键用量图标可管理账号和提醒。\n\n未授权账号不读取凭据、不联网。已授权账号按配置间隔在后台刷新。",
+        "Right-click the usage indicator to manage accounts and alerts.\n\nOnly authorized accounts can use credentials or access the network. Monitoring follows your refresh interval.",
+    );
+    format!("AgentMochi {}\n{scope}", env!("CARGO_PKG_VERSION"))
 }
 
-fn handle_autostart(hwnd: HWND, exe: &Path) {
-    let flags = MB_OK | MB_ICONWARNING | MB_SETFOREGROUND;
-    match autostart::toggle(&HkcuRun, exe) {
-        Ok(AutostartState::Enabled) => show_message(
-            hwnd,
-            "登录时自动启动",
-            "已开启登录时自动启动。",
-            MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+pub(super) fn launch_error(error: &crate::TrayError, language: Language) -> Information {
+    use crate::TrayError::*;
+    let (title, message) = if language.is_en() {
+        let retry = "Make sure the Windows taskbar is ready and open AgentMochi again.";
+        let msg = match error {
+            Unsupported => "This system does not support the Windows notification area.".to_owned(),
+            Executable => "Check the location of the program and try again.".to_owned(),
+            ShellNotReady => retry.to_owned(),
+            Instance(code) | Module(code) | Class(code) | Window(code) | Icon(code)
+            | Message(code) | MessageLoop(code) => format!("Windows error {code}. {retry}"),
+        };
+        ("Could not start", msg)
+    } else {
+        (
+            "启动失败",
+            format!("{error}。请确认 Windows 任务栏已就绪后重新打开。"),
+        )
+    };
+    Information {
+        language,
+        title: title.into(),
+        message,
+    }
+}
+
+fn startup_result(
+    language: Language,
+    result: Result<AutostartState, AutostartError>,
+) -> Information {
+    let message = match result {
+        Ok(AutostartState::Enabled) => localized(
+            language,
+            "下次登录 Windows 时，AgentMochi 会自动启动。",
+            "AgentMochi will open the next time you sign in to Windows.",
         ),
-        Ok(AutostartState::Disabled) => show_message(
-            hwnd,
-            "登录时自动启动",
-            "已关闭登录时自动启动。",
-            MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+        Ok(AutostartState::Disabled) => localized(
+            language,
+            "已关闭自动启动。你仍可手动打开 AgentMochi。",
+            "Automatic startup is off. You can still open AgentMochi manually.",
         ),
-        Ok(_) => {}
-        Err(AutostartError::Conflict) => show_message(
-            hwnd,
-            "登录时自动启动",
-            &AutostartError::Conflict.to_string(),
-            flags,
+        Ok(AutostartState::Foreign) | Err(AutostartError::Conflict) => localized(
+            language,
+            "已有启动项指向另一个程序。为保留原设置，未更改该启动项。请检查是否还安装了另一份 AgentMochi。",
+            "A startup entry points to another program. It was left unchanged. Check for another copy of AgentMochi.",
         ),
-        Err(err) => show_message(hwnd, "登录时自动启动", &err.to_string(), flags),
+        Ok(AutostartState::Unreadable(err)) | Err(err) => {
+            if language.is_en() {
+                match err {
+                    AutostartError::Read(code)
+                    | AutostartError::Write(code)
+                    | AutostartError::Delete(code) => format!(
+                        "Windows error {code}. Check your account permissions and try again."
+                    ),
+                    _ => "Check the location of the application and try again.".into(),
+                }
+            } else {
+                err.to_string()
+            }
+        }
+    };
+    Information {
+        language,
+        title: localized(language, menu::AUTOSTART_LABEL, "Launch at sign-in"),
+        message,
     }
 }
 
@@ -1681,13 +1747,18 @@ fn show_menu(runtime: &TrayRuntime, from_shell: bool) {
         }
         ID_OVERVIEW => open_dashboard(runtime),
         ID_SETTINGS => post_request(hwnd, &runtime.requests, Request::OpenSettings),
-        ID_ABOUT => show_message(
-            hwnd,
-            &localized(language, "关于 AgentMochi", "About AgentMochi"),
-            &about_text_for(language),
-            MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+        ID_ABOUT => show_information(
+            runtime,
+            Information {
+                language,
+                title: localized(language, "关于", "About"),
+                message: about_text_for(language),
+            },
         ),
-        ID_AUTOSTART => handle_autostart(hwnd, &exe),
+        ID_AUTOSTART => show_information(
+            runtime,
+            startup_result(language, autostart::toggle(&HkcuRun, &exe)),
+        ),
         ID_EXIT => {
             runtime.exit_code.set(0);
             request_destroy(runtime);
@@ -1846,6 +1917,25 @@ mod tests {
         copy_wide_fixed(&mut full, TOOLTIP);
         let units: Vec<u16> = full.iter().copied().take_while(|unit| *unit != 0).collect();
         assert_eq!(String::from_utf16(&units).unwrap(), TOOLTIP);
+    }
+
+    #[test]
+    fn feedback_uses_saved_language_and_leaves_conflicting_login_items_alone() {
+        for language in [Language::EnUs, Language::ZhCn] {
+            let on = startup_result(language, Ok(AutostartState::Enabled));
+            let off = startup_result(language, Ok(AutostartState::Disabled));
+            assert_ne!(on.message, off.message);
+            let conflict = startup_result(language, Err(AutostartError::Conflict));
+            assert!(conflict.message.contains(if language.is_en() {
+                "unchanged"
+            } else {
+                "未更改"
+            }));
+            assert!(!conflict.message.contains("HKCU"));
+            let denied = startup_result(language, Err(AutostartError::Write(5)));
+            assert!(denied.message.contains('5'));
+            assert_eq!(denied.language, language);
+        }
     }
 
     #[test]

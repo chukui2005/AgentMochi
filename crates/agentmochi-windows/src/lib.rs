@@ -420,18 +420,15 @@ pub fn run_tray_with(background: Option<Box<dyn TrayBackground>>) -> Result<(), 
 }
 /// Interactive launch also activates an existing instance.
 pub fn launch_dashboard(background: Option<Box<dyn TrayBackground>>) -> Result<(), TrayError> {
+    #[cfg(windows)]
+    let language = background
+        .as_ref()
+        .map(|bg| bg.settings().language)
+        .unwrap_or_default();
     let result = launch(background, true);
     #[cfg(windows)]
     if let Err(error) = &result {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
-        unsafe {
-            MessageBoxW(
-                std::ptr::null_mut(),
-                wide(&error.to_string()).as_ptr(),
-                wide("AgentMochi").as_ptr(),
-                MB_ICONERROR,
-            );
-        }
+        tray::launch_error(error, language).standalone();
     }
     result
 }

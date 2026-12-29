@@ -14,6 +14,7 @@ use windows_sys::Win32::{
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 mod caption;
+pub(crate) mod dialog;
 mod nav;
 pub use nav::{Symbol, account_nav, nav, picker, service_picker};
 mod theme;
@@ -21,7 +22,8 @@ pub use theme::*;
 
 pub trait Content: Sized + 'static {
     type Action;
-    fn dismiss_filter(&mut self) -> bool {
+    /// Return true to consume Esc while keeping the tool window open.
+    fn handle_escape(&mut self) -> bool {
         false
     }
     fn allow_close(&mut self) -> bool {
@@ -29,6 +31,7 @@ pub trait Content: Sized + 'static {
     }
     fn closing(&mut self) {}
     const CLASS: &'static str;
+    const SIZE: [f32; 2] = [824., 574.];
     fn title(&self) -> String;
     fn english(&self) -> bool;
     fn frame(&mut self, ui: &mut Ui) -> (Option<Self::Action>, Option<caption::Action>) {
@@ -49,15 +52,14 @@ pub struct Window<T: Content> {
     surface: RefCell<Option<Surface>>,
     title: RefCell<String>,
 }
-const WIDTH: f32 = 824.;
-const HEIGHT: f32 = 574.;
-fn size_for(work: overlay::Rect, dpi: u32) -> (i32, i32) {
+fn size_for<T: Content>(work: overlay::Rect, dpi: u32) -> (i32, i32) {
+    let [width, height] = T::SIZE;
     let scale = (overlay::normalize_dpi(dpi) as f32 / 96.)
-        .min((work.width() - 16).max(1) as f32 / WIDTH)
-        .min((work.height() - 16).max(1) as f32 / HEIGHT);
+        .min((work.width() - 16).max(1) as f32 / width)
+        .min((work.height() - 16).max(1) as f32 / height);
     (
-        (WIDTH * scale).round().max(1.) as i32,
-        (HEIGHT * scale).round().max(1.) as i32,
+        (width * scale).round().max(1.) as i32,
+        (height * scale).round().max(1.) as i32,
     )
 }
 
@@ -79,7 +81,7 @@ impl<T: Content> Window<T> {
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
                 ..Default::default()
             });
-            let (w, h) = size_for(work, GetDpiForSystem());
+            let (w, h) = size_for::<T>(work, GetDpiForSystem());
             let hwnd = CreateWindowExW(
                 WS_EX_APPWINDOW,
                 class.as_ptr(),
@@ -99,7 +101,7 @@ impl<T: Content> Window<T> {
             }
             // After a primary monitor change the system DPI can be stale.
             let dpi = GetDpiForWindow(hwnd);
-            let (cw, ch) = size_for(work, dpi);
+            let (cw, ch) = size_for::<T>(work, dpi);
             if (cw, ch) != (w, h) {
                 SetWindowPos(
                     hwnd,
@@ -112,8 +114,8 @@ impl<T: Content> Window<T> {
                 );
             }
             let scale = (dpi as f32 / 96.)
-                .min(cw as f32 / WIDTH)
-                .min(ch as f32 / HEIGHT);
+                .min(cw as f32 / T::SIZE[0])
+                .min(ch as f32 / T::SIZE[1]);
             use windows_sys::Win32::Graphics::Dwm::{
                 DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
             };
@@ -213,8 +215,8 @@ impl<T: Content> Window<T> {
                 return;
             }
             let scale = (GetDpiForWindow(hwnd) as f32 / 96.)
-                .min(w as f32 / WIDTH)
-                .min(h as f32 / HEIGHT);
+                .min(w as f32 / T::SIZE[0])
+                .min(h as f32 / T::SIZE[1]);
             self.scale.set(scale);
             let hc = glass::contrast();
             let (mut action, mut command) = (None, None);
@@ -408,7 +410,7 @@ unsafe extern "system" fn proc<T: Content>(
                             .borrow()
                             .as_ref()
                             .is_some_and(Surface::dismiss_popup)
-                        || win.state.borrow_mut().dismiss_filter())
+                        || win.state.borrow_mut().handle_escape())
                 {
                     InvalidateRect(hwnd, null(), 0);
                     return 0;
@@ -440,7 +442,7 @@ unsafe extern "system" fn proc<T: Content>(
                 let mut bounds = *r;
                 if GetMonitorInfoW(MonitorFromRect(r, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
                     let a = mi.rcWork;
-                    let (w, h) = size_for(
+                    let (w, h) = size_for::<T>(
                         overlay::Rect::new(a.left, a.top, a.right, a.bottom),
                         wp as u16 as u32,
                     );

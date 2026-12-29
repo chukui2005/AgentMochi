@@ -1,5 +1,6 @@
 //! One finite worker per batch. No polling thread, persisted queue or automatic retry.
 use crate::services::{SpriteJob as Job, Sprites};
+use agentmochi_core::model::Provider;
 use agentmochi_core::sprites::{
     Pack, Problem, Result, Transfer,
     store::{Local, State},
@@ -28,6 +29,8 @@ pub(super) struct Queue {
     pub errors: [Option<(Job, Problem)>; 8],
     pub ready: bool,
     active: Option<Active>,
+    writing: Option<(Provider, std::thread::JoinHandle<bool>)>,
+    pub local_outcome: Option<(Provider, bool)>,
     verify_later: bool,
     pub last_install: Option<InstallCounts>,
 }
@@ -51,7 +54,29 @@ pub(super) struct Progress {
 
 impl Queue {
     pub fn busy(&self) -> bool {
-        self.active.is_some()
+        self.active.is_some() || self.writing()
+    }
+    pub fn writing(&self) -> bool {
+        self.writing.is_some()
+    }
+    pub fn write_local(&mut self, provider: Provider, job: impl FnOnce() -> bool + Send + 'static) {
+        if self.busy() {
+            return;
+        }
+        self.local_outcome = None;
+        self.last_install = None;
+        match std::thread::Builder::new()
+            .name("skin-local".into())
+            .spawn(job)
+        {
+            Ok(handle) => self.writing = Some((provider, handle)),
+            Err(_) => self.local_outcome = Some((provider, false)),
+        }
+    }
+    fn finish_local(&mut self) {
+        if let Some((provider, worker)) = self.writing.take() {
+            self.local_outcome = Some((provider, worker.join().unwrap_or(false)));
+        }
     }
     pub fn progress(&self) -> Option<Progress> {
         let active = self.active.as_ref().filter(|a| a.job == Job::Install)?;
@@ -79,6 +104,7 @@ impl Queue {
     pub fn finish(&mut self) {
         self.cancel();
         self.verify_later = false;
+        self.finish_local();
         if let Some(a) = self.active.take() {
             // Allow the writer to release its file and remove any pending temp.
             for _ in a.rx {}
@@ -123,6 +149,7 @@ impl Queue {
         }
         if matches!(job, Job::Install | Job::Remove) {
             self.last_install = None;
+            self.local_outcome = None;
         }
         let items: Vec<_> = unique
             .into_iter()
@@ -163,6 +190,20 @@ impl Queue {
     }
 
     pub fn poll(&mut self) {
+        if self
+            .writing
+            .as_ref()
+            .is_some_and(|(_, task)| task.is_finished())
+        {
+            self.finish_local();
+            if std::mem::take(&mut self.verify_later) {
+                self.scan(true);
+            } else if let Some((provider, true)) = self.local_outcome
+                && let Some(pack) = Pack::for_provider(provider)
+            {
+                self.submit(Job::Inspect { verify: true }, [pack]);
+            }
+        }
         while let Some(a) = &mut self.active {
             let response = match a.rx.try_recv() {
                 Ok(r) => r,
@@ -223,6 +264,51 @@ mod tests {
             ..Default::default()
         })
     }
+    #[test]
+    fn local_writes_do_not_overlap_and_finish_without_another_window() {
+        let mut q = Queue::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        q.write_local(Provider::Deepseek, move || rx.recv().is_ok());
+        assert!(q.busy());
+        q.write_local(Provider::Codex, || false);
+        assert!(!q.submit(Job::Install, [Pack::ALL[0]]));
+        tx.send(()).unwrap();
+        done(&mut q);
+        assert_eq!(q.local_outcome, Some((Provider::Deepseek, true)));
+        q.write_local(Provider::ClaudeCode, || false);
+        assert!(q.local_outcome.is_none());
+        q.finish();
+        assert!(!q.busy());
+        assert_eq!(q.local_outcome, Some((Provider::ClaudeCode, false)));
+    }
+    #[test]
+    fn local_changes_verify_only_the_affected_pack_unless_a_full_check_is_pending() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let record = calls.clone();
+        let mut q = Queue {
+            ready: true,
+            service: Some(Arc::new(move |job, pack, _| {
+                assert_eq!(job, Job::Inspect { verify: true });
+                record.lock().unwrap().push(pack);
+                installed()
+            })),
+            ..Default::default()
+        };
+        q.write_local(Provider::Deepseek, || true);
+        done(&mut q);
+        assert_eq!(*calls.lock().unwrap(), [Pack::DeepSeek]);
+        calls.lock().unwrap().clear();
+        q.write_local(Provider::ClaudeCode, || false);
+        done(&mut q);
+        q.write_local(Provider::Siliconflow, || true);
+        done(&mut q);
+        assert!(calls.lock().unwrap().is_empty());
+        q.write_local(Provider::Deepseek, || true);
+        q.scan(true);
+        done(&mut q);
+        assert_eq!(*calls.lock().unwrap(), Pack::ALL);
+    }
+
     #[test]
     fn only_failed_pack_retried_and_duplicate_click_ignored() {
         let calls = Arc::new(Mutex::new(Vec::new()));

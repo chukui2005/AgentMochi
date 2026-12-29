@@ -285,24 +285,35 @@ pub fn is_urgent(observation: &AccountObservation) -> bool {
         .is_some_and(|cell| cell.text.starts_with(URGENT_MARK))
 }
 
-/// 单次刷新授权说明。仅 Claude 本地样本与四家 Key 服务支持；其余返回 None。
+/// 单次刷新授权说明。仅 Claude 本地样本与四家 Key 服务支持。
 pub fn refresh_confirmation(account: &Account) -> Option<String> {
-    match account.provider {
-        Provider::ClaudeCode => Some(format!(
-            "刷新账号 #{}：只重读本机 Claude Code 桥接的本地额度样本，不联网、不读取凭据，仅本次授权。",
-            account.id
-        )),
-        Provider::Deepseek | Provider::Kimi | Provider::Openrouter | Provider::Glm => {
-            let plan = key_plan(account.provider)?;
-            Some(format!(
-                "刷新账号 #{}：{}；将读取本机 DPAPI 凭据并联网查询一次，仅本次授权，不写入后台监控授权。",
-                account.id, plan.notice
-            ))
-        }
-        Provider::Codex | Provider::GithubCopilot | Provider::Cursor | Provider::Siliconflow => {
-            None
-        }
+    refresh_prompt(account, Language::ZhCn)
+}
+fn refresh_prompt(account: &Account, language: Language) -> Option<String> {
+    let id = account.id;
+    if account.provider == Provider::ClaudeCode {
+        return Some(if language.is_en() {
+            format!(
+                "Claude Code #{id}\nRead the latest local status line sample once. No credentials or network access are needed."
+            )
+        } else {
+            format!(
+                "Claude Code 账号 #{id}\n只重读本机桥接的额度样本。不联网，不读取凭据，仅本次授权。"
+            )
+        });
     }
+    let plan = key_plan(account.provider)?;
+    Some(if language.is_en() {
+        format!(
+            "Account #{id}\n{}\nRead this account’s local DPAPI credential for one online query. This will not enable background monitoring.",
+            plan.url()
+        )
+    } else {
+        format!(
+            "账号 #{id}\n{}\n读取本机 DPAPI 凭据并联网查询一次。\n仅本次授权，不写入后台监控授权。",
+            plan.notice
+        )
+    })
 }
 
 fn refresh_guidance(provider: Provider, language: Language) -> String {
@@ -339,7 +350,7 @@ fn detail_for(
     risk_view: Option<&AccountRiskView>,
 ) -> Detail {
     let language = settings.language;
-    let confirmation = refresh_confirmation(&local.account);
+    let confirmation = refresh_prompt(&local.account, language);
     let mut lines = Vec::new();
     lines.push(reading(
         language,

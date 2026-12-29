@@ -4,7 +4,7 @@ use std::{
     mem::size_of,
     os::windows::process::CommandExt,
     process::{Command, Stdio},
-    ptr::{null, null_mut},
+    ptr::null,
 };
 use windows_sys::Win32::{
     Foundation::HWND,
@@ -160,62 +160,43 @@ pub(super) fn show(hwnd: HWND, en: bool, shared: &super::SettingsWindow, pos: (i
     let SpriteSource::Service(service) = source else {
         return;
     };
-    let key = provider_key(service);
-    let title = wide(&format!("AgentMochi · {key}"));
-    let path = if action == 3 {
-        let Some(file) = pick(hwnd) else { return };
-        Some(file)
-    } else {
-        if unsafe {
-            MessageBoxW(
-                hwnd,
-                wide(if en {
-                    "Restore the default skin for this service?"
-                } else {
-                    "恢复该服务的默认皮肤？"
-                })
-                .as_ptr(),
-                title.as_ptr(),
-                MB_OKCANCEL | MB_DEFBUTTON2,
-            )
-        } != IDOK
-        {
-            return;
+    // Native menus and pickers can pump messages. Re-check the draft afterwards.
+    let path = match action {
+        3 => {
+            let Some(file) = pick(hwnd) else { return };
+            Some(file)
         }
-        None
+        4 => None,
+        _ => return,
     };
-    let job = std::thread::spawn(move || {
-        let ok = std::env::current_exe()
-            .and_then(|exe| {
-                let mut cmd = Command::new(exe);
-                cmd.creation_flags(0x08000000)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                if let Some(path) = path {
-                    cmd.args(["skin", "apply", key, &path]);
-                } else {
-                    cmd.args(["skin", "reset", key]);
-                }
-                cmd.status()
-            })
-            .is_ok_and(|s| s.success());
-        let msg = match (ok, en) {
-            (true, true) => "Skin updated for the next alert.",
-            (true, false) => "皮肤已更新，下次预警生效。",
-            (false, true) => "Update failed. Check the files and write permissions.",
-            _ => "换肤失败，请检查皮肤文件与写入权限。",
-        };
-        unsafe {
-            MessageBoxW(
-                null_mut(),
-                wide(msg).as_ptr(),
-                title.as_ptr(),
-                if ok { MB_ICONINFORMATION } else { MB_ICONERROR },
-            );
-        }
-    });
+    if !shared.visible() {
+        return;
+    }
     let mut draft = shared.state.borrow_mut();
-    draft.skin_jobs.retain(|task| !task.is_finished());
-    draft.skin_jobs.push(job);
+    if draft.can_edit_local_skin() {
+        if let Some(file) = path {
+            draft.sprites.apply_local(service, Some(file));
+        } else {
+            draft.restore = Some(service);
+        }
+    }
+}
+
+pub(super) fn apply(service: Provider, path: Option<String>) -> bool {
+    let key = provider_key(service);
+    std::env::current_exe()
+        .and_then(|exe| {
+            let mut cmd = Command::new(exe);
+            cmd.creation_flags(0x08000000)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Some(path) = path {
+                cmd.args(["skin", "apply", key, &path]);
+            } else {
+                cmd.args(["skin", "reset", key]);
+            }
+            cmd.status()
+        })
+        .is_ok_and(|s| s.success())
 }
