@@ -30,7 +30,13 @@ fn project(series: &Series, points: &mut Vec<Point>) -> (f64, f64) {
 }
 
 impl View {
-    pub(super) fn chart(&mut self, c: &mut dyn Paint, e: &Entry, s: &Series) {
+    pub(super) fn chart(
+        &mut self,
+        c: &mut dyn Paint,
+        e: &Entry,
+        s: &Series,
+        recent: Option<&crate::RecentUsage>,
+    ) -> bool {
         let tr = tr(self.en);
         let n = e.series.len();
         if n > 1 {
@@ -47,16 +53,45 @@ impl View {
             );
             chevron(c, 397., 287., true, INK);
         }
-        let head = [32., 270., if n > 1 { 297. } else { 376. }, 34.];
+        let mut head = [32., 270., if n > 1 { 297. } else { 376. }, 34.];
         // The privacy placeholder is not a metric waiting for more samples.
         let private = s.key == "private";
+        let range = (!private && s.points.len() >= 2 && !e.history_error)
+            .then(|| project(s, &mut self.points));
+        let inspect = range.and_then(|_| {
+            self.sample
+                .map(|i| i.min(self.points.len() - 1))
+                .or_else(|| self.hover_sample())
+        });
         let heading = if private {
             tr("余额趋势", "Balance trend").into()
         } else {
             s.trend_title(self.en)
         };
+        if let Some(rate) = recent.filter(|_| inspect.is_none()) {
+            let hourly = &rate.points_per_hour;
+            let label = if self.en {
+                format!("{hourly} pp/h")
+            } else {
+                format!("每小时消耗 {hourly} 个百分点")
+            };
+            let width = c.width(&label, 13., false).ceil() + 2.;
+            let gap = 10.;
+            let right = if n > 1 { 8. } else { 0. };
+            if c.width(&heading, 15., true).ceil() + gap + width + right <= head[2] {
+                c.text(
+                    [head[0] + head[2] - right - width, head[1], width, head[3]],
+                    &label,
+                    13.,
+                    SUB,
+                    RIGHT,
+                    false,
+                );
+                head[2] -= width + gap + right;
+            }
+        }
         c.text(head, &heading, 15., INK, LEFT, true);
-        if private || s.points.len() < 2 || e.history_error {
+        let Some((lo, hi)) = range else {
             let (title, help) = if private {
                 (
                     tr("趋势已隐藏", "Trend hidden"),
@@ -100,15 +135,10 @@ impl View {
             };
             c.text([32., 337., 376., 26.], title, 15., INK, CENTER, true);
             c.text([32., 365., 376., 26.], help, 13., SUB, CENTER, false);
-            return;
-        }
+            return false;
+        };
         self.control(INSPECT, Hit::Plot);
-        let (lo, hi) = project(s, &mut self.points);
         let last = self.points.len() - 1;
-        let inspect = self
-            .sample
-            .map(|i| i.min(last))
-            .or_else(|| self.hover_sample());
         let [x, y, w, h] = PLOT;
         let [low, mid, high] = s.ticks(lo, hi);
         let tick = |c: &mut dyn Paint, label: &str, yy| {
@@ -158,7 +188,7 @@ impl View {
                 RIGHT,
                 true,
             );
-            return;
+            return true;
         }
         c.text(
             [x - 2., 419., 155., 24.],
@@ -176,6 +206,7 @@ impl View {
             RIGHT,
             false,
         );
+        false
     }
 
     pub(super) fn timeline(&mut self, c: &mut dyn Paint, b: &Board, at: i64) {

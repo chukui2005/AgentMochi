@@ -81,6 +81,126 @@ fn quotas(n: usize) -> Board {
     }
 }
 
+fn timed_quotas(n: usize) -> Board {
+    let mut b = quotas(n);
+    let e = &mut b.entries[0];
+    e.updated = Some(AT);
+    let q = &mut e.series[0];
+    q.key = "quota/short".into();
+    q.label = "5 h".into();
+    q.reset = Some(AT + 5000);
+    q.recent = Some(crate::RecentUsage {
+        points_per_hour: "60.5".into(),
+        valid_through: AT + 300,
+        exhaustion: Some(AT + 61),
+    });
+    b
+}
+
+#[test]
+fn rate_and_eta_yield_to_inspection_switches_and_renewal() {
+    for (en, rate, eta, renewal) in [
+        (
+            true,
+            "60.5 pp/h",
+            "At this rate, about 2m left",
+            "Renewal in 2 d",
+        ),
+        (
+            false,
+            "每小时消耗 60.5 个百分点",
+            "按近期速度，约可用 2 分钟",
+            "订阅将在 2 天后续费",
+        ),
+    ] {
+        let mut b = timed_quotas(2);
+        let mut v = View::new(None, en);
+        let (_, live) = frame(&mut v, &b);
+        let [x, _, w, _] = live.bounds(rate);
+        let [a, _, width, _] = live.bounds(&b.entries[0].series[0].trend_title(en));
+        assert!(a + width + 9. <= x && x + w <= 321.);
+        assert_eq!(live.bounds(eta)[1], 473.);
+        assert_eq!(v.next_reading_change(), Some(AT + 1));
+        let check_hidden = |t: Trace| assert!(!t.0.iter().any(|(_, l)| l == rate || l == eta));
+        v.move_pointer([100., 355.]);
+        check_hidden(frame(&mut v, &b).1);
+        assert_eq!(v.next_reading_change(), None);
+        v.leave();
+        for _ in 0..v.controls.len() {
+            v.key(Key::Tab, false);
+            if v.focus == Some(Hit::Plot) {
+                break;
+            }
+        }
+        assert_eq!(v.focus, Some(Hit::Plot));
+        v.key(Key::Home, false);
+        check_hidden(frame(&mut v, &b).1);
+        v.key(Key::Tab, false);
+        assert_eq!(frame(&mut v, &b).1.bounds(rate), live.bounds(rate));
+        click(&mut v, [369., 285.]);
+        check_hidden(frame(&mut v, &b).1);
+        assert_eq!(v.next_reading_change(), None);
+        click(&mut v, [369., 285.]);
+        b.entries[0].renewal_days = Some(2);
+        let (_, renewing) = frame(&mut v, &b);
+        assert!(renewing.0.iter().all(|(_, l)| l != eta));
+        assert_eq!(renewing.bounds(renewal)[1], 473.);
+        assert_eq!(v.next_reading_change(), Some(AT + 301));
+    }
+}
+
+#[test]
+fn hovering_an_empty_plot_does_not_hide_the_period_note() {
+    let mut b = timed_quotas(1);
+    let s = &mut b.entries[0].series[0];
+    s.recent = None;
+    s.points.truncate(1);
+    let mut v = View::new(None, true);
+    let note = |t: Trace| t.0.into_iter().find(|(_, l)| l.contains("pace")).unwrap();
+    let before = note(frame(&mut v, &b).1);
+    v.move_pointer([100., 355.]);
+    assert_eq!(note(frame(&mut v, &b).1), before);
+}
+
+#[test]
+fn cached_repaint_expires_the_eta_and_rate_without_a_new_snapshot() {
+    let b = timed_quotas(1);
+    let mut v = View::new(None, true);
+    v.update(Some(&b));
+    for (elapsed, deadline) in [
+        (1, Some(61)),
+        (60, Some(61)),
+        (61, Some(301)),
+        (300, Some(301)),
+        (301, None),
+        (5000, None),
+    ] {
+        let mut t = Trace::default();
+        v.draw(&mut t, Some(&b), AT + elapsed, false);
+        assert_eq!(
+            t.0.iter().any(|(_, l)| l == "At this rate, about 1m left"),
+            elapsed < 61
+        );
+        assert_eq!(t.0.iter().any(|(_, l)| l.contains("pp/h")), elapsed <= 300);
+        assert!(t.0.iter().all(|(_, l)| !l.contains("0m left")));
+        assert_eq!(v.next_reading_change(), deadline.map(|x| AT + x));
+    }
+}
+
+#[test]
+fn very_long_window_names_keep_their_width_and_button() {
+    let mut b = timed_quotas(2);
+    b.entries[0].series[0].label = "Long provider window name".repeat(3);
+    let mut v = View::new(None, true);
+    let (_, labels) = frame(&mut v, &b);
+    assert!(!labels.0.iter().any(|(_, l)| l.contains("pp/h")));
+    assert_eq!(
+        labels.bounds(&b.entries[0].series[0].trend_title(true))[2],
+        297.
+    );
+    assert_eq!(labels.bounds("1 / 2")[0], 336.);
+}
+
 #[test]
 fn compact_software_actions_follow_visible_focus() {
     for en in [true, false] {

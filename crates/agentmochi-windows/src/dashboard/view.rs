@@ -100,7 +100,7 @@ mod tests {
     fn board() -> Board {
         let at = 1_790_000_000;
         let quota = |label: &str, value: &str, reset: i64| Series {
-            key: label.into(),
+            key: format!("quota/current/{label}"),
             label: label.into(),
             unit: "%".into(),
             value: Some(value.into()),
@@ -109,12 +109,17 @@ mod tests {
         };
         let mut short = quota("5 h", "75", at + 3900);
         short.points = vec![
-            (at - 10500, 91.),
-            (at - 8200, 89.),
-            (at - 7810, 84.),
-            (at - 3210, 80.),
+            (at - 720, 91.),
+            (at - 562, 89.),
+            (at - 536, 84.),
+            (at - 220, 80.),
             (at, 75.),
         ];
+        short.recent = Some(agentmochi_ui::RecentUsage {
+            points_per_hour: "80".into(),
+            valid_through: at + 360,
+            exhaustion: Some(at + 3375),
+        });
         Board {
             entries: vec![
                 Entry {
@@ -224,7 +229,7 @@ mod tests {
 
     #[test]
     fn scales_and_switches_without_stale_account_data() {
-        let board = board();
+        let mut board = board();
         let at = 1_790_000_000;
         for en in [false, true] {
             for scale in [1_f32, 1.25, 1.5, 2.] {
@@ -252,6 +257,11 @@ mod tests {
                     save(&format!("{name}-{prefix}-{}", size[0]), size, bytes)
                 };
                 shot("native", &main);
+                let recent = board.entries[2].series[0].recent.take();
+                let (_, baseline) = draw(&mut v, &board);
+                shot("without-rate", &baseline);
+                assert_ne!(main, baseline, "recent use must be visible");
+                board.entries[2].series[0].recent = recent;
                 assert!(main.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
                 let glass = render(&mut v, Some(&board), at, size, scale, true).unwrap();
                 assert!(

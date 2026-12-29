@@ -41,6 +41,13 @@ pub struct Entry {
     pub renewal_days: Option<i64>,
     pub series: Vec<Series>,
 }
+/// Derived from local samples. Never a promise about the provider's next reset.
+pub struct RecentUsage {
+    pub points_per_hour: String,
+    pub valid_through: i64,
+    pub exhaustion: Option<i64>,
+}
+
 #[derive(Default)]
 pub struct Series {
     pub key: String,
@@ -51,6 +58,7 @@ pub struct Series {
     pub unlimited: bool,
     pub reset: Option<i64>,
     pub points: Vec<(i64, f64)>,
+    pub recent: Option<RecentUsage>,
 }
 impl Series {
     pub fn trend_title(&self, en: bool) -> String {
@@ -217,16 +225,25 @@ pub fn reset_after(seconds: i64, en: bool) -> String {
 }
 
 pub fn reset_in(minutes: i64, en: bool) -> String {
+    let length = hours_minutes(minutes, en);
+    if en {
+        format!("Resets in {length}")
+    } else {
+        format!("{length}后重置")
+    }
+}
+
+fn hours_minutes(minutes: i64, en: bool) -> impl std::fmt::Display {
     let h = minutes / 60;
     let m = minutes % 60;
-    match (en, h, m) {
-        (true, 0, _) => format!("Resets in {m}m"),
-        (true, _, 0) => format!("Resets in {h}h"),
-        (true, _, _) => format!("Resets in {h}h {m}m"),
-        (false, 0, _) => format!("{m} 分钟后重置"),
-        (false, _, 0) => format!("{h} 小时后重置"),
-        (false, _, _) => format!("{h} 小时 {m} 分钟后重置"),
-    }
+    std::fmt::from_fn(move |f| match (en, h, m) {
+        (true, 0, _) => write!(f, "{m}m"),
+        (true, _, 0) => write!(f, "{h}h"),
+        (true, _, _) => write!(f, "{h}h {m}m"),
+        (false, 0, _) => write!(f, "{m} 分钟"),
+        (false, _, 0) => write!(f, "{h} 小时"),
+        (false, _, _) => write!(f, "{h} 小时 {m} 分钟"),
+    })
 }
 
 #[test]

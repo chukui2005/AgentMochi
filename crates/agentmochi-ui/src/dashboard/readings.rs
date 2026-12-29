@@ -67,6 +67,15 @@ impl<'a> Reading<'a> {
     }
 }
 
+fn exhaustion_note(seconds: i64, en: bool) -> String {
+    let length = crate::hours_minutes(seconds.saturating_add(59) / 60, en);
+    if en {
+        format!("At this rate, about {length} left")
+    } else {
+        format!("按近期速度，约可用 {length}")
+    }
+}
+
 fn pace_note(e: &Entry, s: &Series, at: i64, en: bool) -> Option<String> {
     if e.stale || s.unit != "%" || !s.key.starts_with("quota/") {
         return None;
@@ -207,38 +216,62 @@ impl View {
         }
         c.rule(264.);
         let s = &e.series[self.metric];
-        self.chart(c, e, s);
-        let mut note = if s.key == "private" {
-            tr("隐私模式已开启", "Privacy mode is on").into()
-        } else if e.history_error {
-            tr("暂时无法读取本地记录", "Local history unavailable").into()
-        } else if self.en {
-            format!(
-                "{} local {}",
-                s.points.len(),
-                if s.points.len() == 1 {
-                    "sample"
-                } else {
-                    "samples"
-                }
-            )
-        } else {
-            format!("本地记录  {} 条", s.points.len())
-        };
-        if s.label == "Balance" {
-            note.push_str(tr("  ·  暂无模型占比", "  ·  No model split"));
-        }
-        if let Some(pace) = pace_note(e, s, at, self.en) {
-            note = pace
-        }
-        if let Some(days) = e.renewal_days.filter(|d| *d <= 7) {
-            note = match days {
+        let recent = s.recent.as_ref().filter(|rate| {
+            !e.stale
+                && !e.history_error
+                && e.updated.is_some_and(|t| t <= at)
+                && at <= rate.valid_through
+                && s.reset.is_some_and(|end| at < end)
+        });
+        let inspecting = self.chart(c, e, s, recent);
+        let recent = recent.filter(|_| !inspecting);
+        let renewal = e.renewal_days.filter(|d| *d <= 7);
+        let seconds = recent
+            .and_then(|r| r.exhaustion)
+            .and_then(|end| end.checked_sub(at))
+            .filter(|s| *s > 0 && renewal.is_none());
+        self.reading_change = recent.map(|rate| {
+            let expires = rate.valid_through.saturating_add(1);
+            seconds.map_or(expires, |s| {
+                at.saturating_add((s - 1) % 60 + 1).min(expires)
+            })
+        });
+        let note = if let Some(days) = renewal {
+            match days {
                 0 => tr("订阅今天续费", "Subscription renews today").into(),
                 d if d < 0 => tr("续费日期已过 · 请核对", "Renewal date passed").into(),
                 d if self.en => format!("Renewal in {d} d"),
                 d => format!("订阅将在 {d} 天后续费"),
             }
-        }
+        } else if s.key == "private" {
+            tr("隐私模式已开启", "Privacy mode is on").into()
+        } else if e.history_error {
+            tr("暂时无法读取本地记录", "Local history unavailable").into()
+        } else if !inspecting
+            && let Some(pace) = seconds
+                .map(|s| exhaustion_note(s, self.en))
+                .or_else(|| pace_note(e, s, at, self.en))
+        {
+            pace
+        } else {
+            let mut count = if self.en {
+                format!(
+                    "{} local {}",
+                    s.points.len(),
+                    if s.points.len() == 1 {
+                        "sample"
+                    } else {
+                        "samples"
+                    }
+                )
+            } else {
+                format!("本地记录  {} 条", s.points.len())
+            };
+            if s.label == "Balance" {
+                count.push_str(tr("  ·  暂无模型占比", "  ·  No model split"));
+            }
+            count
+        };
         c.text([19., 473., 255., 38.], &note, 13., INK, LEFT, false);
         let w = if self.en { 148. } else { 112. };
         let (action, label) = if let Some(id) = relay_id(s) {

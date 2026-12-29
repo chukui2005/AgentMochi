@@ -32,6 +32,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     cache,
+    records::HistorySampleView as HistoryPoint,
     report::{CliMetric, SafeMetric},
     settings::load_settings,
     summary::{LocalAccount, LocalData, local_accounts},
@@ -104,11 +105,6 @@ impl AccountRiskView {
             .primary_index
             .and_then(|i| self.metrics.get(i))
     }
-}
-
-struct HistoryPoint {
-    sampled: i64,
-    metrics: Vec<SafeMetric>,
 }
 
 mod forecast_cache;
@@ -270,7 +266,10 @@ fn history_points(
         });
         if !metrics.is_empty() {
             quota_bytes += sample.metrics_json.len();
-            history.quotas.push(HistoryPoint { sampled, metrics });
+            history.quotas.push(HistoryPoint {
+                sampled_unix: sampled,
+                metrics,
+            });
         }
     })?;
     if quota_bytes > MAX_QUOTA_BYTES {
@@ -335,30 +334,23 @@ fn quota_metric_from_safe(
     limit_id: &str,
     duration: Option<u32>,
     now_unix: i64,
-) -> Option<(Decimal, Option<i64>, bool)> {
-    match metric {
-        SafeMetric::Cli(CliMetric::Quota {
-            limit_id: id,
-            duration_minutes,
-            reset_at_unix,
-            used_percent,
-            remaining_percent,
-            expired,
-        }) if id == limit_id && *duration_minutes == duration => {
-            let reset_passed = reset_at_unix.is_some_and(|reset| reset <= now_unix);
-            if *expired == Some(true) || reset_passed {
-                return None;
-            }
-            let remaining = remaining_percent
-                .or_else(|| used_percent.and_then(|used| Decimal::ONE_HUNDRED.checked_sub(used)))?;
-            Some((
-                remaining.clamp(Decimal::ZERO, Decimal::ONE_HUNDRED),
-                *reset_at_unix,
-                false,
-            ))
-        }
-        _ => None,
+) -> Option<(Decimal, i64)> {
+    let SafeMetric::Cli(CliMetric::Quota {
+        limit_id: id,
+        duration_minutes,
+        reset_at_unix: Some(reset),
+        ..
+    }) = metric
+    else {
+        return None;
+    };
+    if id != limit_id || *duration_minutes != duration {
+        return None;
     }
+    let SummaryValue::Percent(remaining) = crate::summary::metric_value(metric, now_unix)? else {
+        return None;
+    };
+    Some((remaining, *reset))
 }
 
 fn copilot_series(history: &[HistoryPoint], quota_type: &str) -> Vec<QuotaPoint> {
@@ -377,7 +369,7 @@ fn copilot_series(history: &[HistoryPoint], quota_type: &str) -> Vec<QuotaPoint>
             {
                 upsert_quota(
                     &mut points,
-                    hp.sampled,
+                    hp.sampled_unix,
                     (*remaining).clamp(Decimal::ZERO, Decimal::ONE_HUNDRED),
                     *reset,
                 );
@@ -387,8 +379,8 @@ fn copilot_series(history: &[HistoryPoint], quota_type: &str) -> Vec<QuotaPoint>
     points
 }
 
-fn quota_series_from_history(
-    history: &[HistoryPoint],
+pub(crate) fn quota_series_from_history<'a>(
+    history: impl IntoIterator<Item = &'a HistoryPoint>,
     limit_id: &str,
     duration: Option<u32>,
     now_unix: i64,
@@ -397,14 +389,14 @@ fn quota_series_from_history(
     let mut points = Vec::new();
     for hp in history {
         for metric in &hp.metrics {
-            if let Some((remaining, Some(reset), _)) =
+            if let Some((remaining, reset)) =
                 quota_metric_from_safe(metric, limit_id, duration, now_unix)
             {
                 // 同一 Codex 窗口以本次读数为锚，仅在预测副本中消除 1 秒取整差异。
                 let reset = codex_reset
                     .filter(|anchor| matches!(duration, Some(1..)) && anchor.abs_diff(reset) <= 1)
                     .unwrap_or(reset);
-                upsert_quota(&mut points, hp.sampled, remaining, reset);
+                upsert_quota(&mut points, hp.sampled_unix, remaining, reset);
             }
         }
     }
@@ -454,6 +446,10 @@ fn key_limit_percent(info: &KeyLimitInfo) -> Option<Decimal> {
     Some(percent)
 }
 
+pub(crate) fn quota_gap(refresh_seconds: u32) -> i64 {
+    i64::from(refresh_seconds).saturating_mul(2).max(60)
+}
+
 fn build_metrics(
     local: &LocalAccount,
     forecast_history: &ForecastHistory,
@@ -461,9 +457,7 @@ fn build_metrics(
     now_unix: i64,
 ) -> Vec<MetricRiskView> {
     let history = &forecast_history.quotas;
-    let max_gap = i64::from(config.refresh_seconds.max(1))
-        .saturating_mul(2)
-        .max(60);
+    let max_gap = quota_gap(config.refresh_seconds);
     let mut metrics = Vec::new();
     let snapshot_time = match &local.data {
         LocalData::Snapshot(snapshot) => snapshot.last_success_unix,
@@ -1636,7 +1630,7 @@ mod tests {
         let now = 20_000;
         let reset = now + 3_600;
         let point = |sampled, remaining: u32, end| HistoryPoint {
-            sampled,
+            sampled_unix: sampled,
             metrics: vec![SafeMetric::Cli(CliMetric::Quota {
                 limit_id: "codex".into(),
                 duration_minutes: Some(300),
