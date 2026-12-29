@@ -877,7 +877,9 @@ fn apply_request(runtime: &TrayRuntime, request: Request) {
                 } => Some((*provider, *account_id)),
                 _ => None,
             };
-            let accepted = dispatch(runtime, action);
+            let accepted = (!matches!(&action, Action::Refresh(_))
+                || menu_privacy(runtime) == Some(false))
+                && dispatch(runtime, action);
             if accepted && let Some((provider, id)) = muted {
                 runtime.notices.borrow_mut().dismiss(provider, id);
                 let window = runtime.character.borrow().clone();
@@ -885,14 +887,11 @@ fn apply_request(runtime: &TrayRuntime, request: Request) {
                     window.dismiss_account(provider, id);
                 }
             }
+            refresh_summary(runtime, Refresh::Poll);
             let details = runtime.details.borrow().clone();
             if let Some(details) = details {
-                details.set_notice(
-                    (!accepted).then(|| "后台服务暂时无法接受该操作，请稍后重试。".to_owned()),
-                );
+                details.action_result(accepted);
             }
-            // 立即读一次面板，让刷新结果的 notice 尽快出现在明细窗。
-            refresh_summary(runtime, Refresh::Poll);
         }
         Request::Open(view) => open_details(runtime, view, None),
         Request::OpenForRefresh => {
@@ -1024,18 +1023,15 @@ fn settings_unavailable(runtime: &TrayRuntime) {
         .ok()
         .and_then(|bg| bg.as_ref().map(|service| service.settings().language))
         .unwrap_or_default();
-    show_information(
-        runtime,
-        Information {
+    show_information(information_window(runtime), || Information {
+        language,
+        title: localized(language, "设置窗口不可用", "Settings unavailable"),
+        message: localized(
             language,
-            title: localized(language, "设置窗口不可用", "Settings unavailable"),
-            message: localized(
-                language,
-                "请重新打开设置。如果仍然无法打开，请退出 AgentMochi 后重试，或检查程序文件是否完整。",
-                "Open Settings again. If the problem continues, restart AgentMochi or check that the application files are intact.",
-            ),
-        },
-    );
+            "请重新打开设置。如果仍然无法打开，请退出 AgentMochi 后重试，或检查程序文件是否完整。",
+            "Open Settings again. If the problem continues, restart AgentMochi or check that the application files are intact.",
+        ),
+    });
 }
 
 fn save_settings(runtime: &TrayRuntime, mut form: agentmochi_core::settings::SettingsForm) {
@@ -1497,26 +1493,32 @@ unsafe fn append_menu(menu: HMENU, flags: u32, id: u32, label: &str) {
     }
 }
 
-fn show_information(runtime: &TrayRuntime, info: Information) {
+fn information_window(runtime: &TrayRuntime) -> Option<Rc<Window<Information>>> {
     if runtime.destroyed.get() {
-        return;
+        return None;
     }
-    let existing = runtime.information.borrow().clone();
-    let window = if let Some(window) = existing {
-        window.state.replace(info);
-        window
-    } else {
-        let Some(window) = Window::build(runtime.hwnd, Rc::clone(&runtime.requests), info) else {
-            return;
-        };
-        if runtime.destroyed.get() {
-            window.destroy();
-            return;
-        }
-        runtime.information.replace(Some(window.clone()));
-        window
-    };
-    window.open();
+    if let Some(window) = runtime.information.borrow().clone() {
+        return Some(window);
+    }
+    let window = Window::build(
+        runtime.hwnd,
+        Rc::clone(&runtime.requests),
+        Information::default(),
+    )?;
+    if runtime.destroyed.get() {
+        window.destroy();
+        return None;
+    }
+    runtime.information.replace(Some(window.clone()));
+    Some(window)
+}
+
+// In particular, don't edit the startup entry unless its result can be displayed.
+fn show_information(window: Option<Rc<Window<Information>>>, make: impl FnOnce() -> Information) {
+    if let Some(window) = window {
+        window.state.replace(make());
+        window.open();
+    }
 }
 
 #[cfg(test)]
@@ -1747,18 +1749,14 @@ fn show_menu(runtime: &TrayRuntime, from_shell: bool) {
         }
         ID_OVERVIEW => open_dashboard(runtime),
         ID_SETTINGS => post_request(hwnd, &runtime.requests, Request::OpenSettings),
-        ID_ABOUT => show_information(
-            runtime,
-            Information {
-                language,
-                title: localized(language, "关于", "About"),
-                message: about_text_for(language),
-            },
-        ),
-        ID_AUTOSTART => show_information(
-            runtime,
-            startup_result(language, autostart::toggle(&HkcuRun, &exe)),
-        ),
+        ID_ABOUT => show_information(information_window(runtime), || Information {
+            language,
+            title: localized(language, "关于", "About"),
+            message: about_text_for(language),
+        }),
+        ID_AUTOSTART => show_information(information_window(runtime), || {
+            startup_result(language, autostart::toggle(&HkcuRun, &exe))
+        }),
         ID_EXIT => {
             runtime.exit_code.set(0);
             request_destroy(runtime);
@@ -1917,6 +1915,11 @@ mod tests {
         copy_wide_fixed(&mut full, TOOLTIP);
         let units: Vec<u16> = full.iter().copied().take_while(|unit| *unit != 0).collect();
         assert_eq!(String::from_utf16(&units).unwrap(), TOOLTIP);
+    }
+
+    #[test]
+    fn feedback_creation_failure_never_runs_the_operation() {
+        show_information(None, || panic!("cannot toggle startup without a window"));
     }
 
     #[test]

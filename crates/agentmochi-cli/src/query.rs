@@ -36,6 +36,16 @@ pub(crate) struct KeyPlan {
 }
 
 impl KeyPlan {
+    pub(crate) fn english_scope(&self) -> &'static str {
+        match &self.query {
+            KeyQuery::Balance(target) => match target.scope {
+                Scope::Account => "Account balance",
+                Scope::Key => "API key limit",
+            },
+            KeyQuery::Glm => "Coding Plan quota",
+        }
+    }
+
     pub(crate) fn url(&self) -> &'static str {
         match &self.query {
             KeyQuery::Balance(target) => endpoint(target).expect("key_plan checked the endpoint"),

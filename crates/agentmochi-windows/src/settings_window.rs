@@ -976,7 +976,8 @@ impl Content for Draft {
                     && choice == dialog::Choice::Accept
                     && d.can_edit_local_skin()
                 {
-                    d.sprites.apply_local(service, None);
+                    d.sprites
+                        .apply_local(service, skin_menu::LocalSkin::Restore);
                 }
             }
             Command::Skin(pos) => {

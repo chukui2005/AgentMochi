@@ -33,6 +33,11 @@ pub(super) fn pick_file(hwnd: HWND, file_filter: &str) -> Option<String> {
     String::from_utf16(&path[..path.iter().position(|v| *v == 0)?]).ok()
 }
 
+pub(super) enum LocalSkin {
+    Import(String),
+    Restore,
+}
+
 const ACTIONS: usize = 5;
 fn entries(en: bool) -> Vec<(SpriteSource, &'static str)> {
     let mut entries: Vec<_> = Provider::ALL
@@ -89,6 +94,12 @@ pub(super) fn show(hwnd: HWND, en: bool, shared: &super::SettingsWindow, pos: (i
         ["预警 · 打哈欠", "耗尽 · 失力", "预测耗尽 · 惊讶"]
     };
 
+    // Read-only previews remain available while the catalog is busy.
+    let edit_flags = if shared.state.borrow().can_edit_local_skin() {
+        MF_STRING
+    } else {
+        MF_STRING | MF_GRAYED
+    };
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() {
         return;
@@ -111,7 +122,7 @@ pub(super) fn show(hwnd: HWND, en: bool, shared: &super::SettingsWindow, pos: (i
                 AppendMenuW(actions, MF_SEPARATOR, 0, null());
                 AppendMenuW(
                     actions,
-                    MF_STRING,
+                    edit_flags,
                     base + 3,
                     wide(if en {
                         "Import skin.json…"
@@ -122,7 +133,7 @@ pub(super) fn show(hwnd: HWND, en: bool, shared: &super::SettingsWindow, pos: (i
                 );
                 AppendMenuW(
                     actions,
-                    MF_STRING,
+                    edit_flags,
                     base + 4,
                     wide(if en {
                         "Restore default…"
@@ -161,12 +172,12 @@ pub(super) fn show(hwnd: HWND, en: bool, shared: &super::SettingsWindow, pos: (i
         return;
     };
     // Native menus and pickers can pump messages. Re-check the draft afterwards.
-    let path = match action {
+    let edit = match action {
         3 => {
             let Some(file) = pick(hwnd) else { return };
-            Some(file)
+            LocalSkin::Import(file)
         }
-        4 => None,
+        4 => LocalSkin::Restore,
         _ => return,
     };
     if !shared.visible() {
@@ -174,15 +185,14 @@ pub(super) fn show(hwnd: HWND, en: bool, shared: &super::SettingsWindow, pos: (i
     }
     let mut draft = shared.state.borrow_mut();
     if draft.can_edit_local_skin() {
-        if let Some(file) = path {
-            draft.sprites.apply_local(service, Some(file));
-        } else {
-            draft.restore = Some(service);
+        match edit {
+            LocalSkin::Import(_) => draft.sprites.apply_local(service, edit),
+            LocalSkin::Restore => draft.restore = Some(service),
         }
     }
 }
 
-pub(super) fn apply(service: Provider, path: Option<String>) -> bool {
+pub(super) fn apply(service: Provider, edit: LocalSkin) -> bool {
     let key = provider_key(service);
     std::env::current_exe()
         .and_then(|exe| {
@@ -191,11 +201,10 @@ pub(super) fn apply(service: Provider, path: Option<String>) -> bool {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            if let Some(path) = path {
-                cmd.args(["skin", "apply", key, &path]);
-            } else {
-                cmd.args(["skin", "reset", key]);
-            }
+            match edit {
+                LocalSkin::Import(path) => cmd.args(["skin", "apply", key, &path]),
+                LocalSkin::Restore => cmd.args(["skin", "reset", key]),
+            };
             cmd.status()
         })
         .is_ok_and(|s| s.success())

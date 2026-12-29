@@ -409,7 +409,7 @@ impl Form {
                         .max_rect(slot)
                         .layout(Layout::right_to_left(Align::Center)),
                 );
-                let r = button(&mut tools, self.local_available(), labels.skin_note);
+                let r = button(&mut tools, true, labels.skin_note);
                 if r.clicked() {
                     action = Some(Command::Skin(r.rect.left_bottom()));
                 }

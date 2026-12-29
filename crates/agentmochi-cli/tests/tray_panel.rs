@@ -16,8 +16,9 @@ use agentmochi_core::{
     config::ConfigStore,
     credentials::AuthorizedCredential,
     model::{Account, Provider},
+    settings::{Language, Settings, SettingsStore},
 };
-use agentmochi_windows::{Action, TrayBackground};
+use agentmochi_windows::{Action, Detail, Panel, RefreshConsent, TrayBackground};
 use std::{
     collections::VecDeque,
     fs,
@@ -232,6 +233,22 @@ fn wait_for(mut check: impl FnMut() -> bool, timeout: Duration) -> bool {
         std::thread::sleep(Duration::from_millis(50));
     }
     check()
+}
+
+fn by_id(panel: &Panel, id: u64) -> &Detail {
+    panel.rows.iter().find(|row| row.account.id == id).unwrap()
+}
+
+fn refresh(service: &MonitorService, account: &Account) -> bool {
+    assert!(wait_for(
+        || service.menu_privacy() == Some(false) && !service.panel().rows.is_empty(),
+        Duration::from_secs(5)
+    ));
+    let panel = service.panel();
+    let row = by_id(&panel, account.id);
+    assert_eq!(&row.account, account);
+    let consent = RefreshConsent::for_row(row, panel.language).unwrap();
+    service.dispatch(Action::Refresh(consent))
 }
 
 #[test]
@@ -567,14 +584,26 @@ fn confirmation_states_fixed_targets_credentials_and_guidance() {
     ];
     let (_, root) = store_with(tmp.path(), accounts);
     let panel = build_panel(&root, now, "");
-    let by_id = |id: u64| panel.rows.iter().find(|row| row.account.id == id).unwrap();
-    for (id, url) in [
-        (1, DEEPSEEK_BALANCE_URL),
-        (2, KIMI_BALANCE_URL),
-        (3, OPENROUTER_KEY_URL),
-        (4, GLM_QUOTA_URL),
+    let english = agentmochi_cli::panel::build_panel_with_settings(
+        &root,
+        now,
+        "",
+        &Settings {
+            language: Language::EnUs,
+            ..Default::default()
+        },
+    );
+    for (id, url, scope) in [
+        (1, DEEPSEEK_BALANCE_URL, "Account balance"),
+        (2, KIMI_BALANCE_URL, "Account balance"),
+        (3, OPENROUTER_KEY_URL, "API key limit"),
+        (4, GLM_QUOTA_URL, "Coding Plan quota"),
     ] {
-        let confirmation = by_id(id).confirmation.as_deref().unwrap();
+        let prompt = by_id(&english, id).confirmation.as_deref().unwrap();
+        assert!(
+            prompt.contains(url) && prompt.contains(scope) && prompt.contains("one online query")
+        );
+        let confirmation = by_id(&panel, id).confirmation.as_deref().unwrap();
         assert!(confirmation.contains(url), "{confirmation}");
         assert!(confirmation.contains("DPAPI"), "{confirmation}");
         assert!(confirmation.contains("仅本次授权"), "{confirmation}");
@@ -583,22 +612,76 @@ fn confirmation_states_fixed_targets_credentials_and_guidance() {
             "{confirmation}"
         );
     }
-    let claude = by_id(5).confirmation.as_deref().unwrap();
+    let claude = by_id(&panel, 5).confirmation.as_deref().unwrap();
     assert!(claude.contains("不联网"), "{claude}");
     assert!(claude.contains("不读取凭据"), "{claude}");
     assert!(claude.contains("仅本次授权"), "{claude}");
-    assert!(by_id(6).confirmation.is_none());
-    assert!(by_id(6).lines.join("\n").contains("连接与授权"));
-    assert!(!by_id(6).lines.join("\n").contains("agentmochi refresh"));
-    assert!(by_id(7).confirmation.is_none());
-    assert!(by_id(7).lines.join("\n").contains("团队 Admin API"));
-    assert!(by_id(8).confirmation.is_none());
-    assert!(by_id(8).lines.join("\n").contains("copilot-runtime.exe"));
-    assert!(by_id(8).lines.join("\n").contains("连接与授权"));
-    assert!(by_id(9).confirmation.is_none());
-    assert!(by_id(9).lines.join("\n").contains("2026-08-14"));
-    assert!(refresh_confirmation(&by_id(1).account).is_some());
-    assert!(refresh_confirmation(&by_id(6).account).is_none());
+    assert!(by_id(&panel, 6).confirmation.is_none());
+    assert!(by_id(&panel, 6).lines.join("\n").contains("连接与授权"));
+    assert!(
+        !by_id(&panel, 6)
+            .lines
+            .join("\n")
+            .contains("agentmochi refresh")
+    );
+    assert!(by_id(&panel, 7).confirmation.is_none());
+    assert!(by_id(&panel, 7).lines.join("\n").contains("团队 Admin API"));
+    assert!(by_id(&panel, 8).confirmation.is_none());
+    assert!(
+        by_id(&panel, 8)
+            .lines
+            .join("\n")
+            .contains("copilot-runtime.exe")
+    );
+    assert!(by_id(&panel, 8).lines.join("\n").contains("连接与授权"));
+    assert!(by_id(&panel, 9).confirmation.is_none());
+    assert!(by_id(&panel, 9).lines.join("\n").contains("2026-08-14"));
+    assert!(refresh_confirmation(&by_id(&panel, 1).account).is_some());
+    assert!(refresh_confirmation(&by_id(&panel, 6).account).is_none());
+}
+
+#[test]
+fn refresh_revalidates_the_displayed_scope_before_enqueue_and_before_io() {
+    let tmp = tempfile::tempdir().unwrap();
+    let first = account(1, Provider::Kimi, "A", true);
+    let second = account(2, Provider::Deepseek, "B", true);
+    let (_, root) = store_with(tmp.path(), vec![first.clone(), second.clone()]);
+    save_secret(&root, &first, "test-one");
+    save_secret(&root, &second, "test-two");
+    let gate = Arc::new(Gate::new());
+    let block = gate.clone();
+    let mock = Arc::new(Mock::new([(200, None, KIMI_OK)]).with_hook(move || block.block()));
+    let mut service = MonitorService::with_transport(root.clone(), mock.clone());
+    service.start();
+    let timeout = Duration::from_secs(5);
+    assert!(wait_for(
+        || service.menu_privacy() == Some(false) && service.panel().rows.len() == 2,
+        timeout
+    ));
+    let snapshot = service.snapshot();
+    let lang = snapshot.panel.language;
+    let one = by_id(&snapshot.panel, first.id);
+    let two = by_id(&snapshot.panel, second.id);
+    let review = |row| RefreshConsent::for_row(row, lang).unwrap();
+    assert!(review(two).verify(&snapshot, None).is_none());
+    assert!(review(two).verify(&snapshot, Some(true)).is_none());
+    let mut old = two.clone();
+    old.confirmation = Some("scope changed".into());
+    assert!(!service.dispatch(Action::Refresh(review(&old))));
+    let different_language = RefreshConsent::for_row(two, Language::EnUs).unwrap();
+    assert!(!service.dispatch(Action::Refresh(different_language)));
+    assert!(service.dispatch(Action::Refresh(review(one))));
+    assert!(gate.wait_entered(timeout));
+    let queued = service.dispatch(Action::Refresh(review(two)));
+    SettingsStore::new(&root).set_privacy(true).unwrap();
+    gate.release();
+    assert!(queued);
+    assert!(wait_for(
+        || service.panel().notice.contains("重新确认刷新"),
+        timeout
+    ));
+    service.stop();
+    assert_eq!(mock.calls().len(), 1);
 }
 
 #[test]
@@ -629,16 +712,10 @@ fn settings_apply_while_refresh_is_slow_and_duplicate_clicks_are_rejected() {
     ));
     assert!(TrayBackground::panel(&service).summary.visible);
 
-    assert!(TrayBackground::dispatch(
-        &service,
-        Action::Refresh(kimi.clone())
-    ));
+    assert!(refresh(&service, &kimi));
     assert!(gate.wait_entered(Duration::from_secs(5)));
     // 连点同一账号被拒绝且给出提示。
-    assert!(!TrayBackground::dispatch(
-        &service,
-        Action::Refresh(kimi.clone())
-    ));
+    assert!(!refresh(&service, &kimi));
     assert!(wait_for(
         || TrayBackground::panel(&service).notice.contains("正在刷新"),
         Duration::from_secs(2)
@@ -721,7 +798,7 @@ fn refresh_dispatches_single_account_and_writes_no_monitor_authorization() {
     let mock = Arc::new(Mock::new([(200, None, KIMI_OK)]));
     let mut service = MonitorService::with_transport(root.clone(), mock.clone());
     TrayBackground::start(&mut service);
-    assert!(TrayBackground::dispatch(&service, Action::Refresh(kimi)));
+    assert!(refresh(&service, &kimi));
     assert!(wait_for(
         || TrayBackground::panel(&service).notice.contains("刷新完成"),
         Duration::from_secs(5)
@@ -779,19 +856,10 @@ fn refresh_rechecks_full_account_and_rejects_rebinding_before_access() {
         || TrayBackground::panel(&service).rows.len() == 3,
         Duration::from_secs(5)
     ));
-    assert!(TrayBackground::dispatch(
-        &service,
-        Action::Refresh(kimi.clone())
-    ));
+    assert!(refresh(&service, &kimi));
     assert!(gate.wait_entered(Duration::from_secs(5)));
-    assert!(TrayBackground::dispatch(
-        &service,
-        Action::Refresh(deepseek.clone())
-    ));
-    assert!(TrayBackground::dispatch(
-        &service,
-        Action::Refresh(rebind.clone())
-    ));
+    assert!(refresh(&service, &deepseek));
+    assert!(refresh(&service, &rebind));
     // 排队期间：账号 #2 改名，账号 #3 的 ID 改绑为 Claude。
     store
         .update(|config| {
@@ -838,7 +906,7 @@ fn claude_refresh_reads_local_sample_without_transport() {
     let mock = Arc::new(Mock::new([]));
     let mut service = MonitorService::with_transport(root.clone(), mock.clone());
     TrayBackground::start(&mut service);
-    assert!(TrayBackground::dispatch(&service, Action::Refresh(claude)));
+    assert!(refresh(&service, &claude));
     assert!(wait_for(
         || TrayBackground::panel(&service).notice.contains("刷新完成"),
         Duration::from_secs(5)
@@ -888,7 +956,7 @@ fn key_refresh_notices_show_safe_remedies_without_changing_cli_json() {
         (&accounts[3], "刷新失败", State::Timeout),
         (&accounts[3], "刷新失败", State::Network),
     ] {
-        assert!(service.dispatch(Action::Refresh(item.clone())));
+        assert!(refresh(&service, item));
         let expected = format!("账号 #{} {prefix}。{}", item.id, state.label(false));
         assert!(wait_for(
             || service.panel().notice == expected,
@@ -927,10 +995,7 @@ fn refresh_does_not_bypass_persisted_rate_limit() {
     let mock = Arc::new(Mock::new([(429, Some(60), ""), (200, None, KIMI_OK)]));
     let mut service = MonitorService::with_transport(root.clone(), mock.clone());
     TrayBackground::start(&mut service);
-    assert!(TrayBackground::dispatch(
-        &service,
-        Action::Refresh(kimi.clone())
-    ));
+    assert!(refresh(&service, &kimi));
     assert!(wait_for(
         || {
             let notice = TrayBackground::panel(&service).notice;
@@ -940,7 +1005,7 @@ fn refresh_does_not_bypass_persisted_rate_limit() {
     ));
     let schedule = coordination::load_schedule(&root, Provider::Kimi, 1).unwrap();
     assert!(schedule.manual_rate_limit_wait(now_unix()).is_some());
-    assert!(TrayBackground::dispatch(&service, Action::Refresh(kimi)));
+    assert!(refresh(&service, &kimi));
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(mock.calls().len(), 1);
     let stop_start = Instant::now();

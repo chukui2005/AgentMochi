@@ -1,6 +1,6 @@
 //! Read-only account details with per-account, one-shot refresh consent.
 use crate::{
-    Detail, Panel,
+    Detail, Panel, RefreshConsent,
     interact::{self, Request, View},
     panels::*,
 };
@@ -10,33 +10,6 @@ use std::{cell::RefCell, rc::Rc};
 use windows_sys::Win32::Foundation::HWND;
 
 pub type Details = Window<Accounts>;
-/// Refresh consent is tied to exactly one selected account and its current notice.
-struct RefreshConsent {
-    account: agentmochi_core::model::Account,
-    text: String,
-    language: agentmochi_core::settings::Language,
-}
-
-impl RefreshConsent {
-    fn for_row(row: &Detail, language: agentmochi_core::settings::Language) -> Option<Self> {
-        if !row.account.enabled || row.private {
-            return None;
-        }
-        Some(Self {
-            account: row.account.clone(),
-            text: row.confirmation.clone()?,
-            language,
-        })
-    }
-
-    fn matches(&self, row: &Detail, language: agentmochi_core::settings::Language) -> bool {
-        !row.private
-            && self.account == row.account
-            && self.language == language
-            && row.confirmation.as_ref() == Some(&self.text)
-    }
-}
-
 pub struct Accounts {
     panel: Panel,
 
@@ -84,7 +57,17 @@ impl Details {
         drop(s);
         self.redraw();
     }
-    pub fn set_notice(&self, notice: Option<String>) {
+    pub fn action_result(&self, accepted: bool) {
+        let message = (!accepted).then(|| {
+            localized(
+                self.state.borrow().panel.language,
+                "操作未提交，请核对账号和设置后再试。",
+                "Action not submitted. Review the account and settings, then try again.",
+            )
+        });
+        self.set_notice(message);
+    }
+    fn set_notice(&self, notice: Option<String>) {
         self.state.borrow_mut().notice = notice;
         self.redraw();
     }
@@ -114,8 +97,9 @@ impl Accounts {
 
     fn accept_refresh(&mut self) -> Option<Request> {
         self.validate_consent();
-        let account = self.pending.take()?.account;
-        Some(Request::Action(crate::Action::Refresh(account)))
+        Some(Request::Action(crate::Action::Refresh(
+            self.pending.take()?,
+        )))
     }
     fn rows(&mut self) -> Vec<usize> {
         let rows = interact::view_rows(&self.panel, &self.view);
@@ -342,10 +326,9 @@ impl Content for Accounts {
                         action = Some(Command::Connect(r.account.id));
                     }
                 } else if u
-                    .add_enabled_ui(
-                        !r.private && r.confirmation.is_some() && r.account.enabled,
-                        |u| primary(u, if en { "Refresh" } else { "刷新账号" }),
-                    )
+                    .add_enabled_ui(r.refresh_scope().is_some(), |u| {
+                        primary(u, if en { "Refresh" } else { "刷新账号" })
+                    })
                     .inner
                     .clicked()
                 {
@@ -489,10 +472,10 @@ mod tests {
         assert!(RefreshConsent::for_row(row, s.panel.language).is_none());
         assert!(s.accept_refresh().is_none());
         let mut s = reviewing();
-        let Some(Request::Action(crate::Action::Refresh(account))) = s.accept_refresh() else {
+        let Some(Request::Action(crate::Action::Refresh(consent))) = s.accept_refresh() else {
             panic!("expected the reviewed account");
         };
-        assert_eq!(account, expected);
+        assert_eq!(consent.account, expected);
     }
 
     #[test]
@@ -501,7 +484,7 @@ mod tests {
         s.panel.rows[1].lines.clear();
         s.panel.rows.swap(0, 1);
         assert!(
-            matches!(s.accept_refresh(),Some(Request::Action(crate::Action::Refresh(account))) if account.id==2)
+            matches!(s.accept_refresh(),Some(Request::Action(crate::Action::Refresh(c))) if c.account.id == 2)
         );
         assert!(s.accept_refresh().is_none());
         for change in 0..8 {
@@ -540,7 +523,7 @@ mod tests {
                 s.panel.language = language;
                 s.panel.rows[1].confirmation = Some(
                     concat!(
-                        "Account #2\nhttps://api.deepseek.com/user/balance\n",
+                        "Account #2 · Account balance\nhttps://api.deepseek.com/user/balance\n",
                         "Read this account’s local DPAPI credential for one online query. ",
                         "This will not enable background monitoring."
                     )
@@ -974,7 +957,7 @@ mod tests {
         pump(details.hwnd, 80);
         assert_eq!(q.borrow().len(), initial + 1);
         assert!(
-            matches!(q.borrow().last(),Some(Request::Action(crate::Action::Refresh(account))) if account.id==2)
+            matches!(q.borrow().last(),Some(Request::Action(crate::Action::Refresh(c))) if c.account.id == 2)
         );
         begin();
         unsafe {

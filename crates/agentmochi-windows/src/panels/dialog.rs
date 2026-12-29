@@ -38,7 +38,7 @@ fn draw_message(
         start + vec2(48., 29.),
         Align2::LEFT_CENTER,
         title,
-        FontId::proportional(17.),
+        FontId::proportional(18.),
         INK,
     );
     let body = Rect::from_min_max(start + vec2(20., 56.), end - vec2(16., 70.));
@@ -83,6 +83,7 @@ fn draw_choices(ui: &mut Ui, en: bool, action: Option<&str>) -> Option<Choice> {
     accept.clicked().then_some(Choice::Accept)
 }
 
+#[derive(Default)]
 pub(crate) struct Information {
     pub language: Language,
     pub title: String,

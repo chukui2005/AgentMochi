@@ -95,9 +95,9 @@ impl Form {
     pub fn local_available(&self) -> bool {
         !self.jobs.busy() && !self.selecting && self.confirm.is_none()
     }
-    pub fn apply_local(&mut self, provider: Provider, path: Option<String>) {
+    pub fn apply_local(&mut self, provider: Provider, edit: skin_menu::LocalSkin) {
         self.jobs
-            .write_local(provider, move || skin_menu::apply(provider, path));
+            .write_local(provider, move || skin_menu::apply(provider, edit));
     }
     pub fn allow_close(&mut self) -> bool {
         if self.force_close || self.jobs.progress().is_none_or(|p| p.stopping) {
