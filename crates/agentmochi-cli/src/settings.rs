@@ -800,9 +800,9 @@ pub fn apply_settings_form(
             .save(&next_settings)
             .map_err(|_| SettingsCommandError::Io)?;
         save_preferences(root, &next_prefs).map_err(|_| SettingsCommandError::Io)?;
-        if form.privacy != current_settings.privacy {
+        if next_settings.privacy != current_settings.privacy {
             settings_store
-                .set_privacy(form.privacy)
+                .set_privacy(next_settings.privacy)
                 .map_err(|_| SettingsCommandError::Io)?;
         }
         let _ = cleanup_history(root, now_unix);

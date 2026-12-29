@@ -341,6 +341,10 @@ pub struct SettingsForm {
     pub autostart: bool,
     #[serde(default)]
     pub privacy: bool,
+    /// A settings window leaves the independent tray preference alone
+    /// unless the user edited it. Direct full-form saves remain explicit.
+    #[serde(default)]
+    pub keep_current_privacy: bool,
     pub summary_visible: bool,
     pub summary_slots: u8,
     pub urgent_first: bool,
@@ -378,6 +382,7 @@ impl SettingsForm {
             language: settings.language,
             autostart: settings.autostart,
             privacy: settings.privacy,
+            keep_current_privacy: false,
             summary_visible: preferences.visible,
             summary_slots: preferences.slots,
             urgent_first: preferences.urgent_first,
@@ -443,7 +448,9 @@ impl SettingsForm {
         let mut next = settings.clone();
         next.language = self.language;
         next.autostart = self.autostart;
-        next.privacy = self.privacy;
+        if !self.keep_current_privacy {
+            next.privacy = self.privacy;
+        }
         next.alerts.warning_percent = self.warning_percent;
         next.alerts.emergency_percent = self.emergency_percent;
         next.alerts.toast_enabled = self.toast_enabled;

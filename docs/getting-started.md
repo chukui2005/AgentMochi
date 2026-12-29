@@ -91,7 +91,7 @@ The 7- and 30-day ranges end on the report's last date. A dash means no report. 
 
 ## Share your screen safely
 
-Turn on **Settings → General → Privacy mode** and save before sharing. Check the dashboard first. Account names and amounts are masked on the main surfaces and in new alerts. Old Windows notifications, command output, other apps and files remain visible. Management pages are hidden while privacy mode is on.
+Turn on **Settings → General → Privacy mode** and save before sharing. In development builds, you can also right-click the indicator and choose **Privacy mode**. Reopen the menu to confirm the checkmark and verify the dashboard. Quota percentages stay visible. Account names and amounts are masked on the main surfaces and in new alerts. Old Windows notifications, command output, other apps and files remain visible. Management pages are hidden while privacy mode is on.
 
 Windows DPAPI protects stored service and relay keys for the current user. Settings, sample history and account names are local data and may be readable on disk. Keep `%APPDATA%\AgentMochi` private. Uninstalling preserves the profile. [Local files](local-data.md)
 

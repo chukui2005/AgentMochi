@@ -278,6 +278,10 @@ pub enum Action {
     Pin(Provider, bool),
     Urgent(bool),
     Visible(bool),
+    SetPrivacy {
+        enabled: bool,
+        language: Language,
+    },
     SelectViewAccount(Account),
     ApplySettings(Box<SettingsForm>),
     /// 静音指定账号的提醒（默认一小时）。

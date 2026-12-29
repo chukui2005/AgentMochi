@@ -14,7 +14,7 @@ use agentmochi_core::{
     model::{Account, Provider},
     scheduler::{AccountSchedule, AttemptOutcome},
     settings::{Settings, SettingsStore, localized},
-    summary::{MAX_PINS, Summary},
+    summary::{MAX_PINS, Preferences, Summary},
 };
 use agentmochi_windows::{Action, AlertChange, Panel, TraySnapshot};
 use std::{
@@ -1162,53 +1162,70 @@ fn refresh_notice(account_id: u64, status: &str) -> String {
     }
 }
 
-/// 沿用 `summary.json` 本地偏好：置顶最多两家且不替换现有置顶，设置立即写回。
+/// 仅任务栏选择动作需要读取 summary.json，其他设置可以独立更新。
+fn update_selection(root: &Path, edit: impl FnOnce(&mut Preferences) -> (bool, String)) -> String {
+    let mut selection = crate::summary::load_preferences(root);
+    let (changed, message) = edit(&mut selection);
+    if changed && crate::summary::save_selection(root, &selection).is_err() {
+        return "无法写入本地偏好".to_owned();
+    }
+    message
+}
+
 fn apply_setting(root: &Path, action: Action) -> String {
-    let mut preferences = crate::summary::load_preferences(root);
-    let mut changed = false;
-    let message = match action {
-        Action::Pin(provider, pinned) => {
+    match action {
+        Action::SetPrivacy { enabled, language } => {
+            if SettingsStore::new(root).set_privacy(enabled).is_err() {
+                localized(
+                    language,
+                    "未能保存隐私模式，请重试",
+                    "Could not save privacy mode. Try again.",
+                )
+            } else if enabled {
+                localized(language, "隐私模式已开启", "Privacy mode on")
+            } else {
+                localized(language, "隐私模式已关闭", "Privacy mode off")
+            }
+        }
+        Action::Pin(provider, pinned) => update_selection(root, |preferences| {
             let segment = provider_segment(provider);
+            let pins = &mut preferences.pins;
             if pinned {
-                if preferences.pins.contains(&provider) {
-                    format!("{segment} 已在置顶")
-                } else if preferences.pins.len() >= MAX_PINS {
-                    "最多置顶两家服务，未更换现有置顶".to_owned()
+                if pins.contains(&provider) {
+                    (false, format!("{segment} 已在置顶"))
+                } else if pins.len() >= MAX_PINS {
+                    (false, "最多置顶两家服务，未更换现有置顶".to_owned())
                 } else {
-                    preferences.pins.push(provider);
-                    changed = true;
-                    format!("已置顶 {segment}")
+                    pins.push(provider);
+                    (true, format!("已置顶 {segment}"))
                 }
-            } else if let Some(index) = preferences
-                .pins
-                .iter()
-                .position(|pinned_provider| *pinned_provider == provider)
-            {
-                preferences.pins.remove(index);
-                changed = true;
-                format!("已取消置顶 {segment}")
+            } else if let Some(index) = pins.iter().position(|p| *p == provider) {
+                pins.remove(index);
+                (true, format!("已取消置顶 {segment}"))
             } else {
-                format!("{segment} 未置顶")
+                (false, format!("{segment} 未置顶"))
             }
-        }
-        Action::Urgent(on) => {
-            changed = preferences.urgent_first != on;
+        }),
+        Action::Urgent(on) => update_selection(root, |preferences| {
+            let changed = preferences.urgent_first != on;
             preferences.urgent_first = on;
-            if on {
-                "告急优先已开启".to_owned()
+            let message = if on {
+                "告急优先已开启"
             } else {
-                "告急优先已关闭".to_owned()
-            }
-        }
-        Action::Visible(visible) => {
-            changed = preferences.visible != visible;
+                "告急优先已关闭"
+            };
+            (changed, message.to_owned())
+        }),
+        Action::Visible(visible) => update_selection(root, |preferences| {
+            let changed = preferences.visible != visible;
             preferences.visible = visible;
-            if visible {
-                "任务栏用量已显示".to_owned()
+            let message = if visible {
+                "任务栏用量已显示"
             } else {
-                "任务栏用量已隐藏".to_owned()
-            }
-        }
+                "任务栏用量已隐藏"
+            };
+            (changed, message.to_owned())
+        }),
         Action::SelectViewAccount(account) => {
             let store = ConfigStore::new(root);
             let Ok(config) = store.load() else {
@@ -1233,22 +1250,21 @@ fn apply_setting(root: &Path, action: Action) -> String {
             {
                 return "无法写入本地设置".to_owned();
             }
-            return localized(
+            localized(
                 language,
                 &format!("已切换查看账号为 #{}，第三方登录和计费不变。", account.id),
                 &format!(
                     "Switched view account to #{}. Sign-in and billing are unchanged.",
                     account.id
                 ),
-            );
+            )
         }
         Action::ApplySettings(form) => {
             let language = form.language;
-            return match crate::settings::apply_settings_form(root, &form, crate::quota::now_unix())
-            {
+            match crate::settings::apply_settings_form(root, &form, crate::quota::now_unix()) {
                 Ok(_) => localized(language, "设置已保存", "Settings saved"),
                 Err(error) => format!("{error}"),
-            };
+            }
         }
         Action::MuteAlerts {
             provider,
@@ -1263,14 +1279,10 @@ fn apply_setting(root: &Path, action: Action) -> String {
                     &format!("Alerts muted for account #{account_id}"),
                 );
             }
-            return "无法写入本地提醒状态".to_owned();
+            "无法写入本地提醒状态".to_owned()
         }
-        Action::Refresh(_) => return String::new(),
-    };
-    if changed && crate::summary::save_selection(root, &preferences).is_err() {
-        return "无法写入本地偏好".to_owned();
+        Action::Refresh(_) => String::new(),
     }
-    message
 }
 
 impl agentmochi_windows::TrayBackground for MonitorService {
@@ -1455,7 +1467,15 @@ impl agentmochi_windows::TrayBackground for MonitorService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agentmochi_core::settings::Language;
     use agentmochi_windows::TrayBackground;
+
+    fn set_privacy(enabled: bool) -> Action {
+        Action::SetPrivacy {
+            enabled,
+            language: Language::ZhCn,
+        }
+    }
 
     #[test]
     fn lazy_transport_retries_init_and_shares_one_client() {
@@ -1486,6 +1506,61 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_draft_edits_cannot_restore_old_privacy() {
+        use agentmochi_core::settings::SettingsForm;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = SettingsStore::new(root);
+        for enabled in [true, false] {
+            let mut draft = SettingsForm::from_parts(
+                &store.load().unwrap(),
+                &crate::summary::load_preferences(root),
+                180,
+            );
+            assert_ne!(draft.privacy, enabled);
+            draft.keep_current_privacy = true;
+            draft.alert_position.x = if enabled { 200 } else { 800 };
+            apply_setting(root, set_privacy(enabled));
+            assert_eq!(store.privacy(), enabled);
+            let updated =
+                crate::settings::apply_settings_form(root, &draft, crate::quota::now_unix())
+                    .unwrap();
+            assert_eq!(updated.privacy, enabled);
+            assert_eq!(store.load().unwrap().alerts.position, draft.alert_position);
+            assert_eq!(store.privacy(), enabled);
+        }
+        let mut explicit = SettingsForm::from_parts(
+            &store.load().unwrap(),
+            &crate::summary::load_preferences(root),
+            180,
+        );
+        explicit.privacy = true;
+        crate::settings::apply_settings_form(root, &explicit, crate::quota::now_unix()).unwrap();
+        assert!(store.privacy());
+    }
+
+    #[test]
+    fn failed_privacy_updates_do_not_claim_success_or_leak_the_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("settings.lock")).unwrap();
+        let message = apply_setting(root, set_privacy(true));
+        assert_eq!(message, "未能保存隐私模式，请重试");
+        let en = Action::SetPrivacy {
+            enabled: true,
+            language: Language::EnUs,
+        };
+        assert_eq!(
+            apply_setting(root, en),
+            "Could not save privacy mode. Try again."
+        );
+        assert!(!SettingsStore::new(root).privacy());
+        let service = MonitorService::new(root.to_owned());
+        assert!(!service.dispatch(set_privacy(true)));
+        assert!(!SettingsStore::new(root).privacy());
+    }
+
+    #[test]
     fn privacy_and_rows_are_published_together_on_every_reload() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -1497,9 +1572,9 @@ mod tests {
         let (ready, signal) = std::sync::mpsc::channel();
         service.start_with_first_panel(Box::new(move || ready.send(()).unwrap()));
         signal.recv_timeout(Duration::from_secs(5)).unwrap();
-        for enabled in [false, true, false, true] {
-            settings.set_privacy(enabled).unwrap();
-            service.accounts_changed();
+        let config_bytes = std::fs::read(ConfigStore::new(root).path()).unwrap();
+        for enabled in [true, false, true] {
+            assert!(service.dispatch(set_privacy(enabled)));
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             loop {
                 let snap = service.snapshot();
@@ -1526,6 +1601,12 @@ mod tests {
             }
         }
         service.stop();
+        assert!(settings.privacy());
+        assert_eq!(
+            config_bytes,
+            std::fs::read(ConfigStore::new(root).path()).unwrap()
+        );
+        assert!(!root.join("summary.json").exists());
         assert!(http.0.lock().unwrap().is_none());
     }
 

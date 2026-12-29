@@ -936,7 +936,7 @@ mod tests {
                 shared.requests.borrow().as_slice(),
                 [Request::Relayout, Request::Relayout]
             ));
-            let callback = crate::tray::CALLBACK_MESSAGE;
+            let callback = crate::tray::INDICATOR_CLICK;
             for event in [WM_LBUTTONUP, WM_RBUTTONUP] {
                 SendMessageW(child.hwnd, WM_MOUSEMOVE, 0, 0);
                 SendMessageW(child.hwnd, event, 0, 0);
