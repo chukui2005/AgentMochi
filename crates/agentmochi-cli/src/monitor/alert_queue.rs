@@ -64,6 +64,7 @@ mod tests {
             account_id: id,
             provider: Provider::Deepseek,
             kind,
+            level: agentmochi_core::risk::RiskLevel::Warning,
             title: String::new(),
             body: String::new(),
             language: Language::ZhCn,

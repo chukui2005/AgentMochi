@@ -112,12 +112,10 @@ impl TrayBackground for Fixture {
             // A newly empty profile has nothing to monitor. Exercise an event
             // that was already queued before the last account was disabled.
             return vec![UiEvent {
-                account_id: 1,
                 provider: Provider::ClaudeCode,
-                kind: EventKind::Sleepy,
                 title: "AgentMochi · 本机验收".into(),
                 body: format!("模拟提醒，不涉及真实账号（{}）", self.route),
-                language: Language::ZhCn,
+                ..UiEvent::sample(1, EventKind::Sleepy)
             }];
         }
         vec![]

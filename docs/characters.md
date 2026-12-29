@@ -1,6 +1,6 @@
 # 精灵接入与素材来源（0.0.12 · 任务 5.5）
 
-以下保留早期版本的实现与验收记录。公开包的外置素材范围和高清格式见[当前皮肤指南](skins.md)。
+以下保留早期版本的实现与验收记录。公开包的外置素材范围和高清格式见[当前皮肤指南](skins.md)。 当前开发分支的精灵和文字卡共用提醒位置，多账号文字合并和抑制规则见[提醒说明](alerts.md)。
 
 [文档目录](README.md) · [精灵设计边界](ai-characters.md) · [风险与提醒](alerts.md) · [素材目录说明](../crates/agentmochi-windows/assets/characters/README.md)
 
@@ -12,8 +12,8 @@ v0.0.12 接通**角色加载、按服务独立绑定、状态动画、逐像素�
 
 - 服务绑定：`agentmochi-windows/src/character.rs` 按 `Provider` 选择资源集，角色按事件所属账号触发；标题/正文同时带服务名和账号别名，确保同服务多账号告警可辨认。
 - 模板与额度分离：风险/预测在 `core::risk`、`core::forecast`、`core::alerts` 中计算，窗口只消费 `UiEvent { provider, kind, title, body, language }`；替换角色资源不改变服务、账号、阈值和提醒状态。
-- 状态映射：`EventKind::Sleepy → sleepy`（困倦）、`Wilted → wilted`（萎靡）、`Panic → panic`（预测慌张）用于角色弹出；`Error → error`、`Recovered → recovered` 状态资源保留用于状态区分，但错误/恢复只在摘要、明细及可选文字提醒 中体现，不弹角色（恢复需新有效读数确认）；`idle` 为默认/回退资源。状态变化保留同一角色的轮廓、服装与道具。
-- 透明窗口：`character_window.rs` 使用 `WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE` + `UpdateLayeredWindow` 预乘 Alpha；不抢焦点、不占任务栏按钮，每次播放按所选屏幕工作区和窗口 DPI 计算位置，可在提醒设置中拖动定位，单击打开对应账号明细，右键忽略本次/静音一小时/偏好设置。
+- 状态映射：`EventKind::Sleepy → sleepy`（困倦）、`Wilted → wilted`（萎靡）、`Panic → panic`（预测慌张）用于角色弹出；`Error → error`、`Recovered → recovered` 状态资源保留用于状态区分，但错误/恢复只在摘要、明细及可选 Toast 中体现，不弹角色（恢复需新有效读数确认）；`idle` 为默认/回退资源。状态变化保留同一角色的轮廓、服装与道具。
+- 透明窗口：`character_window.rs` 使用 `WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE` + `UpdateLayeredWindow` 预乘 Alpha；不抢焦点、不占任务栏按钮，每次播放重新计算工作区右下角位置，禁止拖动，单击打开对应账号明细，右键忽略本次/静音一小时/角色与皮肤设置。
 - 播放与资源：按实际经过时间推进 200 个 25 ms 时间步，共 5 秒，淡入后按状态切换姿势并淡出，播放结束 `KillTimer`、完全隐藏窗口并释放 DIB/DC/位图，不保留静帧或待机循环。旧配置中的 `character_resident` 字段仅兼容读取并规范为 `false`，设置窗口与 CLI 已移除常驻入口，不能使角色常驻。托盘退出会销毁窗口并释放资源。
 - 损坏回退：素材解码校验魔数、版本、尺寸、帧数、长度与预乘 Alpha；损坏时先回退该服务 `idle`，全部损坏时回退程序化 64×64 占位，不崩溃、不中断监控。
 - 平台边界：OpenRouter 聚合平台显示 `OpenRouter（平台）` 并使用平台路线箭头占位，不冒充单一模型；Codex 对应 GPT 娘，Cursor 对应 Grok 娘。旧版占位素材仅记录实现历史。
@@ -44,7 +44,7 @@ v0.0.12 接通**角色加载、按服务独立绑定、状态动画、逐像素�
 
 试映使用 OpenAI ImageGen 按用户提供的设定参考生成的非官方 Q 版样稿。DeepSeek、Claude、Kimi 分别保留鲸尾女仆、橙发花饰与书、月牙和长笛。Codex 的 ChatGPT 银白龙形象已确认映射。Cursor 青发试映稿不作为默认形象，后续采用 Grok 娘。Copilot、GLM、Cursor、SiliconFlow、OpenRouter 为补充设计，后两家平台的形象只代表平台。用户提及的 zipzippipe 为创作线索，未核实各图作者、授权和署名要求。参考图与本地试映文件均不纳入仓库、安装包或仓库的 Apache-2.0 许可声明。
 
-同一批多个账号预警时只播放一个角色，依次优先展示已紧急或耗尽、预测紧急、普通警告。同级取第一条。其余仍有效的事件在动画结束后合并为一条应用内文字提醒。播放中进入全屏或系统禁止通知状态时立即隐藏。
+同一批多个账号预警时只播放一个角色，依次优先展示已紧急或耗尽、预测紧急、普通警告。同级取第一条。系统通知仍逐条提交。播放中进入全屏或系统禁止通知状态时立即隐藏。
 
 九个服务各有三套独立的本地试映动画。程序优先读取可执行文件同目录的 `alert-art/<服务目录名>-<动作>.mchi`，每个文件为 6,912,016 字节。旧版困倦动作兼容 16 帧。资源缺失或校验失败时回退到三姿势图集，再回退到内置素材。
 

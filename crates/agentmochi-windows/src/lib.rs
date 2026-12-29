@@ -92,6 +92,7 @@ impl std::error::Error for TrayError {}
 use agentmochi_core::{
     alerts::EventKind,
     model::{Account, Provider},
+    risk::RiskLevel,
     settings::{Language, Settings, SettingsForm},
     summary::{Preferences, Summary},
 };
@@ -178,12 +179,42 @@ pub struct UiEvent {
     pub account_id: u64,
     pub provider: Provider,
     pub kind: EventKind,
+    pub level: RiskLevel,
     pub title: String,
     pub body: String,
     pub language: Language,
 }
 
 impl UiEvent {
+    /// Authentication failures and transient errors share a visual, not a severity.
+    #[cfg(windows)]
+    fn priority(&self) -> (RiskLevel, u8) {
+        let order = match self.kind {
+            EventKind::Wilted => 3,
+            EventKind::Panic => 2,
+            EventKind::Sleepy => 1,
+            EventKind::Error | EventKind::Recovered => 0,
+        };
+        (self.level, order)
+    }
+
+    #[cfg(all(test, windows))]
+    fn sample(account_id: u64, kind: EventKind) -> Self {
+        Self {
+            provider: Provider::Deepseek,
+            account_id,
+            kind,
+            level: match kind {
+                EventKind::Wilted | EventKind::Panic => RiskLevel::Emergency,
+                EventKind::Sleepy | EventKind::Error => RiskLevel::Warning,
+                EventKind::Recovered => RiskLevel::Normal,
+            },
+            title: "AgentMochi · DeepSeek · Demo".into(),
+            body: String::new(),
+            language: Language::ZhCn,
+        }
+    }
+
     pub fn redact(&mut self, service: &str, language: Language) {
         self.title = service.into();
         self.language = language;
@@ -196,7 +227,7 @@ impl UiEvent {
 }
 
 /// 只有额度首次进入预警或风险升级（含预测慌张）才弹 精灵；
-/// 恢复与查询异常只更新摘要/明细（并可走独立 Toast 渠道），不弹角色。
+/// 恢复与查询异常只更新摘要/明细（并可走应用内文字渠道），不弹角色。
 pub fn event_shows_character(kind: EventKind) -> bool {
     matches!(
         kind,

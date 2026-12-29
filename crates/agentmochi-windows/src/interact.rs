@@ -28,11 +28,18 @@ pub enum SpriteSource {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SpriteCue {
+    pub source: SpriteSource,
+    pub kind: agentmochi_core::alerts::EventKind,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Preview {
     pub position: AlertPosition,
     pub language: Language,
     /// No skin means a text-only sample with no account attached.
-    pub skin: Option<(SpriteSource, agentmochi_core::alerts::EventKind, String)>,
+    pub skin: Option<SpriteCue>,
 }
 
 /// 覆盖窗和明细窗推给托盘运行时的请求；由托盘消息循环处理，不在窗口过程里借用服务。

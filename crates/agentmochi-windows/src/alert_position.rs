@@ -72,17 +72,26 @@ pub(crate) fn work_area(position: AlertPosition) -> Option<Rect> {
     select(&displays(), position.display, popup_work_area)
 }
 
-/// Distribute only the free space after accounting for the actual window size.
-/// The same anchor therefore works for a tall sprite and a wide text notice.
-pub(crate) fn bounds(
+/// Fit the rendered surface, not just its origin. If even the minimum legible
+/// scale cannot fit, fail closed rather than painting over a neighbouring screen.
+pub(crate) fn placement(
     work: Rect,
     position: AlertPosition,
-    width: i32,
-    height: i32,
-    dpi: u32,
-) -> Rect {
+    size_dip: (i32, i32),
+    monitor_dpi: u32,
+) -> Option<(Rect, u32)> {
+    let (w, h) = size_dip;
+    let limit = |available: i32, dip: i32| available.saturating_mul(96) / dip;
+    let dpi = (monitor_dpi as i32)
+        .min(limit(work.width(), w))
+        .min(limit(work.height(), h));
+    if dpi < 72 {
+        return None;
+    }
+    let dpi = dpi as u32;
+    let (width, height) = (scale(w, dpi), scale(h, dpi));
     let axis = |start: i32, span: i32, size: i32, value: u16| {
-        let room = (span - size).max(0);
+        let room = span - size;
         let margin = scale(20, dpi).min(room / 2);
         let end = i64::from(AlertPosition::END);
         let fraction = i64::from(room - 2 * margin) * i64::from(value.min(AlertPosition::END));
@@ -90,7 +99,7 @@ pub(crate) fn bounds(
     };
     let x = axis(work.left, work.width(), width, position.x);
     let y = axis(work.top, work.height(), height, position.y);
-    Rect::new(x, y, x + width, y + height)
+    Some((Rect::new(x, y, x + width, y + height), dpi))
 }
 
 #[cfg(test)]
@@ -119,11 +128,37 @@ mod tests {
     }
 
     #[test]
+    fn high_dpi_cards_and_sprites_shrink_on_small_workspaces() {
+        for (work, dip) in [
+            (Rect::new(-640, 0, 0, 480), (352, 96)),
+            (Rect::new(80, -320, 720, 0), (230, 226)),
+        ] {
+            let (r, dpi) = placement(work, AlertPosition::default(), dip, 192).unwrap();
+            assert!(dpi < 192);
+            assert_eq!(
+                (r.width(), r.height()),
+                (scale(dip.0, dpi), scale(dip.1, dpi))
+            );
+            assert!(work.contains(r));
+        }
+        assert!(
+            placement(
+                Rect::new(0, 0, 4, 4),
+                AlertPosition::default(),
+                (352, 96),
+                192
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn corners_center_and_small_workspaces_use_visible_bounds() {
         let work = Rect::new(-1920, -300, 0, 740);
         for dpi in [96, 120, 144, 192] {
             let (w, h) = (scale(230, dpi), scale(226, dpi));
-            let end = bounds(work, AlertPosition::default(), w, h, dpi);
+            let bounds = |area, pos| placement(area, pos, (230, 226), dpi).unwrap().0;
+            let end = bounds(work, AlertPosition::default());
             assert_eq!(end.right, work.right - scale(20, dpi));
             assert_eq!(end.bottom, work.bottom - scale(20, dpi));
             let mut pos = AlertPosition {
@@ -131,16 +166,16 @@ mod tests {
                 x: 0,
                 y: 0,
             };
-            let first = bounds(work, pos, w, h, dpi);
+            let first = bounds(work, pos);
             assert_eq!(first.left, work.left + scale(20, dpi));
             assert_eq!(first.top, work.top + scale(20, dpi));
             pos.x = 500;
             pos.y = 500;
-            let middle = bounds(work, pos, w, h, dpi);
+            let middle = bounds(work, pos);
             assert!((middle.left + middle.right - work.left - work.right).abs() <= 1);
             assert!((middle.top + middle.bottom - work.top - work.bottom).abs() <= 1);
             let tight = Rect::new(0, 0, w + 6, h);
-            assert_eq!(bounds(tight, pos, w, h, dpi), Rect::new(3, 0, w + 3, h));
+            assert_eq!(bounds(tight, pos), Rect::new(3, 0, w + 3, h));
         }
     }
 }

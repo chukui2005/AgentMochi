@@ -256,7 +256,7 @@ impl Overlay {
         // relinquished the taskbar (e.g. a shell overlay or a borderless app).
         // Only pause when the shell itself has also gone behind that window.
         let style = unsafe { GetWindowLongW(host.shell, GWL_EXSTYLE) } as u32;
-        if style & WS_EX_TOPMOST == 0 && fullscreen_foreground(host.screen) {
+        if style & WS_EX_TOPMOST == 0 && fullscreen_foreground(Some(host.screen)) {
             return self.pause_covered(host);
         }
         self.refresh_at(host, panel, page, request, reserve)

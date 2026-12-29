@@ -441,6 +441,7 @@ mod privacy_tests {
             account_id: 12,
             provider: Provider::Codex,
             kind: agentmochi_core::alerts::EventKind::Panic,
+            level: agentmochi_core::risk::RiskLevel::Emergency,
             title: "Synthetic".into(),
             body: "USD 37.51".into(),
             language: Language::EnUs,

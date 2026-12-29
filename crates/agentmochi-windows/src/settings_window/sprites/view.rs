@@ -403,7 +403,7 @@ impl Form {
             group(u, |u| {
                 // The top 46 px belong to the Win32 title bar. Keep both
                 // actions inside the row, clear of the switch hit target.
-                let slot = toggle_row(u, labels.character, enabled);
+                let slot = toggle(u, labels.character, enabled);
                 let mut tools = u.new_child(
                     UiBuilder::new()
                         .max_rect(slot)

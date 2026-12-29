@@ -692,7 +692,7 @@ fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
             alerts::enabled(&panel, e)
         });
     }
-    if quiet || !settings.alerts.toast_enabled {
+    if quiet || entered_privacy || !settings.alerts.toast_enabled {
         runtime.notices.take();
     }
     if !quiet && (!ui_events.is_empty() || !runtime.notices.borrow().is_empty()) {
@@ -726,27 +726,22 @@ fn handle_ui_events(
     }
     events.retain(|e| alerts::enabled(panel, e));
     notices.retain_enabled(panel);
+    let active = runtime.character.borrow().clone();
     notices.route(
         settings,
         events,
         std::time::Instant::now(),
-        |event| {
-            let window = runtime.character.borrow().clone();
-            if let Some(window) = window {
-                window.dismiss_account(event.provider, event.account_id);
-            }
-        },
+        |event| active.as_ref().is_some_and(|w| w.reconcile_event(event)),
         |event| ensure_character(runtime).is_some_and(|w| w.play(event, settings.alerts.position)),
     );
+    let window = runtime.character.borrow().clone();
+    if let Some(at) = window.as_ref().and_then(|w| w.take_suppression()) {
+        notices.discard_through(at);
+    }
     if notices.is_empty() || runtime.destroyed.get() {
         return;
     }
-    if runtime
-        .character
-        .borrow()
-        .as_ref()
-        .is_some_and(|w| w.active_alert())
-    {
+    if window.is_some_and(|w| w.active_alert()) {
         runtime.notices.replace(notices);
         return;
     }

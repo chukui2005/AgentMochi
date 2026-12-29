@@ -28,6 +28,11 @@ impl Notices {
             .retain(|(_, e)| (e.provider, e.account_id) != (provider, id));
     }
 
+    /// A short full-screen session can start and end between two tray polls.
+    pub fn discard_through(&mut self, at: Instant) {
+        self.0.retain(|(created, _)| *created > at);
+    }
+
     pub fn retain_enabled(&mut self, panel: &Panel) {
         self.0.retain(|(_, e)| enabled(panel, e));
     }
@@ -37,7 +42,7 @@ impl Notices {
         settings: &Settings,
         events: Vec<UiEvent>,
         now: Instant,
-        mut dismiss: impl FnMut(&UiEvent),
+        mut already_shown: impl FnMut(&UiEvent) -> bool,
         mut play: impl FnMut(UiEvent) -> bool,
     ) {
         let redact = |event: &mut UiEvent| {
@@ -66,13 +71,12 @@ impl Notices {
             }
             self.dismiss(event.provider, event.account_id);
             redact(&mut event);
-            if !crate::event_shows_character(event.kind) {
-                dismiss(&event);
-            } else if settings.alerts.character_enabled
-                && selected.is_none_or(|i| {
-                    character_window::alert_priority(event.kind)
-                        > character_window::alert_priority(next[i].kind)
-                })
+            if already_shown(&event) {
+                continue;
+            }
+            if settings.alerts.character_enabled
+                && crate::event_shows_character(event.kind)
+                && selected.is_none_or(|i| event.priority() > next[i].priority())
             {
                 selected = Some(next.len());
             }
@@ -93,9 +97,7 @@ impl Notices {
     /// Present one account and indicate how many other accounts also changed.
     pub fn batch(self) -> Option<(UiEvent, usize)> {
         let more = self.0.len().saturating_sub(1);
-        let event = self
-            .into_events()
-            .max_by_key(|e| character_window::alert_priority(e.kind))?;
+        let event = self.into_events().max_by_key(UiEvent::priority)?;
         Some((event, more))
     }
 
@@ -109,17 +111,14 @@ mod tests {
     use super::*;
     use agentmochi_core::{
         alerts::EventKind::{self, *},
-        settings::Language,
+        risk::RiskLevel,
     };
 
     fn item(account_id: u64, kind: EventKind) -> UiEvent {
         UiEvent {
-            provider: Provider::Deepseek,
-            account_id,
-            kind,
             title: "private alias".into(),
             body: "private amount".into(),
-            language: Language::ZhCn,
+            ..UiEvent::sample(account_id, kind)
         }
     }
 
@@ -138,10 +137,48 @@ mod tests {
                 item(3, Panic),
             ],
             Instant::now(),
-            |_| {},
+            |_| false,
             |_| panic!(),
         );
         assert_eq!(queue.batch(), Some((item(2, Wilted), 2)));
+    }
+
+    #[test]
+    fn failed_sign_in_outranks_a_regular_warning_but_a_network_error_does_not() {
+        let mut settings = Settings::default();
+        settings.alerts.character_enabled = false;
+        for (level, winner) in [(RiskLevel::Emergency, 1), (RiskLevel::Warning, 2)] {
+            let mut queue = Notices::default();
+            let mut error = item(1, Error);
+            error.level = level;
+            queue.route(
+                &settings,
+                vec![error, item(2, Sleepy)],
+                Instant::now(),
+                |_| false,
+                |_| panic!(),
+            );
+            let (selected, more) = queue.batch().unwrap();
+            assert_eq!((selected.account_id, more), (winner, 1));
+        }
+    }
+
+    #[test]
+    fn brief_suppression_drops_the_queue_but_keeps_newer_alerts() {
+        let mut queue = Notices::default();
+        let now = Instant::now();
+        let settings = Settings::default();
+        for (id, delay) in [(1, 0), (2, 400)] {
+            queue.route(
+                &settings,
+                vec![item(id, Error)],
+                now + Duration::from_millis(delay),
+                |_| false,
+                |_| panic!(),
+            );
+        }
+        queue.discard_through(now + Duration::from_millis(200));
+        assert_eq!(queue.batch(), Some((item(2, Error), 0)));
     }
 
     #[test]
@@ -155,7 +192,7 @@ mod tests {
                 &s,
                 vec![item(1, kind)],
                 now,
-                |_| panic!(),
+                |_| false,
                 |e| {
                     plays += 1;
                     assert_eq!(e.kind, kind);
@@ -172,17 +209,17 @@ mod tests {
                 |_| panic!(),
             );
             assert!(notices.is_empty());
-            notices.route(&s, vec![item(1, kind)], now, |_| panic!(), |_| false);
+            notices.route(&s, vec![item(1, kind)], now, |_| false, |_| false);
             assert_eq!(notices.into_events().collect::<Vec<_>>(), [item(1, kind)]);
 
             let mut notices = Notices::default();
             s.alerts.character_enabled = false;
-            notices.route(&s, vec![item(1, kind)], now, |_| panic!(), |_| panic!());
+            notices.route(&s, vec![item(1, kind)], now, |_| false, |_| panic!());
             assert_eq!(notices.into_events().count(), 1);
             s.alerts.character_enabled = true;
             s.alerts.toast_enabled = false;
             let mut notices = Notices::default();
-            notices.route(&s, vec![item(1, kind)], now, |_| panic!(), |_| false);
+            notices.route(&s, vec![item(1, kind)], now, |_| false, |_| false);
             assert!(notices.is_empty());
         }
     }
@@ -195,7 +232,6 @@ mod tests {
         };
         let now = Instant::now();
         let mut notices = Notices::default();
-        let mut dismissed = vec![];
         notices.route(
             &s,
             vec![
@@ -207,14 +243,13 @@ mod tests {
                 item(5, Recovered),
             ],
             now,
-            |e| dismissed.push(e.account_id),
+            |_| false,
             |e| {
                 assert_eq!((e.account_id, e.kind), (2, Wilted));
                 assert!(!e.title.contains("private") && !e.body.contains("private"));
                 true
             },
         );
-        assert_eq!(dismissed, [4, 5]);
         let waiting: Vec<_> = notices.into_events().collect();
         assert!(
             waiting
@@ -241,7 +276,7 @@ mod tests {
                 item(4, Error),
             ],
             now,
-            |_| {},
+            |_| false,
             |_| true,
         );
         notices.dismiss(Provider::Deepseek, 2);
@@ -250,7 +285,7 @@ mod tests {
             &s,
             vec![item(1, Recovered)],
             now + Duration::from_secs(2),
-            |e| assert_eq!(e.account_id, 1),
+            |_| false,
             |_| panic!(),
         );
         assert_eq!(notices.0.len(), 2);

@@ -1377,6 +1377,7 @@ pub fn ui_event_for(
         account_id: event.account_id,
         provider: event.provider,
         kind: event.kind,
+        level: event.level,
         title: truncate_chars(
             &format!("{} · {alias}", provider_display(event.provider)),
             62,

@@ -146,12 +146,8 @@ pub fn primary(ui: &mut Ui, text: &str) -> Response {
     }
     response
 }
-pub fn toggle(ui: &mut Ui, text: &str, value: &mut bool) {
-    toggle_row(ui, text, value);
-}
-
 /// Return the gap between the measured label and the actual switch for related actions.
-pub fn toggle_row(ui: &mut Ui, text: &str, value: &mut bool) -> Rect {
+pub fn toggle(ui: &mut Ui, text: &str, value: &mut bool) -> Rect {
     let (id, r) = ui.allocate_space(vec2(ui.available_width(), ROW));
     let track = Rect::from_center_size(r.right_center() - vec2(19., 0.), vec2(38., 20.));
     let mut res = ui.interact(track, id, Sense::click());

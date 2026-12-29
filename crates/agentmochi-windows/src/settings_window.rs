@@ -504,7 +504,11 @@ impl SettingsWindow {
         } else {
             "预览"
         };
-        let skin = skin.map(|(source, kind, name)| (source, kind, format!("{label} · {name}")));
+        let skin = skin.map(|(source, kind, name)| crate::interact::SpriteCue {
+            source,
+            kind,
+            title: format!("{label} · {name}"),
+        });
         self.send(Request::Preview(crate::interact::Preview {
             position,
             language,
