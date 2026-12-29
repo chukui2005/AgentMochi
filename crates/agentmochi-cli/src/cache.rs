@@ -385,7 +385,8 @@ pub(crate) fn freshness_seconds(refresh_seconds: u32) -> i64 {
     i64::from(refresh_seconds) * 2
 }
 
-/// 超过两个刷新周期未成功更新即标记过期。
+/// 仅在采样时刻至两个刷新周期后（含边界）视为新鲜；时钟回拨不应让未来样本保持新鲜。
 pub fn is_stale(last_success_unix: i64, refresh_seconds: u32, now_unix: i64) -> bool {
-    now_unix > last_success_unix.saturating_add(freshness_seconds(refresh_seconds))
+    !(last_success_unix..=last_success_unix.saturating_add(freshness_seconds(refresh_seconds)))
+        .contains(&now_unix)
 }

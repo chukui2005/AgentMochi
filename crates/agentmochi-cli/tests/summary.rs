@@ -363,6 +363,54 @@ fn snapshot_states_cover_unknown_error_stale_and_auth_failure() {
 }
 
 #[test]
+fn future_observations_are_stale_in_status_and_summary_until_the_clock_catches_up() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, root) = store_with(
+        tmp.path(),
+        vec![
+            account(1, Provider::ClaudeCode, "Claude", true),
+            account(2, Provider::Deepseek, "DeepSeek", true),
+        ],
+    );
+    write_claude_sample(
+        &root,
+        1,
+        1_000,
+        r#"{"limit_id":"five_hour","duration_minutes":300,"reset_at_unix":9000,"used_percent":"22"}"#,
+    );
+    write_snapshot(
+        &root,
+        Provider::Deepseek,
+        2,
+        "ok",
+        Some(1_000),
+        r#"{"kind":"balance","currency":"CNY","available":"25"}"#,
+    );
+
+    // Roll back one second, catch up, then cross the ordinary two-cycle deadline.
+    for (now, stale) in [(999, true), (1_000, false), (1_360, false), (1_361, true)] {
+        let report = agentmochi_cli::status::run_status(&root, &store, &|| now).unwrap();
+        assert_eq!(report.accounts.len(), 2);
+        for account in &report.accounts {
+            assert_eq!(account.stale, stale);
+            assert_eq!(account.last_success_unix, Some(1_000));
+            let expired = account.provider == Provider::ClaudeCode && stale;
+            assert_eq!(account.status, if expired { "expired" } else { "ok" });
+        }
+        let summary = summary::build_summary_with_settings(
+            &root,
+            now,
+            &Preferences::default(),
+            &Default::default(),
+        );
+        assert_eq!(summary.cells.len(), 2);
+        for cell in summary.cells {
+            assert_eq!(cell.text.ends_with('?'), stale);
+        }
+    }
+}
+
+#[test]
 fn claude_sample_uses_tightest_fresh_window_and_skips_expired() {
     let now = 10_000i64;
     let single = |sample: Option<&str>| {

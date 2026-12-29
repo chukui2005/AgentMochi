@@ -262,7 +262,6 @@ pub fn read_claude_quota(
     }
     let sample = load_claude_sample(root, account_id);
     let refresh_seconds = config.refresh_seconds;
-    let stale_after = i64::from(refresh_seconds).saturating_mul(2);
     let mut details = Vec::new();
     for (limit_id, duration) in [
         (CLAUDE_FIVE_HOUR_LIMIT_ID, CLAUDE_FIVE_HOUR_MINUTES),
@@ -291,8 +290,8 @@ pub fn read_claude_quota(
         None => ("waiting", false, None, None),
         Some(sample) => {
             let observed = sample.observed_at_unix;
-            let expires = observed.saturating_add(stale_after);
-            let stale_cycle = now_unix > expires;
+            let expires = observed.saturating_add(crate::cache::freshness_seconds(refresh_seconds));
+            let stale_cycle = crate::cache::is_stale(observed, refresh_seconds, now_unix);
             let reset_passed = details
                 .iter()
                 .any(|detail| detail.window.used_percent.is_some() && detail.expired == Some(true));
