@@ -42,6 +42,8 @@ pub const MAX_RETENTION_DAYS: u32 = 3650;
 pub const MAX_QUERY_LIMIT: usize = 500;
 /// 批量返回的区间回放上限。预测改用有界流式读取，不能在日中截断。
 pub const MAX_RANGE_SAMPLES: usize = 12_000;
+/// 单账号近期额度估算的原始指标字节预算。不影响趋势读数的上限。
+pub const MAX_QUOTA_BYTES: usize = 4 * 1024 * 1024;
 /// 单条指标 JSON 的最大字节数。
 pub const MAX_METRICS_BYTES: usize = 64 * 1024;
 /// 单条样本允许的最大指标数量。
@@ -349,20 +351,29 @@ impl HistoryReader {
         now_unix: i64,
     ) -> Result<Vec<Sample>, HistoryError> {
         Ok(self
-            .latest_sample_batch(provider, account_id, limit, now_unix)?
+            .latest_sample_batch(provider, account_id, limit, now_unix, None)?
             .samples)
     }
 
-    /// As for `latest_samples`, also reporting the most recent invalid row.
+    /// Keep the same chart rows, optionally including corrections back to
+    /// `since` in this one cursor. Report any invalid or incomplete interval
+    /// so it cannot silently be used for an estimate.
     pub fn latest_sample_batch(
         &mut self,
         provider: Provider,
         account_id: u64,
         limit: usize,
         now_unix: i64,
+        since: Option<i64>,
     ) -> Result<SampleBatch, HistoryError> {
         validate_account(account_id)?;
         validate_time(now_unix)?;
+        if let Some(start) = since {
+            validate_time(start)?;
+            if start > now_unix {
+                return Err(HistoryError::Invalid);
+            }
+        }
         if limit == 0 {
             return Ok(SampleBatch::default());
         }
@@ -390,14 +401,29 @@ impl HistoryReader {
             .query(params![key, account, cutoff, now_unix])
             .map_err(map_sqlite_error)?;
         let mut batch = SampleBatch::default();
-        while batch.samples.len() < limit {
-            let Some(row) = rows.next().map_err(map_sqlite_error)? else {
+        let mut bytes = 0usize;
+        while let Some(row) = rows.next().map_err(map_sqlite_error)? {
+            let extra = batch.samples.len() >= limit;
+            if let Some(start) = since
+                && extra
+                && row.get::<_, i64>(2).is_ok_and(|t| t < start)
+            {
                 break;
-            };
+            }
             if let Some(sample) = read_sample(row, provider, account_id) {
+                bytes = bytes.saturating_add(sample.metrics_json.len());
+                if extra && (bytes > MAX_QUOTA_BYTES || batch.samples.len() >= MAX_RANGE_SAMPLES) {
+                    batch.newest_invalid_unix = Some(sample.sampled_unix);
+                    break;
+                }
                 batch.samples.push(sample);
             } else if batch.newest_invalid_unix.is_none() {
                 batch.newest_invalid_unix = Some(row.get(2).unwrap_or(now_unix));
+            }
+            if batch.samples.len() >= limit
+                && (since.is_none() || batch.newest_invalid_unix.is_some())
+            {
+                break;
             }
         }
         Ok(batch)
@@ -1079,7 +1105,9 @@ mod reader_tests {
             )
             .unwrap();
         let mut db = store.reader().unwrap();
-        let batch = db.latest_sample_batch(Provider::Kimi, 1, 168, 5).unwrap();
+        let batch = db
+            .latest_sample_batch(Provider::Kimi, 1, 168, 5, None)
+            .unwrap();
         assert_eq!(batch.newest_invalid_unix, Some(4));
         assert_eq!(
             batch
@@ -1094,12 +1122,54 @@ mod reader_tests {
             batch.samples
         );
         assert!(
-            db.latest_sample_batch(Provider::Kimi, 1, 1, 5)
+            db.latest_sample_batch(Provider::Kimi, 1, 1, 5, None)
                 .unwrap()
                 .newest_invalid_unix
                 .is_none()
         );
     }
+    #[test]
+    fn one_read_can_span_a_dense_window_without_changing_the_normal_query_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = HistoryStore::new(tmp.path());
+        store.record_sample(Provider::Kimi, 1, 1, SAMPLE).unwrap();
+        let mut db = store.open_write().unwrap();
+        let tx = db.transaction().unwrap();
+        {
+            let mut insert=tx.prepare("INSERT INTO samples(provider,account_id,sampled_unix,metrics_json) VALUES(?1,?2,?3,?4)").unwrap();
+            let key = provider_key(Provider::Kimi);
+            for t in 2..=1850 {
+                insert.execute(params![key, "1", t, SAMPLE]).unwrap();
+            }
+            let large = SAMPLE.to_owned() + &" ".repeat(MAX_METRICS_BYTES - SAMPLE.len());
+            for t in 1..=80 {
+                insert.execute(params![key, "2", t, large]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        drop(db);
+        let mut reader = store.reader().unwrap();
+        let all = reader
+            .latest_sample_batch(Provider::Kimi, 1, 168, 1850, Some(50))
+            .unwrap();
+        assert_eq!(all.samples.len(), 1801);
+        assert_eq!(all.samples.last().unwrap().sampled_unix, 50);
+        assert!(all.newest_invalid_unix.is_none());
+        assert_eq!(
+            reader.latest_samples(Provider::Kimi, 1, 168, 1850).unwrap(),
+            all.samples[..168]
+        );
+        let capped = reader
+            .latest_sample_batch(Provider::Kimi, 2, 3, 80, Some(1))
+            .unwrap();
+        assert!(capped.newest_invalid_unix.is_some());
+        assert_eq!(capped.samples.len(), MAX_QUOTA_BYTES / MAX_METRICS_BYTES);
+        assert_eq!(
+            &capped.samples[..3],
+            reader.latest_samples(Provider::Kimi, 2, 3, 80).unwrap()
+        );
+    }
+
     #[test]
     fn one_handle_keeps_query_boundaries_limits_and_writer_access() {
         let tmp = tempfile::tempdir().unwrap();

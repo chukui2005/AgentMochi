@@ -7,9 +7,7 @@ use crate::{
     summary::{DeepseekBalance, LocalData, deepseek_issue, local_accounts},
 };
 use agentmochi_adapters::{BalanceMetric, Decimal};
-use agentmochi_core::{
-    config::ConfigStore, forecast::QUOTA_WINDOW_SECONDS, model::Provider, summary::DataState,
-};
+use agentmochi_core::{config::ConfigStore, model::Provider, summary::DataState};
 use agentmochi_ui::{Board, Entry, Series};
 use std::path::Path;
 
@@ -182,17 +180,24 @@ pub fn load(root: &Path, urgent: &[agentmochi_core::model::Account]) -> Board {
     for local in locals {
         let issue = deepseek_issue(&local);
         let a = local.account;
-        let history = reader
-            .as_mut()
-            .and_then(|db| db.latest_sample_batch(a.provider, a.id, 168, now).ok());
+        const CHART_ROWS: usize = 168;
+        let since = if local.observation.state == DataState::Ok
+            && local.session_expires.is_none()
+            && matches!(a.provider, Provider::Codex | Provider::ClaudeCode)
+        {
+            crate::risk::forecast_start(&local.data, a.provider, now)
+        } else {
+            None
+        };
+        let history = reader.as_mut().and_then(|db| {
+            db.latest_sample_batch(a.provider, a.id, CHART_ROWS, now, since)
+                .ok()
+        });
         let history_error = history.is_none();
         let (history, invalid) =
             records::validated_samples(a.provider, history.unwrap_or_default());
-        let start = now.saturating_sub(QUOTA_WINDOW_SECONDS);
-        let intact = invalid.is_none_or(|t| t < start);
-        let recent = if intact
-            && local.observation.state == DataState::Ok
-            && local.session_expires.is_none()
+        let recent = if let Some(start) = since
+            && invalid.is_none_or(|t| t < start)
         {
             let count = history.partition_point(|s| s.sampled_unix >= start);
             recent::Recent::new(
@@ -262,7 +267,7 @@ pub fn load(root: &Path, urgent: &[agentmochi_core::model::Account]) -> Board {
                 .collect(),
             LocalData::None => vec![],
         };
-        for sample in history {
+        for sample in history.into_iter().take(CHART_ROWS) {
             for m in &sample.metrics {
                 append(&mut series, metric(m), sample.sampled_unix);
             }

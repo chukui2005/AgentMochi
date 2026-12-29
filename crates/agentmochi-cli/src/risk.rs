@@ -18,7 +18,7 @@ use agentmochi_core::{
         QUOTA_WINDOW_SECONDS, QuotaEstimate, QuotaForecast, QuotaPoint, forecast_balance,
         forecast_quota,
     },
-    history::{HistoryError, HistoryOptions, HistoryReader, HistoryStore},
+    history::{HistoryError, HistoryOptions, HistoryReader, HistoryStore, MAX_QUOTA_BYTES},
     model::{Account, Provider},
     risk::{
         AccountRiskInput, MetricRiskInput, PredictionInput, RiskAssessment, RiskLevel, RiskReason,
@@ -171,7 +171,7 @@ impl BalanceSeries {
     }
 }
 
-fn forecast_start(data: &LocalData, provider: Provider, now: i64) -> Option<i64> {
+pub(crate) fn forecast_start(data: &LocalData, provider: Provider, now: i64) -> Option<i64> {
     let quota_start = now.saturating_sub(QUOTA_WINDOW_SECONDS).max(0);
     match data {
         LocalData::None => None,
@@ -239,7 +239,6 @@ fn history_points(
     let quota_start = now_unix.saturating_sub(QUOTA_WINDOW_SECONDS);
     // 一秒一次、多窗口的正常读数也应容纳；异常大记录不保留残缺序列。
     let mut quota_bytes = 0_usize;
-    const MAX_QUOTA_BYTES: usize = 4 * 1024 * 1024;
     reader.visit_forecast_samples(provider, local.account.id, since, now_unix, |sample| {
         if quota_bytes > MAX_QUOTA_BYTES {
             return;

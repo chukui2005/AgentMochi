@@ -73,7 +73,7 @@ pub enum QuotaForecast {
 pub fn forecast_quota(points: &[QuotaPoint], now_unix: i64, max_gap_seconds: i64) -> QuotaForecast {
     match quota_window(points, now_unix, max_gap_seconds) {
         Err(reason) => QuotaForecast::Unavailable(reason),
-        Ok(window) => quota_range(&window),
+        Ok(window) => forecast_from_window(&window),
     }
 }
 
@@ -85,7 +85,7 @@ pub fn rolling_quota(
     max_gap_seconds: i64,
 ) -> impl Iterator<Item = QuotaEstimate> + '_ {
     let window = quota_window(points, now_unix, max_gap_seconds).unwrap_or_default();
-    (0..window.len()).map_while(move |start| match quota_range(&window[start..]) {
+    (0..window.len()).map_while(move |start| match forecast_from_window(&window[start..]) {
         QuotaForecast::Estimate(estimate) => Some(estimate),
         QuotaForecast::Unavailable(_) => None,
     })
@@ -126,7 +126,7 @@ fn quota_window(
     Ok(window)
 }
 
-fn quota_range(run: &[&QuotaPoint]) -> QuotaForecast {
+fn forecast_from_window(run: &[&QuotaPoint]) -> QuotaForecast {
     if run.len() < MIN_QUOTA_SAMPLES {
         return QuotaForecast::Unavailable(ForecastBlocker::NotEnoughSamples);
     }

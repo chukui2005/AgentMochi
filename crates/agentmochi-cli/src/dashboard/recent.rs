@@ -262,6 +262,19 @@ mod tests {
     }
 
     #[test]
+    fn a_dense_quota_window_keeps_enough_history_for_an_estimate() {
+        let rows: Vec<_> = (0..=QUOTA_WINDOW_SECONDS)
+            .map(|i| point(NOW - i, 24 + (i / 60) as u32, END))
+            .collect();
+        let rates = Recent::new(&rows, Provider::Codex, Some(NOW), NOW, 1)
+            .unwrap()
+            .estimate(&rows[0].metrics[0])
+            .unwrap();
+        assert_eq!(rates[0].points_per_hour, "60");
+        assert_eq!(rates.last().unwrap().valid_through, NOW + 2);
+    }
+
+    #[test]
     fn advances_the_half_hour_window_and_limits_estimates_to_two_refreshes() {
         let rows: Vec<_> = (0..=6)
             .map(|i| point(NOW - i * 300, 24 + i as u32 + u32::from(i == 6), END))
