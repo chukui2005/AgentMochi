@@ -1280,11 +1280,6 @@ pub fn suppression_for(
     }
 }
 
-fn event_title(_language: Language, provider: Provider, alias: &str) -> String {
-    let service = provider_display(provider);
-    format!("AgentMochi · {service} · {alias}")
-}
-
 pub fn provider_display(provider: Provider) -> &'static str {
     match provider {
         Provider::ClaudeCode => "Claude Code",
@@ -1308,142 +1303,67 @@ fn truncate_chars(text: &str, max: usize) -> String {
     out
 }
 
-fn event_body(
-    language: Language,
-    event: &AlertEvent,
-    view: &AccountRiskView,
-    alias: &str,
-) -> String {
-    let title = localized(
-        language,
-        &format!("账号：{alias}（{}）", provider_display(view.provider)),
-        &format!("Account: {alias} ({})", provider_display(view.provider)),
-    );
-    match event.kind {
-        EventKind::Recovered => {
-            let mut text = localized(
-                language,
-                &format!("{title} 新的有效读数已恢复正常。"),
-                &format!("{title} recovered to normal with a new valid reading."),
-            );
-            if let Some(metric) = view
-                .assessment
-                .primary_index
-                .and_then(|index| view.metrics.get(index))
-            {
-                text.push_str(&localized(
-                    language,
-                    &format!(
-                        "当前 {}：{}",
-                        metric.label(language),
-                        raw_value_text(language, &metric.value)
-                    ),
-                    &format!(
-                        " Current {}: {}",
-                        metric.label(language),
-                        raw_value_text(language, &metric.value)
-                    ),
-                ));
-            }
-            truncate_chars(&text, 250)
-        }
-        EventKind::Error => {
-            let zh = if matches!(
+/// Keep the value visible even if the account name or a custom metric label
+/// is long. Status lives in the card header. Full history stays in details.
+fn event_body(language: Language, event: &AlertEvent, view: &AccountRiskView) -> String {
+    let tr = |zh, en| localized(language, zh, en);
+    if event.kind == EventKind::Error {
+        return if view.assessment.auth_failed
+            || matches!(
                 view.assessment.reasons.first(),
                 Some(RiskReason::AuthFailed)
-            ) || view.assessment.auth_failed
-            {
-                format!("{title} 授权失效，请重新登录后刷新。")
-            } else {
-                format!("{title} 查询或授权异常，旧读数不参与告警；请稍后重试。")
-            };
-            let en = if view.assessment.auth_failed {
-                format!("{title} authorization failed; sign in again and refresh.")
-            } else {
-                format!("{title} query/authorization error; stale reading is not used for alerts.")
-            };
-            truncate_chars(&localized(language, &zh, &en), 250)
-        }
-        EventKind::Sleepy | EventKind::Wilted | EventKind::Panic => {
-            let prefix = match event.kind {
-                EventKind::Sleepy => localized(language, "困倦提醒", "Sleepy warning"),
-                EventKind::Wilted => localized(language, "额度告急", "Quota critical"),
-                EventKind::Panic => localized(language, "预测慌张", "Prediction panic"),
-                _ => String::new(),
-            };
-            let mut parts = vec![format!("{title} · {prefix}")];
-            if let Some(metric) = view
-                .assessment
-                .primary_index
-                .and_then(|index| view.metrics.get(index))
-            {
-                parts.push(format!(
-                    "{}：{}",
-                    metric.label(language),
-                    raw_value_text(language, &metric.value)
-                ));
-                if let Some(reset) = metric.reset_at_unix {
-                    parts.push(localized(
-                        language,
-                        &format!("重置 {}", format_utc(reset)),
-                        &format!("reset {}", format_utc(reset)),
-                    ));
-                }
-                if let ForecastView::Quota(estimate) = &metric.forecast {
-                    parts.push(localized(
-                        language,
-                        &format!(
-                            "按近 30 分钟 {} 样本 {}%→{}%，预计 {} 耗尽{}",
-                            estimate.sample_count,
-                            estimate.first_remaining.normalize(),
-                            estimate.last_remaining.normalize(),
-                            format_utc(estimate.eta_unix),
-                            if estimate.exhausts_before_reset {
-                                "（早于重置）"
-                            } else {
-                                ""
-                            }
-                        ),
-                        &format!(
-                            "{} samples in 30 min {}%->{}%, est. exhaustion {}{}",
-                            estimate.sample_count,
-                            estimate.first_remaining.normalize(),
-                            estimate.last_remaining.normalize(),
-                            format_utc(estimate.eta_unix),
-                            if estimate.exhausts_before_reset {
-                                " (before reset)"
-                            } else {
-                                ""
-                            }
-                        ),
-                    ));
-                } else if let ForecastView::Balance(estimate) = &metric.forecast {
-                    parts.push(localized(
-                        language,
-                        &format!(
-                            "七日均耗 {}，预计可用 {} 天",
-                            estimate.average_daily.normalize(),
-                            estimate.days_remaining.normalize()
-                        ),
-                        &format!(
-                            "7-day avg {}, about {} days left",
-                            estimate.average_daily.normalize(),
-                            estimate.days_remaining.normalize()
-                        ),
-                    ));
-                } else if matches!(
-                    metric.forecast,
-                    ForecastView::Unavailable(ForecastBlocker::RecoveredOrRefund)
-                ) {
-                    parts.push(localized(
-                        language,
-                        "近期有回升/充值，旧预测已停止",
-                        "recovery/top-up detected; old estimate stopped",
-                    ));
-                }
+            ) {
+            tr(
+                "授权失效，请重新登录后刷新。",
+                "Sign in again, then refresh.",
+            )
+        } else {
+            tr(
+                "暂时无法读取用量，请稍后重试。",
+                "Usage unavailable. Try again later.",
+            )
+        };
+    }
+    let Some(metric) = view
+        .assessment
+        .primary_index
+        .and_then(|index| view.metrics.get(index))
+    else {
+        return if event.kind == EventKind::Recovered {
+            tr("用量已恢复正常。", "Usage is back to normal.")
+        } else {
+            tr("请查看最新用量。", "Check the latest usage.")
+        };
+    };
+    let value = raw_value_text(language, &metric.value);
+    if event.kind == EventKind::Panic {
+        match &metric.forecast {
+            ForecastView::Quota(estimate) => {
+                let time = agentmochi_ui::time(estimate.eta_unix);
+                return if language.is_en() {
+                    format!("{value} left · Empty by {time}")
+                } else {
+                    format!("剩余 {value} · 预计 {time} 耗尽")
+                };
             }
-            truncate_chars(&parts.join(" · "), 250)
+            ForecastView::Balance(estimate) => {
+                let days = estimate.days_remaining.round_dp(1).normalize();
+                return if language.is_en() {
+                    format!("{value} · About {days} days left")
+                } else {
+                    format!("{value} · 预计可用 {days} 天")
+                };
+            }
+            ForecastView::Unavailable(_) | ForecastView::NotApplicable => {}
         }
+    }
+    let label = metric.label(language);
+    match &metric.value {
+        RiskValue::Percent(_) if language.is_en() => format!("{value} left · {label}"),
+        RiskValue::Percent(_) => format!("剩余 {value} · {label}"),
+        RiskValue::Amount { .. } if language.is_en() => format!("{value} available"),
+        RiskValue::Amount { .. } => format!("可用 {value}"),
+        _ => format!("{label} · {value}"),
     }
 }
 
@@ -1457,8 +1377,11 @@ pub fn ui_event_for(
         account_id: event.account_id,
         provider: event.provider,
         kind: event.kind,
-        title: truncate_chars(&event_title(language, event.provider, alias), 62),
-        body: event_body(language, event, view, alias),
+        title: truncate_chars(
+            &format!("{} · {alias}", provider_display(event.provider)),
+            62,
+        ),
+        body: event_body(language, event, view),
         language,
     }
 }

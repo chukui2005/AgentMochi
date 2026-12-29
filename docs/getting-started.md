@@ -27,7 +27,9 @@ To change the language, open **设置 → 通用** (Settings → General), selec
 
 **What triggers an alert?** For monitored Claude Code, Codex, DeepSeek and Kimi accounts, check **Show sprites on alerts** and save. The first reading sets a baseline. The sprite appears when risk crosses a threshold or escalates. Full screen, mute and Do Not Disturb suppress alerts. Codex alerts use the ChatGPT sprite. Grok, Gemini, Doubao and Qwen currently support manual previews.
 
-When a sprite appears, you won't get a Windows banner for the same alert. If no matching skin is installed or playback cannot start, the Windows notification setting under **Settings → Alerts** applies.
+**In development builds**, open **Settings → Alerts**, choose a display, then click or drag the marker to position alerts. Use **Preview text** to try it without an account or skin. Click **Save** to apply the position to sprites and text alerts.
+
+AgentMochi shows one alert for about five seconds. If a sprite cannot play, the app uses the **Text alerts when no sprite is shown** setting. Version 0.1.2 and earlier use Windows banners for text alerts.
 
 Suggestions use valid local readings and disappear in privacy mode. Only an install, repair or retry requests a pack from GitHub. Its filename identifies the sprite. After an interruption, use **Retry failed** to keep completed packs. [See all eight packs and sizes](releases/v0.0.21.md).
 

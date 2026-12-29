@@ -178,7 +178,7 @@ pub(crate) struct MonitorInfo {
 }
 pub(crate) mod discovery;
 mod embedded;
-fn rect_from(rect: RECT) -> Rect {
+pub(crate) fn rect_from(rect: RECT) -> Rect {
     Rect::new(rect.left, rect.top, rect.right, rect.bottom)
 }
 

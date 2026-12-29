@@ -3,7 +3,7 @@
 use crate::{Action, Detail, Panel};
 use agentmochi_core::{
     model::Provider,
-    settings::{Language, localized},
+    settings::{AlertPosition, Language, localized},
     summary::provider_mark,
 };
 
@@ -27,6 +27,14 @@ pub enum SpriteSource {
     Qwen,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Preview {
+    pub position: AlertPosition,
+    pub language: Language,
+    /// No skin means a text-only sample with no account attached.
+    pub skin: Option<(SpriteSource, agentmochi_core::alerts::EventKind, String)>,
+}
+
 /// 覆盖窗和明细窗推给托盘运行时的请求；由托盘消息循环处理，不在窗口过程里借用服务。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -41,12 +49,7 @@ pub enum Request {
     OpenAccounts,
     OpenRelay(u64),
     OpenConnection(u64),
-    Preview(
-        SpriteSource,
-        agentmochi_core::alerts::EventKind,
-        String,
-        Language,
-    ),
+    Preview(Preview),
     /// 设置窗口提交的完整表单，由托盘处理后交给后台写回。
     SaveSettings(Box<agentmochi_core::settings::SettingsForm>),
     /// 进入或离开用量环。

@@ -288,7 +288,7 @@ fn preview_menu_operates_without_accounts_or_an_alert_window() {
             surface.frame(824, 574, 1., |ui| {
                 background(ui);
                 if let Some(action) = draft.draw(ui) {
-                    let Command::Preview(p, kind) = action else {
+                    let Command::Preview(Some((p, kind))) = action else {
                         panic!("unexpected action")
                     };
                     assert_eq!(p, Pack::Claude);

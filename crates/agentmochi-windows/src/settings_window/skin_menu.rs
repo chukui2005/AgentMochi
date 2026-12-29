@@ -1,9 +1,5 @@
-use crate::{
-    interact::{Request, SpriteSource},
-    wide,
-};
-use agentmochi_core::{accounts::provider_key, model::Provider};
-use agentmochi_core::{alerts::EventKind, settings::Language};
+use crate::{interact::SpriteSource, wide};
+use agentmochi_core::{accounts::provider_key, alerts::EventKind, model::Provider};
 use std::{
     mem::size_of,
     os::windows::process::CommandExt,
@@ -154,21 +150,11 @@ pub(super) fn show(hwnd: HWND, en: bool, shared: &super::SettingsWindow, pos: (i
     };
     let action = index % ACTIONS;
     if let Some(&kind) = [EventKind::Sleepy, EventKind::Wilted, EventKind::Panic].get(action) {
-        let title = format!(
-            "{} · {}",
-            if en { "Preview" } else { "预览" },
-            name.split(" · ").next().unwrap_or(name)
-        );
-        super::post_request(
-            shared.tray_hwnd,
-            &shared.requests,
-            Request::Preview(
-                source,
-                kind,
-                title,
-                if en { Language::EnUs } else { Language::ZhCn },
-            ),
-        );
+        shared.preview(Some((
+            source,
+            kind,
+            name.split(" · ").next().unwrap_or(name),
+        )));
         return;
     }
     let SpriteSource::Service(service) = source else {

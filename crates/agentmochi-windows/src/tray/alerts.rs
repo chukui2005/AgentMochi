@@ -1,4 +1,4 @@
-//! One presentation per alert. Never queue the Windows copy of a shown sprite.
+//! One presentation per event. A shown sprite consumes its text fallback.
 use super::{Panel, SUMMARY_POLL_MS, UiEvent, character_window};
 use agentmochi_core::{model::Provider, settings::Settings};
 use std::time::{Duration, Instant};
@@ -11,6 +11,13 @@ const MAX_PENDING: usize = 256;
 #[derive(Default)]
 pub(crate) struct Notices(Vec<(Instant, UiEvent)>);
 
+pub(super) fn enabled(panel: &Panel, event: &UiEvent) -> bool {
+    panel.rows.iter().any(|row| {
+        let account = &row.account;
+        account.enabled && (account.provider, account.id) == (event.provider, event.account_id)
+    })
+}
+
 impl Notices {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -22,12 +29,7 @@ impl Notices {
     }
 
     pub fn retain_enabled(&mut self, panel: &Panel) {
-        self.0.retain(|(_, e)| {
-            panel.rows.iter().any(|row| {
-                let account = &row.account;
-                account.enabled && (account.provider, account.id) == (e.provider, e.account_id)
-            })
-        });
+        self.0.retain(|(_, e)| enabled(panel, e));
     }
 
     pub fn route(
@@ -88,6 +90,15 @@ impl Notices {
         }
     }
 
+    /// Present one account and indicate how many other accounts also changed.
+    pub fn batch(self) -> Option<(UiEvent, usize)> {
+        let more = self.0.len().saturating_sub(1);
+        let event = self
+            .into_events()
+            .max_by_key(|e| character_window::alert_priority(e.kind))?;
+        Some((event, more))
+    }
+
     pub fn into_events(self) -> impl Iterator<Item = UiEvent> {
         self.0.into_iter().map(|(_, e)| e)
     }
@@ -110,6 +121,27 @@ mod tests {
             body: "private amount".into(),
             language: Language::ZhCn,
         }
+    }
+
+    #[test]
+    fn batch_selects_the_most_urgent_and_counts_distinct_remaining_accounts() {
+        let mut settings = Settings::default();
+        settings.alerts.character_enabled = false;
+        let mut queue = Notices::default();
+        assert!(Notices::default().batch().is_none());
+        queue.route(
+            &settings,
+            vec![
+                item(1, Wilted),
+                item(2, Wilted),
+                item(1, Recovered),
+                item(3, Panic),
+            ],
+            Instant::now(),
+            |_| {},
+            |_| panic!(),
+        );
+        assert_eq!(queue.batch(), Some((item(2, Wilted), 2)));
     }
 
     #[test]

@@ -8,7 +8,6 @@ use agentmochi_core::{
     summary::{Cell as Reading, SummaryMode, Tone},
 };
 use std::time::{Duration, Instant};
-use windows_sys::Win32::UI::Shell::{NIN_BALLOONHIDE, NIN_BALLOONSHOW, NIN_BALLOONTIMEOUT};
 
 #[derive(Default, Debug)]
 struct Observation {
@@ -17,8 +16,7 @@ struct Observation {
     checked: usize,
     duplicate: bool,
     shown: usize,
-    suppressed: usize,
-    expired: usize,
+    visible: bool,
 }
 
 thread_local! {
@@ -35,19 +33,17 @@ pub(super) fn observe(runtime: &TrayRuntime) {
         o.mounted = mounted;
         o.hidden = runtime.shell_hidden.get();
         o.duplicate |= o.mounted && !o.hidden;
+        let visible = runtime
+            .character
+            .borrow()
+            .as_ref()
+            .is_some_and(|w| w.active_alert() && w.playing());
+        if visible && !o.visible {
+            o.shown += 1;
+        }
+        o.visible = visible;
         o.checked += 1;
     });
-}
-
-pub(super) fn callback(id: WPARAM, message: LPARAM) {
-    if id == TRAY_ICON_ID as usize {
-        OBS.with_borrow_mut(|o| match message as u32 & 0xffff {
-            NIN_BALLOONSHOW => o.shown += 1,
-            NIN_BALLOONHIDE => o.suppressed += 1,
-            NIN_BALLOONTIMEOUT => o.expired += 1,
-            _ => {}
-        });
-    }
 }
 
 struct Fixture {
@@ -129,7 +125,7 @@ impl TrayBackground for Fixture {
 }
 
 #[test]
-#[ignore = "Posts one real Windows test notification, requires an unused taskbar slot"]
+#[ignore = "Shows a test alert, requires an unused taskbar slot"]
 fn desktop_notification() {
     let route = std::env::var("MOCHI_TEST_NOTIFY").expect("choose ring, empty or hidden");
     assert!(matches!(route.as_str(), "ring" | "empty" | "hidden"));
@@ -147,8 +143,6 @@ fn desktop_notification() {
     assert_eq!(result.mounted, route != "hidden");
     assert_eq!(result.mounted, result.hidden);
     assert!(!result.duplicate);
-    assert_eq!(
-        result.shown, 1,
-        "expected exactly one Shell display callback"
-    );
+    assert_eq!(result.shown, usize::from(route != "empty"));
+    assert!(!result.visible, "test alert did not expire");
 }

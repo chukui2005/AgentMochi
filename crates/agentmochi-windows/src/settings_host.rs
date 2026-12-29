@@ -3,16 +3,11 @@
 //! stays in the editor process, which uses the normal local account worker.
 use crate::{
     AccountCreator,
-    interact::{Request, SpriteSource, View},
+    interact::{Preview, Request, View},
     settings_window::SettingsWindow,
     tray,
 };
-use agentmochi_core::{
-    alerts::EventKind,
-    model::Provider,
-    settings::{Language, SettingsForm},
-    sprites::Links,
-};
+use agentmochi_core::{model::Provider, settings::SettingsForm, sprites::Links};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     cell::RefCell,
@@ -63,7 +58,7 @@ pub(crate) enum Reply {
     Details(u64),
     Created,
     Session(String),
-    Preview(SpriteSource, EventKind, String, Language),
+    Preview(Preview),
     Closed,
 }
 
@@ -327,9 +322,7 @@ pub fn run(creator: AccountCreator, mut services: crate::services::Services) -> 
             match request {
                 Request::SaveSettings(form) => reply(Reply::Save(form))?,
                 Request::Open(View::Account(id)) => reply(Reply::Details(id))?,
-                Request::Preview(source, kind, title, lang) => {
-                    reply(Reply::Preview(source, kind, title, lang))?
-                }
+                Request::Preview(preview) => reply(Reply::Preview(preview))?,
                 _ => return Err(invalid()),
             }
         }

@@ -2,6 +2,7 @@
 mod connections;
 mod indicator;
 mod onboarding;
+mod placement;
 mod portraits;
 mod relays;
 mod search;
@@ -9,7 +10,10 @@ mod sprites;
 mod statistics;
 mod subscriptions;
 mod updates;
-use crate::{interact::Request, panels::*, tray::post_request};
+use crate::{
+    interact::{Request, SpriteSource},
+    panels::*,
+};
 use agentmochi_core::{
     model::Provider,
     settings::{Language, Settings, SettingsForm},
@@ -57,7 +61,7 @@ const PAGES: [(&str, &str, &str, &str); 10] = [
     (
         "精灵",
         "Sprites",
-        "按需安装皮肤。预警时，精灵在屏幕右下角显示 5 秒。",
+        "按需安装皮肤。精灵只在预警时出现，显示 5 秒。",
         "Download on demand. Alerts appear for five seconds.",
     ),
     (
@@ -131,7 +135,7 @@ pub fn labels(language: Language) -> Labels {
             autostart: "Start when I sign in",
             visible: "Show usage on the taskbar",
             urgent: "Prioritize low usage limits in Auto",
-            toast: "Windows notifications when no sprite is shown",
+            toast: "Text alerts when no sprite is shown",
             character: "Show sprites on alerts",
             quiet_enabled: "Enable custom quiet hours",
             refresh: "Refresh interval (seconds)",
@@ -154,7 +158,7 @@ pub fn labels(language: Language) -> Labels {
             autostart: "登录 Windows 时启动",
             visible: "在任务栏显示用量",
             urgent: "自动模式下告急优先",
-            toast: "Windows 通知（未显示精灵时）",
+            toast: "未显示精灵时用文字提醒",
             character: "预警时显示精灵",
             quiet_enabled: "启用自定义免打扰时段",
             refresh: "刷新间隔 · 秒",
@@ -195,6 +199,7 @@ pub struct Draft {
     statistics: statistics::Form,
     updates: updates::Form,
     sprites: sprites::Form,
+    placement: placement::Editor,
     skin_jobs: Vec<std::thread::JoinHandle<()>>,
     query: String,
     form: SettingsForm,
@@ -227,9 +232,12 @@ pub enum Command {
     Save,
     Close,
     Skin(Pos2),
+    Position,
     Preview(
-        agentmochi_core::sprites::Pack,
-        agentmochi_core::alerts::EventKind,
+        Option<(
+            agentmochi_core::sprites::Pack,
+            agentmochi_core::alerts::EventKind,
+        )>,
     ),
     ConnectService(Provider),
     Details(u64),
@@ -297,6 +305,7 @@ impl Draft {
             statistics: Default::default(),
             updates: Default::default(),
             sprites: Default::default(),
+            placement: Default::default(),
             skin_jobs: Vec::new(),
             query: String::new(),
             refresh: f.refresh_seconds.to_string(),
@@ -482,6 +491,27 @@ impl SettingsWindow {
         drop(s);
         self.redraw();
     }
+    fn preview(&self, skin: Option<(SpriteSource, agentmochi_core::alerts::EventKind, &str)>) {
+        let (language, position) = {
+            let mut draft = self.state.borrow_mut();
+            if !draft.error {
+                draft.notice.clear();
+            }
+            (draft.form.language, draft.form.alert_position)
+        };
+        let label = if language.is_en() {
+            "Preview"
+        } else {
+            "预览"
+        };
+        let skin = skin.map(|(source, kind, name)| (source, kind, format!("{label} · {name}")));
+        self.send(Request::Preview(crate::interact::Preview {
+            position,
+            language,
+            skin,
+        }));
+    }
+
     pub fn set_notice(&self, notice: Option<String>) {
         self.state.borrow_mut().notice = notice.unwrap_or_default();
         self.redraw();
@@ -786,13 +816,15 @@ impl Content for Draft {
                     indicator::picker(u, en, &mut f.indicator_style);
                 }
                 2 => {
+                    if self.placement.draw(u, en, &mut f.alert_position) {
+                        action = Some(Command::Preview(None));
+                    }
                     group(u, |u| {
                         toggle(u, t.toast, &mut f.toast_enabled);
                         number(u, t.warning, &mut self.warning, Repair::Warning);
                         number(u, t.emergency, &mut self.emergency, Repair::Emergency);
                         number(u, t.cooldown, &mut self.cooldown, Repair::Cooldown);
-                    });
-                    group(u, |u| {
+                        row_rule(u);
                         toggle(u, t.quiet_enabled, &mut f.quiet_hours_enabled);
                         if f.quiet_hours_enabled || matches!(self.repair, Some(Repair::QuietStart | Repair::QuietEnd)) {
                             number(u, t.quiet_start, &mut self.start, Repair::QuietStart);
@@ -845,19 +877,16 @@ impl Content for Draft {
             Command::Details(id) => {
                 w.send(Request::Open(crate::interact::View::Account(id)));
             }
-            Command::Preview(pack, kind) => {
-                let lang = w.state.borrow().form.language;
-                let en = lang.is_en();
-                w.send(Request::Preview(
-                    crate::interact::SpriteSource::Downloaded(pack),
-                    kind,
-                    format!(
-                        "{} · {}",
-                        if en { "Preview" } else { "预览" },
-                        pack.name(en)
-                    ),
-                    lang,
-                ));
+            Command::Position => {
+                let mut draft = w.state.borrow_mut();
+                draft.page = 2;
+                draft.query.clear();
+            }
+            Command::Preview(selection) => {
+                let en = w.state.borrow().english();
+                w.preview(
+                    selection.map(|(p, kind)| (SpriteSource::Downloaded(p), kind, p.name(en))),
+                );
             }
             Command::ConnectService(provider) => {
                 let mut draft = w.state.borrow_mut();
@@ -916,25 +945,19 @@ pub(crate) fn save_settings_frame(
     width: usize,
     height: usize,
 ) {
-    if let Some(dir) = std::env::var_os("MOCHI_SETTINGS_FRAMES") {
-        let path = std::path::PathBuf::from(dir).join(format!("{name}.png"));
-        let mut encoder = png::Encoder::new(
-            std::fs::File::create(path).unwrap(),
-            width as u32,
-            height as u32,
-        );
-        encoder.set_color(png::ColorType::Rgb);
-        let bytes = surface
-            .pixels
-            .iter()
-            .flat_map(|[b, g, r, _]| [*r, *g, *b])
-            .collect::<Vec<_>>();
-        encoder
-            .write_header()
-            .unwrap()
-            .write_image_data(&bytes)
-            .unwrap();
-    }
+    crate::save_frame(
+        name,
+        width as u32,
+        height as u32,
+        png::ColorType::Rgb,
+        || {
+            surface
+                .pixels
+                .iter()
+                .flat_map(|[b, g, r, _]| [*r, *g, *b])
+                .collect()
+        },
+    );
 }
 #[cfg(test)]
 mod tests {
@@ -1026,7 +1049,7 @@ mod tests {
                     assert!(draft.frame(ui).0.is_none());
                 });
                 assert_eq!(draft.validated(), Ok(f.clone()));
-                if page < 2 {
+                if page < 4 {
                     save_settings_frame(&surface, &format!("page-{page}-{w}"), w, h);
                 }
                 assert_eq!(surface.pixels[w * 10 + 10], [248, 247, 247, 255]);

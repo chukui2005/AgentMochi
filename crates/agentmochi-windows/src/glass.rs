@@ -1,4 +1,5 @@
 //! System backdrop lives behind the client area. Clients provide premultiplied BGRA.
+use agentmochi_ui::palette;
 use std::mem::size_of;
 use windows_sys::Win32::{
     Foundation::HWND,
@@ -85,6 +86,50 @@ pub fn changed(msg: u32) -> bool {
         msg,
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED | WM_SYSCOLORCHANGE
     )
+}
+
+// Round only the edges; preserve GDI's glyph coverage against the white paper.
+// Composite a one-pixel outline and a faint shadow into premultiplied BGRA.
+pub(crate) fn finish_popup(
+    pixels: &mut [u8],
+    w: i32,
+    h: i32,
+    pad: i32,
+    radius: i32,
+    contrast: bool,
+) {
+    let border = if contrast {
+        palette::TEXT
+    } else {
+        palette::BORDER
+    }
+    .to_le_bytes();
+    let shadow = palette::TEXT.to_le_bytes();
+    let inset = pad + radius;
+    for (y, row) in pixels.chunks_exact_mut(w as usize * 4).enumerate() {
+        let dy = (inset - y.min(h as usize - 1 - y) as i32).max(0) as f32;
+        for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let dx = (inset - x.min(w as usize - 1 - x) as i32).max(0) as f32;
+            let d =
+                ((dx - 0.5).max(0.).powi(2) + (dy - 0.5).max(0.).powi(2)).sqrt() - radius as f32;
+            if d <= -1.5 {
+                p[3] = 255;
+                continue;
+            }
+            let coverage = (0.5 - d).clamp(0., 1.);
+            let edge = (-0.5 - d).clamp(0., 1.);
+            let shade = if contrast {
+                0.
+            } else {
+                0.13 * (1. - d.max(0.) / pad as f32).max(0.).powi(2) * (1. - coverage)
+            };
+            for c in 0..3 {
+                let solid = border[c] as f32 * (1. - edge) + p[c] as f32 * edge;
+                p[c] = (coverage * solid + shade * shadow[c] as f32).round() as u8;
+            }
+            p[3] = ((coverage + shade) * 255.).round() as u8;
+        }
+    }
 }
 
 /// Count real queued paint/timer messages after the initial layout and font pass.

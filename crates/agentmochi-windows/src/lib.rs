@@ -4,6 +4,8 @@
 //! 已授权账号在单实例成功后按配置间隔后台采集。
 
 #[cfg(windows)]
+mod alert_position;
+#[cfg(windows)]
 mod autostart;
 #[cfg(windows)]
 mod character;
@@ -352,6 +354,27 @@ fn launch(background: Option<Box<dyn TrayBackground>>, interactive: bool) -> Res
         let _ = (background, interactive);
         Err(TrayError::Unsupported)
     }
+}
+
+#[cfg(all(test, windows))]
+fn save_frame(
+    name: &str,
+    width: u32,
+    height: u32,
+    color: png::ColorType,
+    bytes: impl FnOnce() -> Vec<u8>,
+) {
+    let Some(dir) = std::env::var_os("MOCHI_SETTINGS_FRAMES") else {
+        return;
+    };
+    let file = std::path::PathBuf::from(dir).join(format!("{name}.png"));
+    let mut encoder = png::Encoder::new(std::fs::File::create(file).unwrap(), width, height);
+    encoder.set_color(color);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&bytes())
+        .unwrap();
 }
 
 #[cfg(windows)]
