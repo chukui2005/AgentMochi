@@ -16,7 +16,7 @@ use crate::{
 };
 use agentmochi_core::{
     model::Provider,
-    settings::{Language, Settings, SettingsForm},
+    settings::{Language, PrivacyWrite, Settings, SettingsForm},
     summary::{Preferences, SummaryMode},
 };
 use agentmochi_ui::egui::{
@@ -326,7 +326,11 @@ impl Draft {
     }
     fn submission(&self) -> Result<SettingsForm, (usize, &'static str, Repair)> {
         let mut form = self.validated()?;
-        form.keep_current_privacy = form.privacy == self.saved_privacy;
+        form.privacy_write = if form.privacy == self.saved_privacy {
+            PrivacyWrite::Keep
+        } else {
+            PrivacyWrite::FromForm
+        };
         Ok(form)
     }
 
@@ -1024,10 +1028,13 @@ mod tests {
         draft.warning = "40".into();
         for private in [false, true, false] {
             draft.sync_privacy(private);
-            assert!(draft.submission().unwrap().keep_current_privacy);
+            assert_eq!(
+                draft.submission().unwrap().privacy_write,
+                PrivacyWrite::Keep
+            );
             draft.form.privacy = !private;
             let form = draft.submission().unwrap();
-            assert!(!form.keep_current_privacy);
+            assert_eq!(form.privacy_write, PrivacyWrite::FromForm);
             assert_eq!(form.privacy, !private);
             assert_eq!(form.warning_percent, 40);
         }

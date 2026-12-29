@@ -321,6 +321,19 @@ pub trait TrayBackground {
     fn start_with_first_panel(&mut self, _ready: Box<dyn FnOnce() + Send>) {
         self.start();
     }
+    /// Notify the tray only after a new privacy policy and its matching panel are published.
+    fn start_with_panel_events(
+        &mut self,
+        first: Box<dyn FnOnce() + Send>,
+        _privacy_changed: Box<dyn Fn() + Send>,
+    ) {
+        self.start_with_first_panel(first);
+    }
+    /// None while the initial privacy setting or a pending write is unconfirmed.
+    fn menu_snapshot(&self) -> (Panel, Option<bool>) {
+        let snapshot = self.snapshot();
+        (snapshot.panel, Some(snapshot.settings.privacy))
+    }
     fn stop(&mut self);
     fn snapshot(&self) -> TraySnapshot {
         TraySnapshot {

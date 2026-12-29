@@ -47,12 +47,13 @@ use windows_sys::Win32::{
             AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
             DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos,
             GetMessageW, GetWindowLongPtrW, HICON, HMENU, ICONINFO, KillTimer, MB_ICONINFORMATION,
-            MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
-            PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-            SetForegroundWindow, SetTimer, SetWindowLongPtrW, TPM_LEFTALIGN, TPM_RETURNCMD,
-            TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE,
-            WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION,
-            WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+            MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
+            MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+            RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+            TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx,
+            TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
+            WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+            WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
         },
     },
 };
@@ -103,6 +104,7 @@ pub(crate) const GEOMETRY_READY: u32 = WM_APP + 4;
 pub(crate) const FIRST_OPEN: u32 = WM_APP + 5;
 const FIRST_PANEL: u32 = WM_APP + 6;
 pub(crate) const INDICATOR_CLICK: u32 = WM_APP + 7;
+const PRIVACY_UPDATED: u32 = WM_APP + 8;
 
 pub fn run(
     background: Option<Box<dyn TrayBackground>>,
@@ -412,9 +414,10 @@ fn start_background(runtime: &TrayRuntime) {
     if let Some(service) = runtime.background.borrow_mut().as_mut() {
         let notify = runtime.hwnd as isize;
         crate::taskbar::trace("startup", None, std::time::Duration::ZERO);
-        service.start_with_first_panel(Box::new(move || {
-            crate::taskbar::post_owned(notify, FIRST_PANEL)
-        }));
+        service.start_with_panel_events(
+            Box::new(move || crate::taskbar::post_owned(notify, FIRST_PANEL)),
+            Box::new(move || crate::taskbar::post_owned(notify, PRIVACY_UPDATED)),
+        );
     }
 }
 
@@ -641,7 +644,8 @@ fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
                     )
                 }
             }
-            // 没有注入后台任务时不显示摘要，也不提示。
+            // Running without a usable data directory still has a product tip.
+            None if runtime.shell_hover.get() != Hover::Idle => (Panel::default(), None),
             None => return,
         },
         Err(_) => return,
@@ -693,21 +697,23 @@ fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
         return;
     }
     if !window.as_ref().is_some_and(|w| w.reserved()) {
-        let shown = update_ball(runtime, BallState::new(&panel, page, icon::light()));
+        let shows_account = update_ball(runtime, BallState::new(&panel, page, icon::light()));
         if let (Some(anchor), Some(window)) = (anchor, &window)
             && runtime.shell_hover.get() == Hover::Preview
             && !runtime.shell_hidden.get()
         {
-            window.show_shell_tip(anchor, &panel, shown.map(|_| page));
+            window.show_shell_tip(anchor, &panel, shows_account.then_some(page));
         }
     }
     let Some((settings, ui_events)) = updates else {
         return;
     };
-    runtime.private.set(settings.privacy);
     let details = runtime.details.borrow().clone();
     if let Some(details) = details {
         details.update(&panel);
+        if entered_privacy {
+            details.flush_redraw();
+        }
     }
     if let Some(client) = runtime.settings_window.borrow_mut().as_mut() {
         client.update(&panel, settings.privacy);
@@ -725,6 +731,7 @@ fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
     if quiet || entered_privacy || !settings.alerts.toast_enabled {
         runtime.notices.take();
     }
+    runtime.private.set(settings.privacy);
     if !quiet && (!ui_events.is_empty() || !runtime.notices.borrow().is_empty()) {
         handle_ui_events(runtime, &settings, &panel, ui_events);
     }
@@ -912,6 +919,14 @@ fn settings_events(runtime: &TrayRuntime) {
                 break;
             }
             Some(Ok(Reply::Save(form))) if form.validate() => save_settings(runtime, *form),
+            Some(Ok(Reply::PrivacyApplied(enabled))) => {
+                if let Some(client) = runtime.settings_window.borrow_mut().as_mut() {
+                    client.acknowledge_privacy(enabled);
+                }
+                if enabled != runtime.private.get() {
+                    refresh_summary(runtime, Refresh::Poll);
+                }
+            }
             Some(Ok(Reply::InstallerReady)) => {
                 // Normal shutdown closes the editor pipe and flushes the monitor.
                 request_destroy(runtime);
@@ -1103,6 +1118,10 @@ fn dismiss_tooltip(runtime: &TrayRuntime) {
 }
 
 fn shell_input(runtime: &TrayRuntime, input: Input) {
+    // Legacy callbacks lack a leave event. A preview always needs a watchdog.
+    if matches!(input, Input::Track | Input::Preview) && !arm_summary_timer(runtime) {
+        return;
+    }
     let previous = runtime.shell_hover.get();
     let next = previous.advance(input);
     runtime.shell_hover.set(next);
@@ -1141,8 +1160,8 @@ impl BallState {
     }
 }
 
-fn update_ball(runtime: &TrayRuntime, state: BallState) -> Option<u64> {
-    let account = state.account;
+fn update_ball(runtime: &TrayRuntime, state: BallState) -> bool {
+    let shows_account = state.account.is_some();
     let flags = state.changes(
         runtime.ball_state.borrow().as_ref(),
         runtime.shell_hidden.get(),
@@ -1150,7 +1169,7 @@ fn update_ball(runtime: &TrayRuntime, state: BallState) -> Option<u64> {
     if flags == 0 {
         // Account identity can change without changing the icon pixels.
         runtime.ball_state.replace(Some(state));
-        return account;
+        return shows_account;
     }
     // Publish icon and visibility in ONE Shell update. In particular,
     // never show the old brand first and then replace it with a provider.
@@ -1160,7 +1179,7 @@ fn update_ball(runtime: &TrayRuntime, state: BallState) -> Option<u64> {
         let Ok(next) = create_pixels(state.face.pixels(icon::ICON_SIZE, false)) else {
             // Retain access to the generic tray even if allocating a new icon fails.
             let _ = generic_shell(runtime, NIM_MODIFY, false);
-            return None;
+            return false;
         };
         handle = next;
     }
@@ -1174,7 +1193,7 @@ fn update_ball(runtime: &TrayRuntime, state: BallState) -> Option<u64> {
                 DestroyIcon(handle);
             }
         }
-        return None;
+        return false;
     }
     runtime.shell_hidden.set(false);
     if changed {
@@ -1186,7 +1205,7 @@ fn update_ball(runtime: &TrayRuntime, state: BallState) -> Option<u64> {
         }
     }
     runtime.ball_state.replace(Some(state));
-    account
+    shows_account
 }
 
 fn detach_console(runtime: &TrayRuntime) {
@@ -1328,6 +1347,10 @@ unsafe extern "system" fn wnd_proc(
     }
     let runtime = unsafe { &*ptr };
     match msg {
+        PRIVACY_UPDATED => {
+            refresh_summary(runtime, Refresh::Poll);
+            0
+        }
         FIRST_PANEL => {
             if runtime.summary_timer_armed.get() {
                 crate::taskbar::trace("first-panel", None, std::time::Duration::ZERO);
@@ -1496,19 +1519,36 @@ fn handle_autostart(hwnd: HWND, exe: &Path) {
     }
 }
 
+fn confirmed_privacy(
+    saved: Option<bool>,
+    applied: bool,
+    refreshing: bool,
+    editor_ready: bool,
+) -> Option<bool> {
+    saved.filter(|value| *value == applied && !refreshing && editor_ready)
+}
+
 fn show_menu(runtime: &TrayRuntime, from_shell: bool) {
     dismiss_tooltip(runtime);
+    if !runtime.summary_timer_armed.get() {
+        arm_summary_timer(runtime);
+        refresh_summary(runtime, Refresh::Poll);
+    }
     let hwnd = runtime.hwnd;
     let exe = runtime.exe.clone();
     let view = autostart::view(&HkcuRun, &exe);
-    let snapshot = runtime
+    let (panel, saved) = runtime
         .background
         .try_borrow()
         .ok()
-        .and_then(|bg| bg.as_ref().map(|s| s.snapshot()));
-    let (panel, private) = snapshot
-        .map(|s| (s.panel, s.settings.privacy))
-        .unwrap_or_else(|| (Panel::default(), runtime.private.get()));
+        .and_then(|bg| bg.as_ref().map(|s| s.menu_snapshot()))
+        .unwrap_or_default();
+    let applied = runtime.private.get();
+    let editor_ready = runtime.settings_window.try_borrow().is_ok_and(|slot| {
+        slot.as_ref()
+            .is_none_or(|client| client.privacy_applied(applied))
+    });
+    let private = confirmed_privacy(saved, applied, runtime.refreshing.get(), editor_ready);
     let language = panel.language;
     let model = menu::model_for(&view, &panel, language);
     let hmenu = unsafe { CreatePopupMenu() };
@@ -1520,7 +1560,12 @@ fn show_menu(runtime: &TrayRuntime, from_shell: bool) {
         append_menu(hmenu, MF_STRING, ID_REFRESH_PICK, model.refresh);
         append_menu(hmenu, MF_STRING, ID_OVERVIEW, model.overview);
         append_menu(hmenu, MF_STRING, ID_SETTINGS, model.settings);
-        let flags = MF_STRING | if private { MF_CHECKED } else { 0 };
+        let flags = MF_STRING
+            | match private {
+                Some(true) => MF_CHECKED,
+                Some(false) => 0,
+                None => MF_GRAYED,
+            };
         append_menu(hmenu, flags, ID_PRIVACY, model.privacy);
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
         append_menu(hmenu, MF_STRING, ID_ABOUT, model.about);
@@ -1577,14 +1622,18 @@ fn show_menu(runtime: &TrayRuntime, from_shell: bool) {
             Request::Action(Action::Visible(!panel.preferences.visible)),
         ),
         ID_REFRESH_PICK => post_request(hwnd, &runtime.requests, Request::OpenForRefresh),
-        ID_PRIVACY => post_request(
-            hwnd,
-            &runtime.requests,
-            Request::Action(Action::SetPrivacy {
-                enabled: !private,
-                language,
-            }),
-        ),
+        ID_PRIVACY => {
+            if let Some(enabled) = private {
+                // Mark the write pending before another menu can be opened.
+                apply_request(
+                    runtime,
+                    Request::Action(Action::SetPrivacy {
+                        enabled: !enabled,
+                        language,
+                    }),
+                );
+            }
+        }
         ID_OVERVIEW => open_dashboard(runtime),
         ID_SETTINGS => post_request(hwnd, &runtime.requests, Request::OpenSettings),
         ID_ABOUT => show_message(
@@ -1609,6 +1658,26 @@ mod desktop_notify;
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn checkmark_waits_for_a_saved_and_applied_policy() {
+        for enabled in [true, false] {
+            assert_eq!(confirmed_privacy(None, enabled, false, true), None);
+            assert_eq!(
+                confirmed_privacy(Some(enabled), !enabled, false, true),
+                None
+            );
+            assert_eq!(confirmed_privacy(Some(enabled), enabled, true, true), None);
+            assert_eq!(
+                confirmed_privacy(Some(enabled), enabled, false, false),
+                None
+            );
+            assert_eq!(
+                confirmed_privacy(Some(enabled), enabled, false, true),
+                Some(enabled)
+            );
+        }
+    }
 
     #[test]
     fn mutex_name_is_session_local() {

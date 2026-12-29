@@ -333,6 +333,14 @@ impl Settings {
     }
 }
 
+/// Settings IPC carries the user's intent separately from the value shown in the editor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrivacyWrite {
+    Keep,
+    #[default]
+    FromForm,
+}
+
 /// 设置窗口一次提交的完整可编辑表单。只包含本地偏好，不含凭据或授权。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -341,10 +349,8 @@ pub struct SettingsForm {
     pub autostart: bool,
     #[serde(default)]
     pub privacy: bool,
-    /// A settings window leaves the independent tray preference alone
-    /// unless the user edited it. Direct full-form saves remain explicit.
     #[serde(default)]
-    pub keep_current_privacy: bool,
+    pub privacy_write: PrivacyWrite,
     pub summary_visible: bool,
     pub summary_slots: u8,
     pub urgent_first: bool,
@@ -373,6 +379,10 @@ pub struct SettingsForm {
 }
 
 impl SettingsForm {
+    pub fn requested_privacy(&self) -> Option<bool> {
+        (self.privacy_write == PrivacyWrite::FromForm).then_some(self.privacy)
+    }
+
     pub fn from_parts(
         settings: &Settings,
         preferences: &crate::summary::Preferences,
@@ -382,7 +392,7 @@ impl SettingsForm {
             language: settings.language,
             autostart: settings.autostart,
             privacy: settings.privacy,
-            keep_current_privacy: false,
+            privacy_write: PrivacyWrite::FromForm,
             summary_visible: preferences.visible,
             summary_slots: preferences.slots,
             urgent_first: preferences.urgent_first,
@@ -448,8 +458,8 @@ impl SettingsForm {
         let mut next = settings.clone();
         next.language = self.language;
         next.autostart = self.autostart;
-        if !self.keep_current_privacy {
-            next.privacy = self.privacy;
+        if let Some(privacy) = self.requested_privacy() {
+            next.privacy = privacy;
         }
         next.alerts.warning_percent = self.warning_percent;
         next.alerts.emergency_percent = self.emergency_percent;
