@@ -14,6 +14,7 @@ use agentmochi_core::{
     credentials::{AuthorizedCredential, CredentialError},
     model::{Account, Provider},
     scheduler::{AccountSchedule, AttemptOutcome},
+    settings::{Language, SettingsStore},
 };
 use std::path::Path;
 
@@ -32,6 +33,7 @@ pub(crate) enum KeyQuery {
 
 pub(crate) struct KeyPlan {
     pub(crate) notice: String,
+    pub(crate) url: &'static str,
     query: KeyQuery,
 }
 
@@ -43,13 +45,6 @@ impl KeyPlan {
                 Scope::Key => "API key limit",
             },
             KeyQuery::Glm => "Coding Plan quota",
-        }
-    }
-
-    pub(crate) fn url(&self) -> &'static str {
-        match &self.query {
-            KeyQuery::Balance(target) => endpoint(target).expect("key_plan checked the endpoint"),
-            KeyQuery::Glm => GLM_QUOTA_URL,
         }
     }
 }
@@ -75,14 +70,16 @@ pub(crate) fn key_plan(provider: Provider) -> Option<KeyPlan> {
         Provider::Deepseek | Provider::Kimi | Provider::Openrouter => {
             let scope = Scope::default_for(provider)?;
             let target = BalanceTarget::new(provider, scope);
-            endpoint(&target).ok()?;
+            let url = endpoint(&target).ok()?;
             Some(KeyPlan {
                 notice: target_notice(&target),
+                url,
                 query: KeyQuery::Balance(target),
             })
         }
         Provider::Glm => Some(KeyPlan {
             notice: format!("将查询 智谱 GLM 的 Coding Plan 额度，固定地址 {GLM_QUOTA_URL}"),
+            url: GLM_QUOTA_URL,
             query: KeyQuery::Glm,
         }),
         _ => None,
@@ -93,7 +90,23 @@ pub(crate) fn key_plan(provider: Provider) -> Option<KeyPlan> {
 #[derive(Clone, Copy)]
 pub enum QueryAuthorization<'a> {
     Manual(&'a dyn Fn(&Account) -> bool),
-    Background { generation: u64 },
+    /// Single-use desktop consent. The non-interactive settings check survives lock waits.
+    Panel {
+        confirm: &'a dyn Fn(&Account) -> bool,
+        language: Language,
+    },
+    Background {
+        generation: u64,
+    },
+}
+
+/// The current UI language is returned for a cancellation notice, even if it changed.
+pub(crate) fn check_panel_settings(root: &Path, expected: Language) -> Result<(), Language> {
+    match SettingsStore::new(root).load() {
+        Ok(s) if !s.privacy && s.language == expected => Ok(()),
+        Ok(s) => Err(s.language),
+        Err(_) => Err(expected),
+    }
 }
 
 pub struct KeyQueryContext<'a> {
@@ -123,6 +136,7 @@ pub(crate) enum KeyIssue {
     Limited,
     Network,
     NoReading,
+    SettingsChanged(Language),
 }
 
 fn key_issue(error: &BalanceError) -> Option<KeyIssue> {
@@ -152,25 +166,23 @@ impl KeyQueryOutcome {
     }
 }
 
-fn old_snapshot(root: &Path, account: &Account) -> Option<Snapshot> {
-    cache::read_snapshot(root, account.provider, account.id)
-}
-
 /// 失败时保留旧成功时间与指标并标 stale。
 pub fn failure_result(root: &Path, account: &Account, status: &str) -> QueryResult {
-    match old_snapshot(root, account) {
-        Some(snapshot) => QueryResult {
-            status: status.to_owned(),
-            stale: true,
-            last_success_unix: snapshot.last_success_unix,
-            metrics: snapshot.metrics,
-        },
-        None => QueryResult {
-            status: status.to_owned(),
-            stale: true,
-            last_success_unix: None,
-            metrics: Vec::new(),
-        },
+    failed_snapshot(
+        cache::read_snapshot(root, account.provider, account.id),
+        status,
+    )
+}
+
+fn failed_snapshot(snapshot: Option<Snapshot>, status: &str) -> QueryResult {
+    let (last_success_unix, metrics) = snapshot
+        .map(|s| (s.last_success_unix, s.metrics))
+        .unwrap_or_default();
+    QueryResult {
+        status: status.to_owned(),
+        stale: true,
+        last_success_unix,
+        metrics,
     }
 }
 
@@ -310,22 +322,19 @@ pub fn query_key_account(ctx: KeyQueryContext<'_>) -> KeyQueryOutcome {
     if !background {
         eprintln!("{}", plan.notice);
     }
-    let expected_auth = match ctx.authorization {
-        QueryAuthorization::Manual(_) => auth_state(ctx.root, account),
-        QueryAuthorization::Background { generation } => {
-            if auth_state(ctx.root, account) != Some(generation) {
-                eprintln!(
-                    "账号 #{} 监控授权已撤销或代次已变化，未读取凭据且未发起请求",
-                    account.id
-                );
-                return KeyQueryOutcome::result(failure_result(ctx.root, account, "error"));
-            }
-            Some(generation)
-        }
-    };
+    let expected_auth = auth_state(ctx.root, account);
+    if let QueryAuthorization::Background { generation } = ctx.authorization
+        && expected_auth != Some(generation)
+    {
+        eprintln!(
+            "账号 #{} 监控授权已撤销或代次已变化，未读取凭据且未发起请求",
+            account.id
+        );
+        return KeyQueryOutcome::result(failure_result(ctx.root, account, "error"));
+    }
     // 手动确认在获取账号锁前完成；后台不使用自动确认，稍后按授权代次显式校验。
     let credential = match ctx.authorization {
-        QueryAuthorization::Manual(confirm) => {
+        QueryAuthorization::Manual(confirm) | QueryAuthorization::Panel { confirm, .. } => {
             match AuthorizedCredential::request(ctx.root, account, |a| confirm(a)) {
                 Ok(credential) => Some(credential),
                 Err(CredentialError::Cancelled) => {
@@ -398,29 +407,21 @@ pub fn query_key_account(ctx: KeyQueryContext<'_>) -> KeyQueryOutcome {
             s.set_refresh_seconds(ctx.config.refresh_seconds);
             s
         });
-    match ctx.authorization {
-        QueryAuthorization::Manual(_) => {
-            if let Some(wait) = schedule
-                .as_ref()
-                .and_then(|schedule| schedule.manual_rate_limit_wait(now_before))
-            {
-                eprintln!(
-                    "账号 #{} 限流等待中（还需 {wait} 秒），未读取凭据且未发起请求",
-                    account.id
-                );
-                let mut outcome =
-                    KeyQueryOutcome::result(failure_result(ctx.root, account, "error"));
-                outcome.issue = Some(KeyIssue::Limited);
-                return outcome;
-            }
+    if background {
+        if schedule.as_ref().is_some_and(|s| !s.is_due(now_before)) {
+            return KeyQueryOutcome::result(failure_result(ctx.root, account, "error"));
         }
-        QueryAuthorization::Background { .. } => {
-            if let Some(schedule) = schedule.as_ref()
-                && !schedule.is_due(now_before)
-            {
-                return KeyQueryOutcome::result(failure_result(ctx.root, account, "error"));
-            }
-        }
+    } else if let Some(wait) = schedule
+        .as_ref()
+        .and_then(|s| s.manual_rate_limit_wait(now_before))
+    {
+        eprintln!(
+            "账号 #{} 限流等待中（还需 {wait} 秒），未读取凭据且未发起请求",
+            account.id
+        );
+        let mut outcome = KeyQueryOutcome::result(failure_result(ctx.root, account, "error"));
+        outcome.issue = Some(KeyIssue::Limited);
+        return outcome;
     }
     if !config_unchanged(ctx.store, ctx.config) {
         eprintln!(
@@ -437,6 +438,16 @@ pub fn query_key_account(ctx: KeyQueryContext<'_>) -> KeyQueryOutcome {
         return KeyQueryOutcome::result(failure_result(ctx.root, account, "error"));
     }
     let existing = cache::read_snapshot(ctx.root, account.provider, account.id);
+    // lock_account can wait behind an unrelated client or a scheduled refresh.
+    // Recheck after the wait and immediately before reading the sealed credential.
+    // This must not re-run an interactive CLI confirmation.
+    if let QueryAuthorization::Panel { language, .. } = ctx.authorization
+        && let Err(display) = check_panel_settings(ctx.root, language)
+    {
+        let mut cancelled = KeyQueryOutcome::result(failed_snapshot(existing, "cancelled"));
+        cancelled.issue = Some(KeyIssue::SettingsChanged(display));
+        return cancelled;
+    }
     let outcome = credential.with_secret(|secret| plan.query.fetch(ctx.transport, secret));
     let completed_now = (ctx.now)();
     let issue = match &outcome {

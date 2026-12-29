@@ -685,6 +685,99 @@ fn refresh_revalidates_the_displayed_scope_before_enqueue_and_before_io() {
 }
 
 #[test]
+fn panel_rechecks_settings_after_waiting_for_the_account_lock() {
+    use agentmochi_cli::{
+        cache,
+        query::{KeyQueryContext, QueryAuthorization, query_key_account},
+    };
+    for change_language in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let item = account(1, Provider::Kimi, "A", true);
+        let (store, root) = store_with(tmp.path(), vec![item.clone()]);
+        let config = store.load().unwrap();
+        save_secret(&root, &item, "fixture-key");
+        let mock = Mock::new([(200, None, KIMI_OK)]);
+        let settings = SettingsStore::new(&root);
+        let (confirmed, waiting) = std::sync::mpsc::channel();
+        let lock = cache::lock_account(&root, item.provider, item.id).unwrap();
+        let outcome = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                query_key_account(KeyQueryContext {
+                    root: &root,
+                    store: &store,
+                    config: &config,
+                    account: &item,
+                    transport: &mock,
+                    authorization: QueryAuthorization::Panel {
+                        language: Language::ZhCn,
+                        confirm: &|candidate| {
+                            confirmed.send(()).unwrap();
+                            candidate == &item
+                        },
+                    },
+                    now: &now_unix,
+                    arrived_ns: coordination::now_ns(),
+                })
+            });
+            let ready = waiting.recv_timeout(Duration::from_secs(5));
+            let updated = if change_language {
+                settings.save(&Settings {
+                    language: Language::EnUs,
+                    ..Default::default()
+                })
+            } else {
+                settings.set_privacy(true)
+            };
+            drop(lock);
+            ready.unwrap();
+            updated.unwrap();
+            worker.join().unwrap()
+        });
+        assert!(waiting.try_recv().is_err());
+        assert_eq!(outcome.result.status, "cancelled");
+        assert!(mock.calls().is_empty());
+        assert!(cache::read_snapshot(&root, item.provider, item.id).is_none());
+        assert!(coordination::load_schedule(&root, item.provider, item.id).is_none());
+    }
+}
+
+#[test]
+fn english_panel_refresh_localizes_the_result_and_safe_remedy() {
+    use agentmochi_windows::connections::State;
+    let tmp = tempfile::tempdir().unwrap();
+    let ok = account(1, Provider::Kimi, "A", true);
+    let denied = account(2, Provider::Deepseek, "B", true);
+    let (_, root) = store_with(tmp.path(), vec![ok.clone(), denied.clone()]);
+    save_secret(&root, &ok, "fixture-one");
+    save_secret(&root, &denied, "fixture-two");
+    SettingsStore::new(&root)
+        .save(&Settings {
+            language: Language::EnUs,
+            ..Default::default()
+        })
+        .unwrap();
+    let mock = Arc::new(Mock::new([
+        (200, None, KIMI_OK),
+        (403, None, "private-response"),
+    ]));
+    let mut service = MonitorService::with_transport(root, mock);
+    service.start();
+    let timeout = Duration::from_secs(5);
+    assert!(refresh(&service, &ok));
+    assert!(wait_for(
+        || service.panel().notice == "Account #1 · Refresh complete",
+        timeout
+    ));
+    assert!(refresh(&service, &denied));
+    let failure = format!(
+        "Account #2 · Refresh failed. {}",
+        State::Forbidden.label(true)
+    );
+    assert!(wait_for(|| service.panel().notice == failure, timeout));
+    service.stop();
+}
+
+#[test]
 fn settings_apply_while_refresh_is_slow_and_duplicate_clicks_are_rejected() {
     let tmp = tempfile::tempdir().unwrap();
     let now = now_unix();

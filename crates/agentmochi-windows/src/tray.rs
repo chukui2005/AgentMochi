@@ -1575,25 +1575,25 @@ fn startup_result(
             "已关闭自动启动。你仍可手动打开 AgentMochi。",
             "Automatic startup is off. You can still open AgentMochi manually.",
         ),
-        Ok(AutostartState::Foreign) | Err(AutostartError::Conflict) => localized(
+        Ok(AutostartState::Foreign | AutostartState::Unreadable(AutostartError::Conflict))
+        | Err(AutostartError::Conflict) => localized(
             language,
             "已有启动项指向另一个程序。为保留原设置，未更改该启动项。请检查是否还安装了另一份 AgentMochi。",
             "A startup entry points to another program. It was left unchanged. Check for another copy of AgentMochi.",
         ),
-        Ok(AutostartState::Unreadable(err)) | Err(err) => {
-            if language.is_en() {
-                match err {
-                    AutostartError::Read(code)
-                    | AutostartError::Write(code)
-                    | AutostartError::Delete(code) => format!(
-                        "Windows error {code}. Check your account permissions and try again."
-                    ),
-                    _ => "Check the location of the application and try again.".into(),
+        Ok(AutostartState::Unreadable(err)) | Err(err) => match err {
+            AutostartError::Read(code)
+            | AutostartError::Write(code)
+            | AutostartError::Delete(code) => {
+                if language.is_en() {
+                    format!("Windows error {code}. Check your account permissions and try again.")
+                } else {
+                    format!("{err}。请检查当前 Windows 账号的权限后重试。")
                 }
-            } else {
-                err.to_string()
             }
-        }
+            _ if language.is_en() => "Check the location of the application and try again.".into(),
+            _ => format!("{err}。请将程序移到较短的本地路径后重试。"),
+        },
     };
     Information {
         language,
@@ -1937,6 +1937,17 @@ mod tests {
             assert!(!conflict.message.contains("HKCU"));
             let denied = startup_result(language, Err(AutostartError::Write(5)));
             assert!(denied.message.contains('5'));
+            assert!(denied.message.contains(if language.is_en() {
+                "permissions"
+            } else {
+                "权限"
+            }));
+            let path = startup_result(language, Err(AutostartError::InvalidPath));
+            assert!(path.message.contains(if language.is_en() {
+                "location"
+            } else {
+                "路径后重试"
+            }));
             assert_eq!(denied.language, language);
         }
     }

@@ -33,16 +33,16 @@ fn draw_message(
     let start = bounds.min;
     let end = bounds.max;
     let p = ui.painter();
-    agentmochi_ui::brand(p, start + vec2(30., 29.), 20.);
+    agentmochi_ui::brand(p, start + vec2(26., 29.), 20.);
     p.text(
-        start + vec2(48., 29.),
+        start + vec2(44., 29.),
         Align2::LEFT_CENTER,
         title,
         FontId::proportional(18.),
         INK,
     );
-    let body = Rect::from_min_max(start + vec2(20., 56.), end - vec2(16., 70.));
-    let buttons = Rect::from_min_max(pos2(start.x + 20., end.y - 62.), end - vec2(20., 0.));
+    let body = Rect::from_min_max(start + vec2(16., 56.), end - vec2(16., 70.));
+    let buttons = Rect::from_min_max(pos2(start.x + 16., end.y - 62.), end - vec2(16., 0.));
     p.hline(buttons.x_range(), buttons.top(), (1., LINE));
     let mut choice = None;
     ui.push_id(("prompt", title), |u| {

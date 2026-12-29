@@ -286,6 +286,14 @@ pub struct RefreshConsent {
     language: Language,
 }
 
+/// Created only after comparing the confirmation with the latest publication.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct VerifiedRefresh {
+    pub account: Account,
+    pub language: Language,
+}
+
 impl RefreshConsent {
     pub fn for_row(row: &Detail, language: Language) -> Option<Self> {
         let text = row.refresh_scope()?;
@@ -303,11 +311,7 @@ impl RefreshConsent {
     }
 
     /// Use the latest published panel and privacy policy, not the last painted frame.
-    pub fn verify(
-        self,
-        current: &TraySnapshot,
-        privacy: Option<bool>,
-    ) -> Option<(Account, Language)> {
+    pub fn verify(self, current: &TraySnapshot, privacy: Option<bool>) -> Option<VerifiedRefresh> {
         if privacy != Some(false)
             || current.settings.privacy
             || current.settings.language != self.language
@@ -319,7 +323,10 @@ impl RefreshConsent {
             .rows
             .iter()
             .any(|row| self.matches(row, current.panel.language))
-            .then_some((self.account, self.language))
+            .then_some(VerifiedRefresh {
+                account: self.account,
+                language: self.language,
+            })
     }
 }
 

@@ -111,7 +111,7 @@ fn inspect(root: &Path, store: &ConfigStore) -> Result<Report, State> {
         let binding = auth
             .iter()
             .find(|a| a.provider == provider && a.account_id == account.id);
-        let target = query::key_plan(provider).map(|plan| plan.url().to_owned());
+        let target = query::key_plan(provider).map(|plan| plan.url.to_owned());
         let bridge = if provider == Provider::ClaudeCode {
             env::current_exe().ok().and_then(|p| bridge(&p, account.id))
         } else {
@@ -174,6 +174,7 @@ pub(crate) fn key_state(result: &query::KeyQueryOutcome) -> State {
         Some(KeyIssue::Network) => State::Network,
         Some(KeyIssue::NoReading) => State::NoReading,
         Some(KeyIssue::Limited) => State::Limited,
+        Some(KeyIssue::SettingsChanged(_)) => State::Changed,
         None if result.result.status == "ok" && result.result.stale => State::Expired,
         None => classify(&result.result.status),
     }
@@ -231,7 +232,14 @@ fn test(
             .map(|()| None);
         }
         Provider::ClaudeCode => refresh::refresh_validated_account(
-            root, store, config, account, None, &same, &now_unix, now,
+            root,
+            store,
+            config,
+            account,
+            None,
+            query::QueryAuthorization::Manual(&same),
+            &now_unix,
+            now,
         ),
         provider if query::key_plan(provider).is_some() => {
             let http = HttpTransport::new().map_err(|_| State::Failed)?;

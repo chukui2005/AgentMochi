@@ -307,7 +307,7 @@ fn refresh_prompt(account: &Account, language: Language) -> Option<String> {
         format!(
             "Account #{id} · {}\n{}\nRead this account’s local DPAPI credential for one online query. This will not enable background monitoring.",
             plan.english_scope(),
-            plan.url()
+            plan.url
         )
     } else {
         format!(
