@@ -74,6 +74,32 @@ impl Tooltip {
         }))
     }
 
+    // A hidden, per-monitor aware window gives the DPI of the target screen.
+    // Only move it before measuring when the monitor actually changes.
+    pub(super) fn dpi_at(&self, monitor: HMONITOR, point: POINT) -> Option<u32> {
+        let on_target =
+            || unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONULL) } == monitor;
+        if !on_target() {
+            self.hide();
+            let moved = unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    point.x,
+                    point.y,
+                    1,
+                    1,
+                    SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                )
+            };
+            if moved == 0 || !on_target() {
+                return None;
+            }
+        }
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
+        (dpi != 0).then(|| normalize_dpi(dpi))
+    }
+
     pub(super) fn show(&self, anchor: Rect, lines: Vec<TipLine>, dpi: u32, screen: Rect) {
         let frame = Frame {
             anchor,

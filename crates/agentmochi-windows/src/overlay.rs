@@ -89,6 +89,10 @@ impl Rect {
         self.width() <= 0 || self.height() <= 0
     }
 
+    pub(crate) fn contains_point(self, x: i32, y: i32) -> bool {
+        (self.left..self.right).contains(&x) && (self.top..self.bottom).contains(&y)
+    }
+
     pub fn contains(self, other: Rect) -> bool {
         other.left >= self.left
             && other.top >= self.top
@@ -358,7 +362,7 @@ impl Shared {
 
 /// 用量环由托盘运行时持有并在退出时销毁。
 pub struct Overlay {
-    _slot: crate::tray::InstanceLock,
+    slot: Option<crate::tray::InstanceLock>,
     shared: Rc<Shared>,
     child: std::cell::Cell<Option<embedded::Mount>>,
     scanner: RefCell<crate::taskbar::Scanner>,
@@ -369,14 +373,14 @@ impl Overlay {
     /// Reserve the shared slot and register the class for the taskbar child.
     /// The ring needs no top-level summary or tooltip window at startup.
     pub fn create(tray_hwnd: HWND, requests: Rc<RefCell<Vec<Request>>>) -> Option<Rc<Self>> {
-        let slot = crate::tray::InstanceLock::summary_slot(WINDOW_TITLE)?;
+        let slot = crate::tray::InstanceLock::summary_slot(WINDOW_TITLE);
         Self::with_slot(tray_hwnd, requests, slot)
     }
 
     fn with_slot(
         tray_hwnd: HWND,
         requests: Rc<RefCell<Vec<Request>>>,
-        slot: crate::tray::InstanceLock,
+        slot: Option<crate::tray::InstanceLock>,
     ) -> Option<Rc<Self>> {
         let module = unsafe { GetModuleHandleW(null()) };
         if module.is_null() {
@@ -407,7 +411,7 @@ impl Overlay {
             tooltip: OnceCell::new(),
         });
         Some(Rc::new(Self {
-            _slot: slot,
+            slot,
             shared,
             child: std::cell::Cell::new(None),
             scanner: RefCell::default(),
@@ -422,6 +426,11 @@ impl Overlay {
         request_scan: bool,
         reserve: impl FnOnce() -> bool,
     ) {
+        // A second instance may use the notification area but must never
+        // reserve another child on the same taskbar.
+        if self.slot.is_none() {
+            return;
+        }
         if !panel.summary.visible || !panel.preferences.visible {
             self.reset_child();
             return;
@@ -434,10 +443,44 @@ impl Overlay {
     pub fn hovering(&self) -> bool {
         self.reserved() && self.shared.state.borrow().inside
     }
+    pub(crate) fn dismiss_tooltip(&self) {
+        self.shared.dismiss_tip();
+    }
+
     pub(crate) fn hide_tooltip(&self) {
         if let Some(tooltip) = self.shared.existing_tip() {
             tooltip.hide();
         }
+    }
+
+    pub(crate) fn show_shell_tip(&self, anchor: Rect, panel: &Panel, page: Option<usize>) {
+        let point = POINT {
+            x: anchor.left + anchor.width() / 2,
+            y: anchor.top + anchor.height() / 2,
+        };
+        let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL) };
+        let Some(info) =
+            monitor_info(monitor).filter(|m| !anchor.is_empty() && m.monitor.contains(anchor))
+        else {
+            self.hide_tooltip();
+            return;
+        };
+        let Some(tip) = self.shared.hover_tip() else {
+            self.hide_tooltip();
+            return;
+        };
+        let Some(dpi) = tip.dpi_at(monitor, point) else {
+            tip.hide();
+            return;
+        };
+        tip.show(
+            anchor,
+            page.map_or_else(interact::product_tip, |page| {
+                interact::ring_tip_at(panel, page)
+            }),
+            dpi,
+            info.monitor,
+        );
     }
 
     pub fn reserved(&self) -> bool {
@@ -599,7 +642,7 @@ unsafe extern "system" fn wnd_proc(
             unsafe {
                 PostMessageW(
                     shared.tray_hwnd,
-                    crate::tray::CALLBACK_MESSAGE,
+                    crate::tray::INDICATOR_CLICK,
                     1,
                     msg as isize,
                 );

@@ -177,6 +177,10 @@ impl<T: Content> Window<T> {
             InvalidateRect(self.hwnd, null(), 0);
         }
     }
+    /// Present a pending mask before signalling that privacy is in effect.
+    pub(super) fn flush_redraw(&self) {
+        unsafe { UpdateWindow(self.hwnd) };
+    }
     pub fn send(&self, request: Request) {
         post_request(self.tray_hwnd, &self.requests, request)
     }

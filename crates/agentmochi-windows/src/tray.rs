@@ -39,31 +39,35 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
         Shell::{
-            NIF_ICON, NIF_MESSAGE, NIF_STATE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIS_HIDDEN,
-            NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW,
+            NIF_ICON, NIF_MESSAGE, NIF_STATE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+            NIM_SETFOCUS, NIM_SETVERSION, NIS_HIDDEN, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+            Shell_NotifyIconW,
         },
         WindowsAndMessaging::{
             AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-            DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos,
-            GetMessageW, GetWindowLongPtrW, HICON, HMENU, ICONINFO, KillTimer, MB_ICONINFORMATION,
-            MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
-            PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-            SetForegroundWindow, SetTimer, SetWindowLongPtrW, TPM_LEFTALIGN, TPM_RETURNCMD,
-            TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE,
-            WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP,
-            WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+            DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EndMenu, GWLP_USERDATA,
+            GetCursorPos, GetMessageW, GetWindowLongPtrW, HICON, HMENU, ICONINFO, KillTimer,
+            MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MF_CHECKED, MF_GRAYED,
+            MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+            RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+            TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx,
+            TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
+            WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+            WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
         },
     },
 };
 
 pub(crate) mod alerts;
+mod notification_area;
+use notification_area::{Hover, Input};
 
 const CLASS_NAME: &str = "AgentMochiTrayWindow";
 const WINDOW_TITLE: &str = "AgentMochi Tray";
 /// `Local\` 命名空间按登录会话隔离。
 const INSTANCE_MUTEX: &str = r"Local\AgentMochi.Tray";
 const TRAY_ICON_ID: u32 = 1;
-pub(crate) const CALLBACK_MESSAGE: u32 = WM_APP + 1;
+const CALLBACK_MESSAGE: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
 const RETRY_INTERVAL_MS: u32 = 500;
 const MAX_SHELL_ATTEMPTS: u32 = 20;
@@ -77,6 +81,7 @@ const ID_SHOW: u32 = 4;
 const ID_OVERVIEW: u32 = 5;
 const ID_REFRESH_PICK: u32 = 6;
 const ID_SETTINGS: u32 = 7;
+const ID_PRIVACY: u32 = 8;
 /// 覆盖窗和明细窗投递请求的自定义消息。
 pub(crate) const REQUEST_MESSAGE: u32 = WM_APP + 2;
 
@@ -98,6 +103,8 @@ const ACTIVATE: u32 = WM_APP + 3;
 pub(crate) const GEOMETRY_READY: u32 = WM_APP + 4;
 pub(crate) const FIRST_OPEN: u32 = WM_APP + 5;
 const FIRST_PANEL: u32 = WM_APP + 6;
+pub(crate) const INDICATOR_CLICK: u32 = WM_APP + 7;
+const PRIVACY_UPDATED: u32 = WM_APP + 8;
 
 pub fn run(
     background: Option<Box<dyn TrayBackground>>,
@@ -209,10 +216,10 @@ pub fn run(
         ball_icon: Cell::new(null_mut()),
         ball_state: RefCell::new(None),
         rotation: RefCell::default(),
-        shell_hover: Cell::new(false),
+        shell_hover: Cell::default(),
         lifecycle: Cell::new(TrayLifecycle::new(MAX_SHELL_ATTEMPTS)),
         taskbar_created_msg,
-        callback_msg: CALLBACK_MESSAGE,
+        rich_callbacks: Cell::new(false),
         timer_armed: Cell::new(false),
         summary_timer_armed: Cell::new(false),
         console_detached: Cell::new(false),
@@ -225,6 +232,7 @@ pub fn run(
         character: RefCell::new(None),
         notices: RefCell::default(),
         private: Cell::new(false),
+        menu: Cell::new(MenuState::Closed),
         requests,
         background: RefCell::new(background),
         background_started: Cell::new(false),
@@ -378,10 +386,10 @@ struct TrayRuntime {
     ball_icon: Cell<HICON>,
     ball_state: RefCell<Option<BallState>>,
     rotation: RefCell<crate::ring::strip::Rotation>,
-    shell_hover: Cell<bool>,
+    shell_hover: Cell<Hover>,
     lifecycle: Cell<TrayLifecycle>,
     taskbar_created_msg: u32,
-    callback_msg: u32,
+    rich_callbacks: Cell<bool>,
     timer_armed: Cell<bool>,
     summary_timer_armed: Cell<bool>,
     console_detached: Cell<bool>,
@@ -394,6 +402,7 @@ struct TrayRuntime {
     character: RefCell<Option<Rc<character_window::CharacterWindow>>>,
     notices: RefCell<alerts::Notices>,
     private: Cell<bool>,
+    menu: Cell<MenuState>,
     requests: Rc<RefCell<Vec<Request>>>,
     background: RefCell<Option<Box<dyn TrayBackground>>>,
     background_started: Cell<bool>,
@@ -407,9 +416,10 @@ fn start_background(runtime: &TrayRuntime) {
     if let Some(service) = runtime.background.borrow_mut().as_mut() {
         let notify = runtime.hwnd as isize;
         crate::taskbar::trace("startup", None, std::time::Duration::ZERO);
-        service.start_with_first_panel(Box::new(move || {
-            crate::taskbar::post_owned(notify, FIRST_PANEL)
-        }));
+        service.start_with_panel_events(
+            Box::new(move || crate::taskbar::post_owned(notify, FIRST_PANEL)),
+            Box::new(move || crate::taskbar::post_owned(notify, PRIVACY_UPDATED)),
+        );
     }
 }
 
@@ -484,17 +494,14 @@ fn copy_wide_fixed(dest: &mut [u16], text: &str) {
     }
 }
 
-unsafe fn notify_data(hwnd: HWND, hicon: HICON, tip: &str) -> NOTIFYICONDATAW {
-    let mut sz_tip = [0u16; 128];
-    copy_wide_fixed(&mut sz_tip, tip);
+fn notify_data(hwnd: HWND, hicon: HICON) -> NOTIFYICONDATAW {
     NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: TRAY_ICON_ID,
-        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uFlags: NIF_MESSAGE | NIF_ICON,
         uCallbackMessage: CALLBACK_MESSAGE,
         hIcon: hicon,
-        szTip: sz_tip,
         ..Default::default()
     }
 }
@@ -503,11 +510,27 @@ unsafe fn notify_data(hwnd: HWND, hicon: HICON, tip: &str) -> NOTIFYICONDATAW {
 // This also applies when Explorer recreates a previously hidden registration.
 fn register_shell(runtime: &TrayRuntime, operation: u32) -> bool {
     let hidden = runtime.background.try_borrow().is_ok_and(|bg| bg.is_some());
-    generic_shell(runtime, operation, hidden)
+    if !generic_shell(runtime, operation, hidden) {
+        return false;
+    }
+    // The negotiated version is lost on each NIM_ADD. Explorer can also
+    // preserve an icon on TaskbarCreated; negotiate on that path as well.
+    let mut data = notify_data(runtime.hwnd, null_mut());
+    data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+    let rich = unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data) } != 0;
+    runtime.rich_callbacks.set(rich);
+    // Version 4 keeps an accessible name without NIF_SHOWTIP. Clear it on
+    // legacy shells so they don't open a native tooltip over our card.
+    data.uFlags = NIF_TIP;
+    if rich {
+        copy_wide_fixed(&mut data.szTip, TOOLTIP);
+    }
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    true
 }
 
 fn generic_shell(runtime: &TrayRuntime, operation: u32, hidden: bool) -> bool {
-    let mut data = unsafe { notify_data(runtime.hwnd, runtime.icon.get(), TOOLTIP) };
+    let mut data = notify_data(runtime.hwnd, runtime.icon.get());
     data.uFlags |= NIF_STATE;
     data.dwStateMask = NIS_HIDDEN;
     data.dwState = if hidden { NIS_HIDDEN } else { 0 };
@@ -606,20 +629,25 @@ fn refresh_summary(runtime: &TrayRuntime, cause: Refresh) {
 fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
     // 后台任务可能正被 start/stop 借用，此时跳过本次刷新，避免借用冲突。
     // 只读一次 panel，摘要与账号读数来自同一份快照。
-    let geometry_only = matches!(cause, Refresh::GeometryReady | Refresh::FirstOpen);
+    let panel_only = matches!(
+        cause,
+        Refresh::GeometryReady | Refresh::FirstOpen | Refresh::Relayout
+    );
     let (panel, updates) = match runtime.background.try_borrow() {
         Ok(background) => match background.as_ref() {
             Some(service) => {
-                if geometry_only {
+                if panel_only {
                     (service.panel(), None)
                 } else {
                     let snapshot = service.snapshot();
-                    let hover = cause == Refresh::Relayout;
-                    let updates = (!hover).then(|| (snapshot.settings, service.take_events()));
-                    (snapshot.panel, updates)
+                    (
+                        snapshot.panel,
+                        Some((snapshot.settings, service.take_events())),
+                    )
                 }
             }
-            // 没有注入后台任务时不显示摘要，也不提示。
+            // Running without a usable data directory still has a product tip.
+            None if runtime.shell_hover.get() != Hover::Idle => (Panel::default(), None),
             None => return,
         },
         Err(_) => return,
@@ -631,18 +659,31 @@ fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
             panel.language.is_en(),
         );
     }
+    let privacy_changed = updates
+        .as_ref()
+        .is_some_and(|(settings, _)| settings.privacy != runtime.private.get());
+    if privacy_changed {
+        cancel_privacy_menu(runtime);
+    }
+    let entered_privacy = privacy_changed && !runtime.private.get();
+    if entered_privacy {
+        dismiss_tooltip(runtime);
+        crate::dashboard::close_unprotected(runtime.hwnd);
+    }
     let window = runtime.overlay.borrow().clone();
-    let hovering = if let Some(w) = window.as_ref().filter(|w| w.reserved()) {
-        runtime.shell_hover.set(false);
-        w.hovering()
+    // Only check the pointer after the Shell has reported activity. A
+    // missing close event (e.g. the overflow flyout closed) cannot pin a tip.
+    let anchor = if runtime.shell_hover.get() != Hover::Idle && !runtime.shell_hidden.get() {
+        notification_area::under_pointer(runtime.hwnd)
     } else {
-        // Shell sends moves but no leave. Only query its bounds after a move
-        // over the fallback and while there is an actual rotation to pause.
-        let inside =
-            runtime.shell_hover.get() && panel.indicators.len() > 1 && shell_hovering(runtime.hwnd);
-        runtime.shell_hover.set(inside);
-        inside
+        None
     };
+    if anchor.is_none() && runtime.shell_hover.get() != Hover::Idle {
+        shell_input(runtime, Input::Leave);
+    }
+    let hovering = window.as_ref().is_some_and(|w| w.hovering())
+        || anchor.is_some()
+            && matches!(runtime.shell_hover.get(), Hover::Tracking | Hover::Preview);
     let page = runtime
         .rotation
         .borrow_mut()
@@ -662,22 +703,23 @@ fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
         return;
     }
     if !window.as_ref().is_some_and(|w| w.reserved()) {
-        update_ball(runtime, BallState::new(&panel, page, icon::light()));
+        let shows_account = update_ball(runtime, BallState::new(&panel, page, icon::light()));
+        if let (Some(anchor), Some(window)) = (anchor, &window)
+            && runtime.shell_hover.get() == Hover::Preview
+            && !runtime.shell_hidden.get()
+        {
+            window.show_shell_tip(anchor, &panel, shows_account.then_some(page));
+        }
     }
     let Some((settings, ui_events)) = updates else {
         return;
     };
-    let entered_privacy = settings.privacy && !runtime.private.get();
-    if entered_privacy {
-        if let Some(window) = &window {
-            window.hide_tooltip();
-        }
-        crate::dashboard::close_unprotected(runtime.hwnd);
-    }
-    runtime.private.set(settings.privacy);
     let details = runtime.details.borrow().clone();
     if let Some(details) = details {
         details.update(&panel);
+        if entered_privacy {
+            details.flush_redraw();
+        }
     }
     if let Some(client) = runtime.settings_window.borrow_mut().as_mut() {
         client.update(&panel, settings.privacy);
@@ -695,6 +737,7 @@ fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
     if quiet || entered_privacy || !settings.alerts.toast_enabled {
         runtime.notices.take();
     }
+    runtime.private.set(settings.privacy);
     if !quiet && (!ui_events.is_empty() || !runtime.notices.borrow().is_empty()) {
         handle_ui_events(runtime, &settings, &panel, ui_events);
     }
@@ -799,6 +842,28 @@ fn apply_requests(runtime: &TrayRuntime) {
     }
 }
 
+// TrackPopupMenuEx runs a nested loop which can receive a settings save.
+// Never leave a live command based on a superseded privacy checkmark.
+fn cancel_privacy_menu(runtime: &TrayRuntime) {
+    if let MenuState::Open(Some(_)) = runtime.menu.get() {
+        runtime.menu.set(MenuState::Open(None));
+        unsafe { EndMenu() };
+    }
+}
+
+fn dispatch(runtime: &TrayRuntime, action: Action) -> bool {
+    let edits_privacy = action.edits_privacy();
+    let accepted = runtime.background.try_borrow().is_ok_and(|background| {
+        background
+            .as_ref()
+            .is_some_and(|service| service.dispatch(action))
+    });
+    if accepted && edits_privacy {
+        cancel_privacy_menu(runtime);
+    }
+    accepted
+}
+
 fn apply_request(runtime: &TrayRuntime, request: Request) {
     match request {
         Request::Action(action) => {
@@ -810,14 +875,7 @@ fn apply_request(runtime: &TrayRuntime, request: Request) {
                 } => Some((*provider, *account_id)),
                 _ => None,
             };
-            // dispatch 非阻塞；借用失败说明后台正被 start/stop 使用。
-            let accepted = match runtime.background.try_borrow() {
-                Ok(background) => background
-                    .as_ref()
-                    .map(|service| service.dispatch(action))
-                    .unwrap_or(false),
-                Err(_) => false,
-            };
+            let accepted = dispatch(runtime, action);
             if accepted && let Some((provider, id)) = muted {
                 runtime.notices.borrow_mut().dismiss(provider, id);
                 let window = runtime.character.borrow().clone();
@@ -882,6 +940,14 @@ fn settings_events(runtime: &TrayRuntime) {
                 break;
             }
             Some(Ok(Reply::Save(form))) if form.validate() => save_settings(runtime, *form),
+            Some(Ok(Reply::PrivacyApplied(enabled))) => {
+                if let Some(client) = runtime.settings_window.borrow_mut().as_mut() {
+                    client.acknowledge_privacy(enabled);
+                }
+                if enabled != runtime.private.get() {
+                    refresh_summary(runtime, Refresh::Poll);
+                }
+            }
             Some(Ok(Reply::InstallerReady)) => {
                 // Normal shutdown closes the editor pipe and flushes the monitor.
                 request_destroy(runtime);
@@ -969,13 +1035,7 @@ fn save_settings(runtime: &TrayRuntime, mut form: agentmochi_core::settings::Set
             }
         }
     }
-    let accepted = match runtime.background.try_borrow() {
-        Ok(background) => background
-            .as_ref()
-            .map(|service| service.dispatch(Action::ApplySettings(Box::new(form))))
-            .unwrap_or(false),
-        Err(_) => false,
-    };
+    let accepted = dispatch(runtime, Action::ApplySettings(Box::new(form)));
     if !accepted && let Some(client) = runtime.settings_window.borrow().as_ref() {
         client.error("设置队列暂时繁忙，请稍后重试。".to_owned());
     }
@@ -1010,11 +1070,8 @@ fn open_dashboard(runtime: &TrayRuntime) {
 }
 
 fn open_dashboard_at(runtime: &TrayRuntime, account: Option<u64>) {
-    let overlay = runtime.overlay.borrow().clone();
-    if let Some(overlay) = overlay {
-        // Keyboard and second-instance activation need not move the pointer.
-        overlay.hide_tooltip();
-    }
+    // Keyboard and second-instance activation need not move the pointer.
+    dismiss_tooltip(runtime);
     let snapshot = runtime
         .background
         .borrow()
@@ -1061,54 +1118,52 @@ fn hide_shell(runtime: &TrayRuntime) -> bool {
         return false;
     }
     runtime.shell_hidden.set(true);
+    shell_input(runtime, Input::Leave);
     true
 }
 
-fn shell_hovering(hwnd: HWND) -> bool {
-    let id = NOTIFYICONIDENTIFIER {
-        cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
-        hWnd: hwnd,
-        uID: TRAY_ICON_ID,
-        ..Default::default()
-    };
-    let mut rect = Default::default();
-    let mut point = POINT::default();
-    unsafe {
-        Shell_NotifyIconGetRect(&id, &mut rect) == 0
-            && GetCursorPos(&mut point) != 0
-            && (rect.left..rect.right).contains(&point.x)
-            && (rect.top..rect.bottom).contains(&point.y)
+fn dismiss_tooltip(runtime: &TrayRuntime) {
+    if runtime.shell_hover.get() != Hover::Idle {
+        runtime.shell_hover.set(Hover::Dismissed);
+    }
+    let overlay = runtime.overlay.borrow().clone();
+    if let Some(window) = overlay {
+        window.dismiss_tooltip();
+    }
+}
+
+fn shell_input(runtime: &TrayRuntime, input: Input) {
+    // Legacy callbacks lack a leave event. A preview always needs a watchdog.
+    if matches!(input, Input::Track | Input::Preview) && !arm_summary_timer(runtime) {
+        return;
+    }
+    let previous = runtime.shell_hover.get();
+    let next = previous.advance(input);
+    runtime.shell_hover.set(next);
+    match input {
+        Input::Leave if previous == Hover::Preview => dismiss_tooltip(runtime),
+        Input::Open => open_dashboard(runtime),
+        Input::Menu => show_menu(runtime, true),
+        Input::Preview if next == Hover::Preview && previous != next => {
+            refresh_summary(runtime, Refresh::Relayout);
+        }
+        _ => {}
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct BallState {
     face: Face,
-    tip: String,
     account: Option<u64>,
 }
 
 impl BallState {
     fn new(panel: &Panel, page: usize, light: bool) -> Self {
         let face = Face::at(panel, page, light);
-        let tip = if face.is_provider() {
-            Self::account_tip(panel, page)
-        } else {
-            TOOLTIP.to_owned()
-        };
         Self {
             account: panel.account_at(page).filter(|_| face.is_provider()),
             face,
-            tip,
         }
-    }
-
-    fn account_tip(panel: &Panel, page: usize) -> String {
-        crate::interact::ring_tip_at(panel, page)
-            .iter()
-            .map(crate::interact::TipLine::plain)
-            .collect::<Vec<_>>()
-            .join("\n")
     }
 
     fn changes(&self, previous: Option<&Self>, hidden: bool) -> u32 {
@@ -1116,24 +1171,22 @@ impl BallState {
         if previous.is_none_or(|p| p.face != self.face) {
             flags |= NIF_ICON;
         }
-        if hidden || previous.is_none_or(|p| p.tip != self.tip) {
-            flags |= NIF_TIP;
-        }
         flags
     }
 }
 
-fn update_ball(runtime: &TrayRuntime, state: BallState) {
+fn update_ball(runtime: &TrayRuntime, state: BallState) -> bool {
+    let shows_account = state.account.is_some();
     let flags = state.changes(
         runtime.ball_state.borrow().as_ref(),
         runtime.shell_hidden.get(),
     );
     if flags == 0 {
-        // Account identity can change even if the tooltip and pixels did not.
+        // Account identity can change without changing the icon pixels.
         runtime.ball_state.replace(Some(state));
-        return;
+        return shows_account;
     }
-    // Publish icon, tip and visibility in ONE Shell update. In particular,
+    // Publish icon and visibility in ONE Shell update. In particular,
     // never show the old brand first and then replace it with a provider.
     let mut handle = runtime.ball_icon.get();
     let changed = flags & NIF_ICON != 0;
@@ -1141,11 +1194,11 @@ fn update_ball(runtime: &TrayRuntime, state: BallState) {
         let Ok(next) = create_pixels(state.face.pixels(icon::ICON_SIZE, false)) else {
             // Retain access to the generic tray even if allocating a new icon fails.
             let _ = generic_shell(runtime, NIM_MODIFY, false);
-            return;
+            return false;
         };
         handle = next;
     }
-    let mut data = unsafe { notify_data(runtime.hwnd, handle, &state.tip) };
+    let mut data = notify_data(runtime.hwnd, handle);
     data.uFlags = flags;
     data.dwStateMask = NIS_HIDDEN;
     data.dwState = 0;
@@ -1155,7 +1208,7 @@ fn update_ball(runtime: &TrayRuntime, state: BallState) {
                 DestroyIcon(handle);
             }
         }
-        return;
+        return false;
     }
     runtime.shell_hidden.set(false);
     if changed {
@@ -1167,6 +1220,7 @@ fn update_ball(runtime: &TrayRuntime, state: BallState) {
         }
     }
     runtime.ball_state.replace(Some(state));
+    shows_account
 }
 
 fn detach_console(runtime: &TrayRuntime) {
@@ -1263,6 +1317,7 @@ fn handle_timer(runtime: &TrayRuntime) {
 }
 
 fn handle_taskbar_created(runtime: &TrayRuntime) {
+    shell_input(runtime, Input::Leave);
     let window = runtime.overlay.borrow().clone();
     if let Some(window) = window {
         window.reset_child();
@@ -1307,6 +1362,10 @@ unsafe extern "system" fn wnd_proc(
     }
     let runtime = unsafe { &*ptr };
     match msg {
+        PRIVACY_UPDATED => {
+            refresh_summary(runtime, Refresh::Poll);
+            0
+        }
         FIRST_PANEL => {
             if runtime.summary_timer_armed.get() {
                 crate::taskbar::trace("first-panel", None, std::time::Duration::ZERO);
@@ -1379,30 +1438,32 @@ unsafe extern "system" fn wnd_proc(
             handle_destroy(runtime);
             0
         }
-        _ => {
-            if msg == runtime.callback_msg {
-                if (lparam as u32) & 0xffff
-                    == windows_sys::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE
-                {
-                    runtime.shell_hover.set(true);
-                } else if (lparam as u32) & 0xffff
-                    == windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP
-                {
-                    open_dashboard(runtime);
-                } else if (lparam as u32) & 0xFFFF == WM_RBUTTONUP {
-                    show_menu(runtime);
-                }
-                0
-            } else if msg == REQUEST_MESSAGE {
-                apply_requests(runtime);
-                0
-            } else if runtime.taskbar_created_msg != 0 && msg == runtime.taskbar_created_msg {
-                handle_taskbar_created(runtime);
-                0
-            } else {
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        INDICATOR_CLICK => {
+            match lparam as u32 {
+                WM_LBUTTONUP => open_dashboard(runtime),
+                WM_RBUTTONUP => show_menu(runtime, false),
+                _ => {}
             }
+            0
         }
+        CALLBACK_MESSAGE => {
+            if !runtime.shell_hidden.get()
+                && let Some(input) =
+                    notification_area::input(runtime.rich_callbacks.get(), wparam, lparam)
+            {
+                shell_input(runtime, input);
+            }
+            0
+        }
+        REQUEST_MESSAGE => {
+            apply_requests(runtime);
+            0
+        }
+        _ if runtime.taskbar_created_msg != 0 && msg == runtime.taskbar_created_msg => {
+            handle_taskbar_created(runtime);
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 
@@ -1473,21 +1534,80 @@ fn handle_autostart(hwnd: HWND, exe: &Path) {
     }
 }
 
-fn show_menu(runtime: &TrayRuntime) {
+fn confirmed_privacy(
+    saved: Option<bool>,
+    applied: bool,
+    refreshing: bool,
+    editor_ready: bool,
+) -> Option<bool> {
+    saved.filter(|value| *value == applied && !refreshing && editor_ready)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuState {
+    Closed,
+    /// Only a command with an unchanged, confirmed privacy value is actionable.
+    Open(Option<bool>),
+}
+
+fn menu_privacy(runtime: &TrayRuntime) -> Option<bool> {
+    let saved = runtime
+        .background
+        .try_borrow()
+        .ok()?
+        .as_ref()?
+        .menu_privacy();
+    let applied = runtime.private.get();
+    let editor_ready = runtime.settings_window.try_borrow().is_ok_and(|slot| {
+        slot.as_ref()
+            .is_none_or(|client| client.privacy_applied(applied))
+    });
+    confirmed_privacy(saved, applied, runtime.refreshing.get(), editor_ready)
+}
+
+fn menu_position(hwnd: HWND, from_shell: bool) -> POINT {
+    let mut point = POINT::default();
+    unsafe {
+        GetCursorPos(&mut point);
+    }
+    // Shift+F10 can arrive with the pointer on another monitor.
+    if from_shell
+        && let Some(rect) = notification_area::bounds(hwnd)
+        && !rect.contains_point(point.x, point.y)
+    {
+        point = POINT {
+            x: rect.left,
+            y: rect.top,
+        };
+    }
+    point
+}
+
+fn show_menu(runtime: &TrayRuntime, from_shell: bool) {
+    if runtime.menu.get() != MenuState::Closed {
+        return;
+    }
+    dismiss_tooltip(runtime);
+    if !runtime.summary_timer_armed.get() {
+        arm_summary_timer(runtime);
+        refresh_summary(runtime, Refresh::Poll);
+    }
     let hwnd = runtime.hwnd;
+    let point = menu_position(hwnd, from_shell);
+    unsafe { SetForegroundWindow(hwnd) };
+    if runtime.destroyed.get() {
+        return;
+    }
     let exe = runtime.exe.clone();
     let view = autostart::view(&HkcuRun, &exe);
-    // 面板只读内存；借用失败时按默认偏好显示，不阻塞菜单。
-    let panel = match runtime.background.try_borrow() {
-        Ok(background) => background.as_ref().map(|service| {
-            let panel = service.panel();
-            let language = panel.language;
-            (panel, language)
-        }),
-        Err(_) => None,
-    }
-    .unwrap_or_else(|| (Panel::default(), Language::ZhCn));
-    let (panel, language) = (panel.0, panel.1);
+    let panel = runtime
+        .background
+        .try_borrow()
+        .ok()
+        .and_then(|bg| bg.as_ref().map(|s| s.panel()))
+        .unwrap_or_default();
+    let private = menu_privacy(runtime);
+    let language = panel.language;
     let model = menu::model_for(&view, &panel, language);
     let hmenu = unsafe { CreatePopupMenu() };
     if hmenu.is_null() {
@@ -1498,6 +1618,13 @@ fn show_menu(runtime: &TrayRuntime) {
         append_menu(hmenu, MF_STRING, ID_REFRESH_PICK, model.refresh);
         append_menu(hmenu, MF_STRING, ID_OVERVIEW, model.overview);
         append_menu(hmenu, MF_STRING, ID_SETTINGS, model.settings);
+        let flags = MF_STRING
+            | match private {
+                Some(true) => MF_CHECKED,
+                Some(false) => 0,
+                None => MF_GRAYED,
+            };
+        append_menu(hmenu, flags, ID_PRIVACY, model.privacy);
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
         append_menu(hmenu, MF_STRING, ID_ABOUT, model.about);
         let flags = if model.autostart_checked {
@@ -1509,11 +1636,7 @@ fn show_menu(runtime: &TrayRuntime) {
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
         append_menu(hmenu, MF_STRING, ID_EXIT, model.exit);
     }
-    let mut point = POINT { x: 0, y: 0 };
-    unsafe {
-        GetCursorPos(&mut point);
-        SetForegroundWindow(hwnd);
-    }
+    runtime.menu.set(MenuState::Open(private));
     let command = unsafe {
         TrackPopupMenuEx(
             hmenu,
@@ -1524,12 +1647,16 @@ fn show_menu(runtime: &TrayRuntime) {
             null(),
         )
     } as u32;
+    let previous_menu = runtime.menu.replace(MenuState::Closed);
     unsafe {
         PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(hmenu);
     }
     if runtime.destroyed.get() {
         return;
+    }
+    if command == 0 && from_shell && !runtime.shell_hidden.get() {
+        unsafe { Shell_NotifyIconW(NIM_SETFOCUS, &notify_data(hwnd, null_mut())) };
     }
     match command {
         ID_SHOW => post_request(
@@ -1538,6 +1665,20 @@ fn show_menu(runtime: &TrayRuntime) {
             Request::Action(Action::Visible(!panel.preferences.visible)),
         ),
         ID_REFRESH_PICK => post_request(hwnd, &runtime.requests, Request::OpenForRefresh),
+        ID_PRIVACY => {
+            if let MenuState::Open(Some(enabled)) = previous_menu
+                && menu_privacy(runtime) == Some(enabled)
+            {
+                // Mark the write pending before another menu can be opened.
+                apply_request(
+                    runtime,
+                    Request::Action(Action::SetPrivacy {
+                        enabled: !enabled,
+                        language,
+                    }),
+                );
+            }
+        }
         ID_OVERVIEW => open_dashboard(runtime),
         ID_SETTINGS => post_request(hwnd, &runtime.requests, Request::OpenSettings),
         ID_ABOUT => show_message(
@@ -1562,6 +1703,26 @@ mod desktop_notify;
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn checkmark_waits_for_a_saved_and_applied_policy() {
+        for enabled in [true, false] {
+            assert_eq!(confirmed_privacy(None, enabled, false, true), None);
+            assert_eq!(
+                confirmed_privacy(Some(enabled), !enabled, false, true),
+                None
+            );
+            assert_eq!(confirmed_privacy(Some(enabled), enabled, true, true), None);
+            assert_eq!(
+                confirmed_privacy(Some(enabled), enabled, false, false),
+                None
+            );
+            assert_eq!(
+                confirmed_privacy(Some(enabled), enabled, false, true),
+                Some(enabled)
+            );
+        }
+    }
 
     #[test]
     fn mutex_name_is_session_local() {
@@ -1643,7 +1804,7 @@ mod tests {
         panel.preferences.mode = SummaryMode::Ball;
         panel.summary.visible = true;
         let empty = BallState::new(&panel, 0, true);
-        assert_eq!(empty.tip, TOOLTIP);
+        assert_eq!(empty.account, None);
         panel.indicators.push(crate::Indicator {
             account_id: 3,
             ..Default::default()
@@ -1654,29 +1815,30 @@ mod tests {
             percent: Some(42),
             tone: Tone::Green,
         });
-        let mut shown = BallState::new(&panel, 0, true);
-        shown.tip = "Claude 42%".into();
-        assert_eq!(shown.changes(None, true), NIF_ICON | NIF_STATE | NIF_TIP);
-        assert_eq!(
-            shown.changes(Some(&empty), true),
-            NIF_ICON | NIF_STATE | NIF_TIP
-        );
+        let shown = BallState::new(&panel, 0, true);
+        assert_eq!(shown.account, Some(3));
+        assert_eq!(shown.changes(None, true), NIF_ICON | NIF_STATE);
+        assert_eq!(shown.changes(Some(&empty), true), NIF_ICON | NIF_STATE);
         assert_eq!(shown.changes(Some(&shown), false), 0);
-        assert_eq!(shown.changes(Some(&shown), true), NIF_STATE | NIF_TIP);
-        let mut tick = BallState::new(&panel, 0, true);
-        tick.tip = "Claude 42% 1 min".into();
-        assert_eq!(tick.changes(Some(&shown), false), NIF_TIP);
+        assert_eq!(shown.changes(Some(&shown), true), NIF_STATE);
+        panel.indicators[0].account_id = 4;
+        let tick = BallState::new(&panel, 0, true);
+        assert_eq!(tick.account, Some(4));
+        assert_eq!(tick.changes(Some(&shown), false), 0);
         panel.preferences.visible = false;
         let private = BallState::new(&panel, 0, true);
         assert_eq!(private, empty);
-        assert_eq!(
-            private.changes(Some(&shown), true),
-            NIF_ICON | NIF_TIP | NIF_STATE
-        );
+        assert_eq!(private.changes(Some(&shown), true), NIF_ICON | NIF_STATE);
     }
 
     #[test]
-    fn tooltip_fits_and_is_truncated_with_null() {
+    fn shell_payload_has_no_native_popup_or_readings() {
+        let data = notify_data(null_mut(), null_mut());
+        assert_eq!(
+            data.uFlags & (NIF_TIP | windows_sys::Win32::UI::Shell::NIF_SHOWTIP),
+            0
+        );
+        assert_eq!(data.szTip, [0; 128]);
         let mut tip = [1u16; 4];
         copy_wide_fixed(&mut tip, "abcdefgh");
         assert_eq!(tip, [b'a' as u16, b'b' as u16, b'c' as u16, 0]);

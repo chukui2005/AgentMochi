@@ -139,6 +139,7 @@ impl TipLine {
         }
     }
 
+    #[cfg(test)]
     pub fn plain(&self) -> String {
         [self.label.as_str(), &self.value, &self.note]
             .into_iter()
@@ -170,6 +171,10 @@ pub(crate) fn ring_tip(panel: &Panel) -> Vec<TipLine> {
     ring_tip_at(panel, 0)
 }
 
+pub(crate) fn product_tip() -> Vec<TipLine> {
+    vec![TipLine::heading(crate::tray::TOOLTIP)]
+}
+
 pub(crate) fn ring_tip_at(panel: &Panel, index: usize) -> Vec<TipLine> {
     // A stale selection must never reveal a different account of the same service.
     let row = panel.summary.cells.get(index).and_then(|cell| {
@@ -180,7 +185,7 @@ pub(crate) fn ring_tip_at(panel: &Panel, index: usize) -> Vec<TipLine> {
         })
     });
     let Some(row) = row else {
-        return vec![TipLine::heading(crate::tray::TOOLTIP)];
+        return product_tip();
     };
     let hover = &row.hover;
     let mut title = TipLine::heading(account_name(panel, row));

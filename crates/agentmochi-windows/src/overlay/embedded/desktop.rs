@@ -50,7 +50,7 @@ impl Fixture {
             );
             assert!(!inbox.is_null());
             let slot = crate::tray::InstanceLock::fixture_slot(inbox);
-            let overlay = Overlay::with_slot(inbox, Default::default(), slot).unwrap();
+            let overlay = Overlay::with_slot(inbox, Default::default(), Some(slot)).unwrap();
             let dpi = GetDpiForWindow(inbox);
             let height = scale(48, dpi);
             let width = screen.width();
@@ -325,6 +325,33 @@ fn desktop_auxiliary_windows_are_created_once_and_released() {
         assert_ne!(unsafe { IsWindow(tip) }, 0);
         assert_eq!(unsafe { IsWindowVisible(tip) }, 0);
     }
+
+    let fallback = Overlay::with_slot(f.inbox, Default::default(), None).unwrap();
+    fallback.refresh(&off, 0, true, || panic!("unexpected fallback reservation"));
+    assert!(!fallback.reserved());
+    assert!(fallback.shared.existing_tip().is_none());
+    let anchor = Rect::new(
+        f.screen.right - 40,
+        f.screen.bottom - 40,
+        f.screen.right,
+        f.screen.bottom,
+    );
+    let foreground = unsafe { GetForegroundWindow() };
+    fallback.show_shell_tip(anchor, &off, None);
+    let popup = fallback.shared.existing_tip().unwrap().hwnd;
+    assert_ne!(unsafe { IsWindowVisible(popup) }, 0);
+    assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+    assert_eq!(unsafe { GetDpiForWindow(popup) }, f.dpi);
+    assert!(f.screen.contains(bounds(popup).unwrap()));
+    fallback.show_shell_tip(Rect::default(), &off, None);
+    assert_eq!(unsafe { IsWindowVisible(popup) }, 0);
+    fallback.show_shell_tip(anchor, &off, Some(0));
+    assert_eq!(fallback.shared.existing_tip().unwrap().hwnd, popup);
+    fallback.hide_tooltip();
+    assert_eq!(unsafe { IsWindowVisible(popup) }, 0);
+    fallback.destroy();
+    assert_eq!(unsafe { IsWindow(popup) }, 0);
+
     let shared = Rc::downgrade(&view.shared);
     drop(f);
     assert!(shared.upgrade().is_none());
@@ -396,7 +423,7 @@ fn desktop_parallel_taskbar_tracks_siblings_and_routes_each_hit() {
             SendMessageW(window, WM_MOUSELEAVE_MSG, 0, 0);
         }
         assert_eq!(
-            f.receive(crate::tray::CALLBACK_MESSAGE),
+            f.receive(crate::tray::INDICATOR_CLICK),
             WM_RBUTTONUP as isize
         );
     }
@@ -480,7 +507,7 @@ fn desktop_wide_taskbar_resizes_the_same_child_and_routes_clicks() {
                 SendMessageW(window, action, 0, pos);
                 SendMessageW(window, WM_MOUSELEAVE_MSG, 0, 0);
             }
-            assert_eq!(f.receive(crate::tray::CALLBACK_MESSAGE), action as isize);
+            assert_eq!(f.receive(crate::tray::INDICATOR_CLICK), action as isize);
         }
         if style == IndicatorStyle::Progress {
             // Reduce the measured gap to 48 DIP, then reopen it. UIA should

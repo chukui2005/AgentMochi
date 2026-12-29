@@ -54,6 +54,7 @@ enum Input {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Reply {
     InstallerReady,
+    PrivacyApplied(bool),
     Save(Box<SettingsForm>),
     Details(u64),
     Created,
@@ -88,6 +89,7 @@ pub(crate) struct Client {
     tx: SyncSender<Input>,
     pub replies: Receiver<Reply>,
     privacy: bool,
+    privacy_pending: bool,
     links: Links,
     providers: Vec<Provider>,
     notice: String,
@@ -177,6 +179,7 @@ impl Client {
             tx,
             replies,
             privacy,
+            privacy_pending: false,
             links,
             providers,
             notice,
@@ -194,6 +197,16 @@ impl Client {
             Err(mpsc::TrySendError::Disconnected(_))
         )
     }
+    pub fn acknowledge_privacy(&mut self, applied: bool) {
+        if self.privacy == applied {
+            self.privacy_pending = false;
+        }
+    }
+
+    pub fn privacy_applied(&self, value: bool) -> bool {
+        !self.privacy_pending && self.privacy == value
+    }
+
     pub fn update(&mut self, panel: &crate::Panel, privacy: bool) {
         let notice = panel.notice.as_str();
         let links = panel.sprite_links;
@@ -206,8 +219,14 @@ impl Client {
         {
             self.providers = providers;
         }
-        if self.privacy != privacy && self.tx.try_send(Input::Privacy(privacy)).is_ok() {
+        // Only one outstanding change. Its acknowledgement wakes the parent
+        // to send a newer setting even when the regular timer is unavailable.
+        if !self.privacy_pending
+            && self.privacy != privacy
+            && self.tx.try_send(Input::Privacy(privacy)).is_ok()
+        {
             self.privacy = privacy;
+            self.privacy_pending = true;
         }
         let links = if privacy { Links::default() } else { links };
         if self.links != links && self.tx.try_send(Input::Sprites(Box::new(links))).is_ok() {
@@ -307,7 +326,11 @@ pub fn run(creator: AccountCreator, mut services: crate::services::Services) -> 
                     Input::Notice(s) => window.update_notice(&s),
                     Input::Sprites(links) => window.update_links(*links),
                     Input::Providers(providers) => window.update_providers(providers),
-                    Input::Privacy(enabled) => window.update_privacy(enabled),
+                    Input::Privacy(enabled) => {
+                        window.update_privacy(enabled);
+                        window.flush_redraw();
+                        reply(Reply::PrivacyApplied(enabled))?;
+                    }
                     Input::Error(s) => window.set_notice(Some(s)),
                     Input::Start(..) => return Err(invalid()),
                 }
@@ -359,6 +382,12 @@ mod tests {
         assert!(matches!(
             receive(&mut out.as_slice()),
             Ok(Reply::Details(7))
+        ));
+        let mut out = vec![];
+        send(&mut out, &Reply::PrivacyApplied(true)).unwrap();
+        assert!(matches!(
+            receive(&mut out.as_slice()),
+            Ok(Reply::PrivacyApplied(true))
         ));
     }
 }

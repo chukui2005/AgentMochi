@@ -4,6 +4,8 @@
 //! 授权文件与调度状态位于 %APPDATA% 私有目录，按服务与内部账号隔离。
 
 mod alert_queue;
+mod publication;
+use publication::Publication;
 pub(crate) mod runtime;
 
 use agentmochi_adapters::{
@@ -14,7 +16,7 @@ use agentmochi_core::{
     model::{Account, Provider},
     scheduler::{AccountSchedule, AttemptOutcome},
     settings::{Settings, SettingsStore, localized},
-    summary::{MAX_PINS, Summary},
+    summary::{MAX_PINS, Preferences, Summary},
 };
 use agentmochi_windows::{Action, AlertChange, Panel, TraySnapshot};
 use std::{
@@ -742,7 +744,7 @@ pub struct MonitorService {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     done: Option<std::sync::mpsc::Receiver<()>>,
-    snapshot: Arc<RwLock<TraySnapshot>>,
+    snapshot: Arc<RwLock<Publication>>,
     notice: Arc<Mutex<String>>,
     summary_stop: Arc<AtomicBool>,
     summary_wake: Option<SyncSender<()>>,
@@ -777,11 +779,11 @@ impl MonitorService {
             stop: Arc::new(AtomicBool::new(false)),
             handle: None,
             done: None,
-            snapshot: Arc::new(RwLock::new(TraySnapshot {
+            snapshot: Arc::new(RwLock::new(Publication::new(TraySnapshot {
                 panel: Panel::default(),
                 settings: Settings::default(),
                 refresh_seconds: 180,
-            })),
+            }))),
             notice: Arc::new(Mutex::new(String::new())),
             summary_stop: Arc::new(AtomicBool::new(false)),
             summary_wake: None,
@@ -800,12 +802,16 @@ impl MonitorService {
         }
     }
 
-    fn current(&self) -> std::sync::RwLockReadGuard<'_, TraySnapshot> {
+    fn current(&self) -> std::sync::RwLockReadGuard<'_, Publication> {
         self.snapshot.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// 轻量摘要后台：只读本地配置、缓存快照与偏好，不联网、不读取凭据。
-    fn spawn_summary(&mut self, ready: Box<dyn FnOnce() + Send>) {
+    fn spawn_summary(
+        &mut self,
+        ready: Box<dyn FnOnce() + Send>,
+        privacy_changed: Box<dyn Fn() + Send>,
+    ) {
         if self.summary_handle.is_some() {
             return;
         }
@@ -823,41 +829,42 @@ impl MonitorService {
             let mut forecast_cache = crate::risk::ForecastCache::default();
             let mut first = Some(ready);
             loop {
-                let text = match notice.lock() {
-                    Ok(guard) => guard.clone(),
-                    Err(poisoned) => poisoned.into_inner().clone(),
-                };
-                let settings = SettingsStore::new(&root).load_or_default();
-                let refresh_seconds = ConfigStore::new(&root)
-                    .load()
-                    .map(|config| config.refresh_seconds)
-                    .unwrap_or(180);
-                let next = crate::panel::build_panel_with_cache(
-                    &root,
-                    crate::quota::now_unix(),
-                    &text,
-                    &settings,
-                    &mut forecast_cache,
-                );
-                // A reader must never combine protected settings with a panel
-                // rendered under the previous policy. Drop old data outside the lock.
-                let previous = std::mem::replace(
-                    &mut *snapshot.write().unwrap_or_else(|e| e.into_inner()),
+                let published = Publication::refresh(&snapshot, || {
+                    let text = match notice.lock() {
+                        Ok(guard) => guard.clone(),
+                        Err(poisoned) => poisoned.into_inner().clone(),
+                    };
+                    let settings = SettingsStore::new(&root).load_or_default();
+                    let refresh_seconds = ConfigStore::new(&root)
+                        .load()
+                        .map(|config| config.refresh_seconds)
+                        .unwrap_or(180);
+                    let next = crate::panel::build_panel_with_cache(
+                        &root,
+                        crate::quota::now_unix(),
+                        &text,
+                        &settings,
+                        &mut forecast_cache,
+                    );
                     TraySnapshot {
                         panel: next,
                         settings,
                         refresh_seconds,
-                    },
-                );
-                drop(previous);
-                if let Some(signal) = first.take()
-                    && !stop.load(Ordering::SeqCst)
-                {
-                    signal();
-                    // The reader applies retention itself. Physical cleanup
-                    // should not delay the first usable taskbar summary.
-                    if !stop.load(Ordering::SeqCst) {
-                        let _ = crate::settings::cleanup_history(&root, crate::quota::now_unix());
+                    }
+                });
+                if let Some(changed) = published {
+                    if let Some(signal) = first.take()
+                        && !stop.load(Ordering::SeqCst)
+                    {
+                        signal();
+                        // The reader applies retention itself. Physical cleanup
+                        // should not delay the first usable taskbar summary.
+                        if !stop.load(Ordering::SeqCst) {
+                            let _ =
+                                crate::settings::cleanup_history(&root, crate::quota::now_unix());
+                        }
+                    } else if changed && !stop.load(Ordering::SeqCst) {
+                        privacy_changed();
                     }
                 }
                 match wake_rx.recv_timeout(SUMMARY_REFRESH) {
@@ -1029,6 +1036,7 @@ impl MonitorService {
         let notice = Arc::clone(&self.notice);
         let wake = self.summary_wake.clone();
         let events = Arc::clone(&self.events);
+        let snapshot = Arc::clone(&self.snapshot);
         self.settings_tx = Some(tx);
         self.settings_done = Some(done_rx);
         self.settings_handle = Some(std::thread::spawn(move || {
@@ -1043,7 +1051,14 @@ impl MonitorService {
                     } => Some((*provider, *account_id)),
                     _ => None,
                 };
+                let privacy = action.edits_privacy();
                 let message = apply_setting(&root, action);
+                if privacy {
+                    snapshot
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .completed();
+                }
                 if let Some((provider, id)) = muted {
                     events.dismiss(provider, id);
                 }
@@ -1162,53 +1177,72 @@ fn refresh_notice(account_id: u64, status: &str) -> String {
     }
 }
 
-/// 沿用 `summary.json` 本地偏好：置顶最多两家且不替换现有置顶，设置立即写回。
+/// 仅任务栏选择动作需要读取 summary.json，其他设置可以独立更新。
+fn update_selection(root: &Path, edit: impl FnOnce(&mut Preferences) -> (bool, String)) -> String {
+    let mut selection = crate::summary::load_preferences(root);
+    let (changed, message) = edit(&mut selection);
+    if changed && crate::summary::save_selection(root, &selection).is_err() {
+        return "无法写入本地偏好".to_owned();
+    }
+    message
+}
+
+fn set_flag(flag: &mut bool, next: bool, on: &str, off: &str) -> (bool, String) {
+    let changed = *flag != next;
+    *flag = next;
+    (changed, if next { on } else { off }.to_owned())
+}
+
 fn apply_setting(root: &Path, action: Action) -> String {
-    let mut preferences = crate::summary::load_preferences(root);
-    let mut changed = false;
-    let message = match action {
-        Action::Pin(provider, pinned) => {
+    match action {
+        Action::SetPrivacy { enabled, language } => {
+            if SettingsStore::new(root).set_privacy(enabled).is_err() {
+                localized(
+                    language,
+                    "未能保存隐私模式，请重试",
+                    "Could not save privacy mode. Try again.",
+                )
+            } else if enabled {
+                localized(language, "隐私模式已开启", "Privacy mode on")
+            } else {
+                localized(language, "隐私模式已关闭", "Privacy mode off")
+            }
+        }
+        Action::Pin(provider, pinned) => update_selection(root, |preferences| {
             let segment = provider_segment(provider);
+            let pins = &mut preferences.pins;
             if pinned {
-                if preferences.pins.contains(&provider) {
-                    format!("{segment} 已在置顶")
-                } else if preferences.pins.len() >= MAX_PINS {
-                    "最多置顶两家服务，未更换现有置顶".to_owned()
+                if pins.contains(&provider) {
+                    (false, format!("{segment} 已在置顶"))
+                } else if pins.len() >= MAX_PINS {
+                    (false, "最多置顶两家服务，未更换现有置顶".to_owned())
                 } else {
-                    preferences.pins.push(provider);
-                    changed = true;
-                    format!("已置顶 {segment}")
+                    pins.push(provider);
+                    (true, format!("已置顶 {segment}"))
                 }
-            } else if let Some(index) = preferences
-                .pins
-                .iter()
-                .position(|pinned_provider| *pinned_provider == provider)
-            {
-                preferences.pins.remove(index);
-                changed = true;
-                format!("已取消置顶 {segment}")
+            } else if let Some(index) = pins.iter().position(|p| *p == provider) {
+                pins.remove(index);
+                (true, format!("已取消置顶 {segment}"))
             } else {
-                format!("{segment} 未置顶")
+                (false, format!("{segment} 未置顶"))
             }
-        }
-        Action::Urgent(on) => {
-            changed = preferences.urgent_first != on;
-            preferences.urgent_first = on;
-            if on {
-                "告急优先已开启".to_owned()
-            } else {
-                "告急优先已关闭".to_owned()
-            }
-        }
-        Action::Visible(visible) => {
-            changed = preferences.visible != visible;
-            preferences.visible = visible;
-            if visible {
-                "任务栏用量已显示".to_owned()
-            } else {
-                "任务栏用量已隐藏".to_owned()
-            }
-        }
+        }),
+        Action::Urgent(on) => update_selection(root, |preferences| {
+            set_flag(
+                &mut preferences.urgent_first,
+                on,
+                "告急优先已开启",
+                "告急优先已关闭",
+            )
+        }),
+        Action::Visible(visible) => update_selection(root, |preferences| {
+            set_flag(
+                &mut preferences.visible,
+                visible,
+                "任务栏用量已显示",
+                "任务栏用量已隐藏",
+            )
+        }),
         Action::SelectViewAccount(account) => {
             let store = ConfigStore::new(root);
             let Ok(config) = store.load() else {
@@ -1233,22 +1267,21 @@ fn apply_setting(root: &Path, action: Action) -> String {
             {
                 return "无法写入本地设置".to_owned();
             }
-            return localized(
+            localized(
                 language,
                 &format!("已切换查看账号为 #{}，第三方登录和计费不变。", account.id),
                 &format!(
                     "Switched view account to #{}. Sign-in and billing are unchanged.",
                     account.id
                 ),
-            );
+            )
         }
         Action::ApplySettings(form) => {
             let language = form.language;
-            return match crate::settings::apply_settings_form(root, &form, crate::quota::now_unix())
-            {
+            match crate::settings::apply_settings_form(root, &form, crate::quota::now_unix()) {
                 Ok(_) => localized(language, "设置已保存", "Settings saved"),
                 Err(error) => format!("{error}"),
-            };
+            }
         }
         Action::MuteAlerts {
             provider,
@@ -1263,14 +1296,10 @@ fn apply_setting(root: &Path, action: Action) -> String {
                     &format!("Alerts muted for account #{account_id}"),
                 );
             }
-            return "无法写入本地提醒状态".to_owned();
+            "无法写入本地提醒状态".to_owned()
         }
-        Action::Refresh(_) => return String::new(),
-    };
-    if changed && crate::summary::save_selection(root, &preferences).is_err() {
-        return "无法写入本地偏好".to_owned();
+        Action::Refresh(_) => String::new(),
     }
-    message
 }
 
 impl agentmochi_windows::TrayBackground for MonitorService {
@@ -1303,6 +1332,7 @@ impl agentmochi_windows::TrayBackground for MonitorService {
             let urgent: Vec<_> = snapshot
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
+                .view
                 .panel
                 .rows
                 .iter()
@@ -1317,31 +1347,43 @@ impl agentmochi_windows::TrayBackground for MonitorService {
     }
 
     fn start_with_first_panel(&mut self, ready: Box<dyn FnOnce() + Send>) {
-        self.spawn_summary(ready);
+        self.start_with_panel_events(ready, Box::new(|| {}));
+    }
+
+    fn start_with_panel_events(
+        &mut self,
+        first: Box<dyn FnOnce() + Send>,
+        privacy_changed: Box<dyn Fn() + Send>,
+    ) {
+        self.spawn_summary(first, privacy_changed);
         self.spawn();
         self.spawn_actions();
         self.spawn_settings();
     }
 
+    fn menu_privacy(&self) -> Option<bool> {
+        self.current().menu_privacy()
+    }
+
     /// UI 只从内存取摘要，不等待文件或网络。
     fn summary(&self) -> Summary {
-        self.current().panel.summary.clone()
+        self.current().view.panel.summary.clone()
     }
 
     fn snapshot(&self) -> TraySnapshot {
-        self.current().clone()
+        self.current().view.clone()
     }
 
     fn panel(&self) -> Panel {
-        self.current().panel.clone()
+        self.current().view.panel.clone()
     }
 
     fn settings(&self) -> Settings {
-        self.current().settings.clone()
+        self.current().view.settings.clone()
     }
 
     fn refresh_seconds(&self) -> u32 {
-        self.current().refresh_seconds
+        self.current().view.refresh_seconds
     }
 
     /// 非阻塞入队；重复刷新与队列满时返回 false 并给出简明提示。
@@ -1383,7 +1425,19 @@ impl agentmochi_windows::TrayBackground for MonitorService {
                 } => Some((*provider, *account_id)),
                 _ => None,
             };
-            match tx.try_send(action) {
+            // Mark an accepted write before the worker can acknowledge it. The
+            // bounded channel never waits while the publication lock is held.
+            let sent = if action.edits_privacy() {
+                let mut state = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
+                let sent = tx.try_send(action);
+                if sent.is_ok() {
+                    state.queued();
+                }
+                sent
+            } else {
+                tx.try_send(action)
+            };
+            match sent {
                 Ok(()) => {
                     // Drop even if the tray drains before the settings worker writes the mute.
                     if let Some((provider, id)) = muted {
@@ -1455,7 +1509,15 @@ impl agentmochi_windows::TrayBackground for MonitorService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agentmochi_core::settings::Language;
     use agentmochi_windows::TrayBackground;
+
+    fn set_privacy(enabled: bool) -> Action {
+        Action::SetPrivacy {
+            enabled,
+            language: Language::ZhCn,
+        }
+    }
 
     #[test]
     fn lazy_transport_retries_init_and_shares_one_client() {
@@ -1486,6 +1548,110 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_draft_edits_cannot_restore_old_privacy() {
+        use agentmochi_core::settings::SettingsForm;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = SettingsStore::new(root);
+        for enabled in [true, false] {
+            let mut draft = SettingsForm::from_parts(
+                &store.load().unwrap(),
+                &crate::summary::load_preferences(root),
+                180,
+            );
+            assert_ne!(draft.privacy, enabled);
+            draft.privacy_write = agentmochi_core::settings::PrivacyWrite::Keep;
+            draft.alert_position.x = if enabled { 200 } else { 800 };
+            apply_setting(root, set_privacy(enabled));
+            assert_eq!(store.privacy(), enabled);
+            let updated =
+                crate::settings::apply_settings_form(root, &draft, crate::quota::now_unix())
+                    .unwrap();
+            assert_eq!(updated.privacy, enabled);
+            assert_eq!(store.load().unwrap().alerts.position, draft.alert_position);
+            assert_eq!(store.privacy(), enabled);
+        }
+        let mut explicit = SettingsForm::from_parts(
+            &store.load().unwrap(),
+            &crate::summary::load_preferences(root),
+            180,
+        );
+        explicit.privacy = true;
+        crate::settings::apply_settings_form(root, &explicit, crate::quota::now_unix()).unwrap();
+        assert!(store.privacy());
+    }
+
+    #[test]
+    fn failed_privacy_updates_do_not_claim_success_or_leak_the_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("settings.lock")).unwrap();
+        let message = apply_setting(root, set_privacy(true));
+        assert_eq!(message, "未能保存隐私模式，请重试");
+        let en = Action::SetPrivacy {
+            enabled: true,
+            language: Language::EnUs,
+        };
+        assert_eq!(
+            apply_setting(root, en),
+            "Could not save privacy mode. Try again."
+        );
+        assert!(!SettingsStore::new(root).privacy());
+        let service = MonitorService::new(root.to_owned());
+        assert!(!service.dispatch(set_privacy(true)));
+        assert!(!SettingsStore::new(root).privacy());
+    }
+
+    fn start_and_wait_for_panel(service: &mut MonitorService) -> std::sync::mpsc::Receiver<()> {
+        let (ready, signal) = std::sync::mpsc::channel();
+        let (published, changed) = std::sync::mpsc::channel();
+        assert_eq!(service.menu_privacy(), None);
+        service.start_with_panel_events(
+            Box::new(move || ready.send(()).unwrap()),
+            Box::new(move || published.send(()).unwrap()),
+        );
+        signal.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(service.menu_privacy(), Some(false));
+        changed
+    }
+
+    #[test]
+    fn waiting_for_disk_or_a_failed_save_never_confirms_the_requested_value() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut service = MonitorService::new(root.to_owned());
+        let changed = start_and_wait_for_panel(&mut service);
+        let timeout = Duration::from_secs(5);
+        let path = root.join("settings.lock");
+        let store = SettingsStore::new(root);
+        let lock = store.writer().unwrap();
+        assert!(service.dispatch(set_privacy(true)));
+        assert_eq!(service.menu_privacy(), None);
+        // A stalled privacy write must not freeze an unrelated panel refresh.
+        service.set_notice("fresh reading".into());
+        let start = std::time::Instant::now();
+        while service.current().view.panel.notice != "fresh reading" {
+            assert!(start.elapsed() < timeout, "snapshot did not refresh");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(service.menu_privacy(), None);
+        assert!(!service.snapshot().settings.privacy);
+        assert!(changed.try_recv().is_err());
+        drop(lock);
+        changed.recv_timeout(timeout).unwrap();
+        assert_eq!(service.menu_privacy(), Some(true));
+
+        // A directory at the lock path forces the following write to fail.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(path).unwrap();
+        assert!(service.dispatch(set_privacy(false)));
+        changed.recv_timeout(timeout).unwrap();
+        assert_eq!(service.menu_privacy(), Some(true));
+        assert!(store.privacy());
+        service.stop();
+    }
+
+    #[test]
     fn privacy_and_rows_are_published_together_on_every_reload() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -1494,38 +1660,37 @@ mod tests {
         let settings = SettingsStore::new(root);
         let http = Arc::new(LazyHttp::default());
         let mut service = MonitorService::with_transport(root.to_owned(), http.clone());
-        let (ready, signal) = std::sync::mpsc::channel();
-        service.start_with_first_panel(Box::new(move || ready.send(()).unwrap()));
-        signal.recv_timeout(Duration::from_secs(5)).unwrap();
-        for enabled in [false, true, false, true] {
-            settings.set_privacy(enabled).unwrap();
-            service.accounts_changed();
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                let snap = service.snapshot();
-                let row = &snap.panel.rows[0];
-                assert_eq!(snap.settings.privacy, row.private);
-                if row.private {
-                    assert_ne!(row.public_alias(), alias);
-                    assert!(!row.lines.iter().any(|line| line.contains(alias)));
-                    assert!(
-                        !row.confirmation
-                            .as_deref()
-                            .unwrap_or_default()
-                            .contains(alias)
-                    );
-                    assert!(!format!("{:?}", row.hover).contains(alias));
-                } else {
-                    assert_eq!(row.public_alias(), alias);
-                }
-                if row.private == enabled {
-                    break;
-                }
-                assert!(std::time::Instant::now() < deadline, "stale panel");
-                std::thread::sleep(Duration::from_millis(10));
+        let changed = start_and_wait_for_panel(&mut service);
+        let config_bytes = std::fs::read(ConfigStore::new(root).path()).unwrap();
+        for enabled in [true, false, true] {
+            assert!(service.dispatch(set_privacy(enabled)));
+            changed.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(service.menu_privacy(), Some(enabled));
+            let snap = service.snapshot();
+            let row = &snap.panel.rows[0];
+            assert_eq!(snap.settings.privacy, row.private);
+            if row.private {
+                assert_ne!(row.public_alias(), alias);
+                assert!(!row.lines.iter().any(|line| line.contains(alias)));
+                assert!(
+                    !row.confirmation
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains(alias)
+                );
+                assert!(!format!("{:?}", row.hover).contains(alias));
+            } else {
+                assert_eq!(row.public_alias(), alias);
             }
+            assert_eq!(row.private, enabled);
         }
         service.stop();
+        assert!(settings.privacy());
+        assert_eq!(
+            config_bytes,
+            std::fs::read(ConfigStore::new(root).path()).unwrap()
+        );
+        assert!(!root.join("summary.json").exists());
         assert!(http.0.lock().unwrap().is_none());
     }
 
@@ -1561,7 +1726,7 @@ mod tests {
         // Reproduce shutdown winning the race with the first local read.
         service.summary_stop.store(true, Ordering::SeqCst);
         let (tx, rx) = std::sync::mpsc::channel();
-        service.spawn_summary(Box::new(move || tx.send(()).unwrap()));
+        service.spawn_summary(Box::new(move || tx.send(()).unwrap()), Box::new(|| {}));
         service.stop();
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(3)),

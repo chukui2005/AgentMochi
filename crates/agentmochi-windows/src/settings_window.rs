@@ -16,7 +16,7 @@ use crate::{
 };
 use agentmochi_core::{
     model::Provider,
-    settings::{Language, Settings, SettingsForm},
+    settings::{Language, PrivacyWrite, Settings, SettingsForm},
     summary::{Preferences, SummaryMode},
 };
 use agentmochi_ui::egui::{
@@ -324,6 +324,16 @@ impl Draft {
             focus_repair: false,
         }
     }
+    fn submission(&self) -> Result<SettingsForm, (usize, &'static str, Repair)> {
+        let mut form = self.validated()?;
+        form.privacy_write = if form.privacy == self.saved_privacy {
+            PrivacyWrite::Keep
+        } else {
+            PrivacyWrite::FromForm
+        };
+        Ok(form)
+    }
+
     fn validated(&self) -> Result<SettingsForm, (usize, &'static str, Repair)> {
         use agentmochi_core::{history::*, settings::*};
         let mut f = self.form.clone();
@@ -864,7 +874,7 @@ impl Content for Draft {
             Command::Save => {
                 let mut s = w.state.borrow_mut();
                 let t = labels(s.form.language);
-                match s.validated() {
+                match s.submission() {
                     Ok(form) => {
                         s.error = false;
                         s.repair = None;
@@ -1009,6 +1019,27 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn draft_only_submits_an_intentional_privacy_change() {
+        let mut draft = Draft::new(
+            SettingsForm::from_parts(&Settings::default(), &Preferences::default(), 180),
+            "",
+        );
+        draft.warning = "40".into();
+        for private in [false, true, false] {
+            draft.sync_privacy(private);
+            assert_eq!(
+                draft.submission().unwrap().privacy_write,
+                PrivacyWrite::Keep
+            );
+            draft.form.privacy = !private;
+            let form = draft.submission().unwrap();
+            assert_eq!(form.privacy_write, PrivacyWrite::FromForm);
+            assert_eq!(form.privacy, !private);
+            assert_eq!(form.warning_percent, 40);
+        }
+    }
+
     #[test]
     fn old_drafts_save_as_ring_without_changing_other_preferences() {
         for mode in SummaryMode::ALL {

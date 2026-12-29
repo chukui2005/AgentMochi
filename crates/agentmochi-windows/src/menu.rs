@@ -14,7 +14,7 @@ pub const HIDE_LABEL: &str = "隐藏任务栏用量";
 pub const OVERVIEW_LABEL: &str = "总览";
 pub const REFRESH_PICK_LABEL: &str = "刷新账号…";
 pub const SETTINGS_LABEL: &str = "设置…";
-/// 托盘右键菜单：显示/隐藏、总览、刷新入口、关于、自启与退出。
+/// 栏内和通知区共用菜单。勾选隐私时以最近一次保存的偏好为准。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayMenuModel {
     pub visible_label: &'static str,
@@ -24,6 +24,7 @@ pub struct TrayMenuModel {
     pub autostart_label: String,
     pub autostart_checked: bool,
     pub settings: &'static str,
+    pub privacy: &'static str,
     pub exit: &'static str,
 }
 
@@ -103,6 +104,11 @@ pub fn model_for(view: &AutostartView, panel: &Panel, language: Language) -> Tra
         },
         autostart_label,
         autostart_checked,
+        privacy: if english {
+            "Privacy mode"
+        } else {
+            "隐私模式"
+        },
         settings: if english {
             "Settings…"
         } else {
@@ -145,6 +151,7 @@ mod tests {
         assert_eq!(disabled.overview, "总览");
         assert_eq!(disabled.refresh, "刷新账号…");
         assert_eq!(disabled.settings, "设置…");
+        assert_eq!(disabled.privacy, "隐私模式");
         assert_eq!(
             model(
                 &view_with(Ok(command.clone()), AutostartState::Disabled),
@@ -199,6 +206,7 @@ mod tests {
             agentmochi_core::settings::Language::EnUs,
         );
         assert_eq!(menu.settings, "Settings…");
+        assert_eq!(menu.privacy, "Privacy mode");
         assert_eq!(menu.exit, "Exit");
         assert_eq!(menu.autostart_label, "Start on sign-in");
         assert_eq!(menu.visible_label, "Hide taskbar usage");

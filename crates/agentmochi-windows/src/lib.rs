@@ -278,6 +278,10 @@ pub enum Action {
     Pin(Provider, bool),
     Urgent(bool),
     Visible(bool),
+    SetPrivacy {
+        enabled: bool,
+        language: Language,
+    },
     SelectViewAccount(Account),
     ApplySettings(Box<SettingsForm>),
     /// 静音指定账号的提醒（默认一小时）。
@@ -286,6 +290,13 @@ pub enum Action {
         account_id: u64,
         seconds: i64,
     },
+}
+
+impl Action {
+    pub fn edits_privacy(&self) -> bool {
+        matches!(self, Self::SetPrivacy { .. })
+            || matches!(self, Self::ApplySettings(form) if form.requested_privacy().is_some())
+    }
 }
 
 // Credentials travel directly to the account worker, never through debug-printable actions.
@@ -316,6 +327,18 @@ pub trait TrayBackground {
     /// It must not wait for the window thread. Polling remains the fallback.
     fn start_with_first_panel(&mut self, _ready: Box<dyn FnOnce() + Send>) {
         self.start();
+    }
+    /// Notify the tray only after a new privacy policy and its matching panel are published.
+    fn start_with_panel_events(
+        &mut self,
+        first: Box<dyn FnOnce() + Send>,
+        _privacy_changed: Box<dyn Fn() + Send>,
+    ) {
+        self.start_with_first_panel(first);
+    }
+    /// None while the initial privacy setting or a pending write is unconfirmed.
+    fn menu_privacy(&self) -> Option<bool> {
+        Some(self.settings().privacy)
     }
     fn stop(&mut self);
     fn snapshot(&self) -> TraySnapshot {
