@@ -1,4 +1,5 @@
 //! GitHub's public feed is a hint. Only the embedded project key authenticates a release.
+use agentmochi_core::scheduler::{Clock, MAX_RATE_LIMIT_SECONDS, SystemClock};
 use agentmochi_core::update::{
     Artifact, CURRENT, Issue, MANIFEST_LIMIT, Release, Result, Signed, cancelled, version,
 };
@@ -49,6 +50,35 @@ struct Reply<T> {
     size: Option<u64>,
     target: Option<String>,
     body: T,
+}
+
+// GitHub also uses 403 for ordinary permission failures. A reset header
+// alone is present even when there is quota left.
+fn rate_limit(status: u16, headers: &reqwest::header::HeaderMap, now: i64) -> Option<Issue> {
+    if !matches!(status, 403 | 429) {
+        return None;
+    }
+    let number = |key: &str| {
+        let text = headers.get(key)?.to_str().ok()?;
+        text.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| text.parse::<i64>().ok())?
+    };
+    let exhausted = number("x-ratelimit-remaining") == Some(0);
+    let delay = number("retry-after");
+    if status == 403 && !exhausted && delay.is_none() {
+        return Some(Issue::Forbidden);
+    }
+    let valid = |&at: &i64| at > now && at <= now.saturating_add(MAX_RATE_LIMIT_SECONDS);
+    let at = delay
+        .and_then(|n| now.checked_add(n))
+        .filter(valid)
+        .or_else(|| {
+            number("x-ratelimit-reset")
+                .filter(|_| exhausted)
+                .filter(valid)
+        });
+    Some(Issue::RateLimited(at))
 }
 
 fn request<T>(
@@ -102,8 +132,12 @@ fn fetch(c: &Client, url: &Url, timeout: Duration) -> Result<Reply<Response>> {
         .timeout(timeout)
         .send()
         .map_err(|_| Issue::Network)?;
+    let status = body.status().as_u16();
+    if let Some(issue) = rate_limit(status, body.headers(), SystemClock.now_unix()) {
+        return Err(issue);
+    }
     Ok(Reply {
-        status: body.status().as_u16(),
+        status,
         size: body.content_length(),
         target: body
             .headers()
@@ -303,6 +337,43 @@ pub fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn github_limits_are_distinct_from_permission_and_transport_errors() {
+        use reqwest::header::HeaderMap;
+        let mut headers = HeaderMap::new();
+        let now = 1_800_000_000;
+        assert_eq!(
+            rate_limit(429, &headers, now),
+            Some(Issue::RateLimited(None))
+        );
+        headers.insert("x-ratelimit-reset", "1800000041".parse().unwrap());
+        assert_eq!(rate_limit(403, &headers, now), Some(Issue::Forbidden));
+        headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        assert_eq!(
+            rate_limit(403, &headers, now),
+            Some(Issue::RateLimited(Some(now + 41)))
+        );
+        headers.insert("retry-after", "67".parse().unwrap());
+        assert_eq!(
+            rate_limit(429, &headers, now),
+            Some(Issue::RateLimited(Some(now + 67)))
+        );
+        headers.remove("x-ratelimit-remaining");
+        assert_eq!(
+            rate_limit(403, &headers, now),
+            Some(Issue::RateLimited(Some(now + 67)))
+        );
+        for bad in ["-6", "9999999999999999999999999", "n/a", "0", "86401"] {
+            headers.insert("retry-after", bad.parse().unwrap());
+            assert_eq!(
+                rate_limit(429, &headers, now),
+                Some(Issue::RateLimited(None))
+            );
+        }
+        assert_eq!(rate_limit(200, &headers, now), None);
+        assert_eq!(rate_limit(502, &headers, now), None);
+    }
+
     fn empty(status: u16, target: Option<&str>, size: Option<u64>) -> Result<Reply<()>> {
         Ok(Reply {
             status,

@@ -175,6 +175,32 @@ fn opt_in_is_explicit_rate_limited_and_can_be_revoked() {
 }
 
 #[test]
+fn manual_errors_survive_reopen_without_authorizing_requests_or_changing_policy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let cancel = AtomicBool::new(false);
+    for failure in [
+        Issue::RateLimited(Some(1800000012)),
+        Issue::Forbidden,
+        Issue::Network,
+    ] {
+        assert_eq!(
+            check(root, Policy::Manual, 1800000000, &cancel, || Err(failure)),
+            Err(failure)
+        );
+        assert_eq!(load(root).unwrap().check_error, Some(failure));
+        assert_eq!(
+            set_automatic(root, false).unwrap().check_error,
+            Some(failure)
+        );
+        assert!(!automatic_due(root, 1800000100));
+        assert!(matches!(selected(root, "1.2.3"), Err(Issue::NotFound)));
+    }
+    fs::write(root.join("updates-error.json"), b"not metadata").unwrap();
+    assert_eq!(load(root).unwrap(), Info::default());
+}
+
+#[test]
 fn damaged_policy_never_turns_on_network() {
     let tmp = tempfile::tempdir().unwrap();
     fs::write(

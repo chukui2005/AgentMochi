@@ -547,6 +547,9 @@ impl Content for Draft {
         filtered
     }
     fn allow_close(&mut self) -> bool {
+        if self.updates.installing() {
+            return false;
+        }
         if self.sprites.allow_close() {
             true
         } else {
@@ -576,6 +579,9 @@ impl Content for Draft {
         let t = labels(f.language);
         let private = f.privacy || self.saved_privacy;
         self.updates.poll(ui);
+        if self.updates.installing() {
+            ui.disable();
+        }
         self.skin_jobs.retain(|job| !job.is_finished());
         self.sprites.poll(ui, private, !self.skin_jobs.is_empty());
         let recommendations = self.sprites.count();
@@ -644,6 +650,7 @@ impl Content for Draft {
                     if self.page == i {
                         continue;
                     }
+                    self.updates.confirming = false;
                     self.account.clear_key();
                     if self.page == 5 {
                         self.connections.clear_key();
@@ -712,7 +719,11 @@ impl Content for Draft {
             return self.connections.draw(ui, en, &mut self.sprites);
         }
         if self.page == 9 {
-            return self.updates.draw(ui, en);
+            return self.updates.draw(
+                ui,
+                en,
+                self.sprites.transferring() || !self.skin_jobs.is_empty(),
+            );
         }
         if self.page == 8 {
             return self.statistics.draw(ui, en);
@@ -869,8 +880,7 @@ impl Content for Draft {
                 }
             }
             Command::UpdateFolder => {
-                w.state.borrow_mut().updates.open_folder(w.hwnd);
-                w.redraw();
+                updates::open_folder(&w.state, |path| updates::shell_open(w.hwnd, path));
             }
             Command::Status(provider) => {
                 if !statistics::open_status(w.hwnd, provider) {

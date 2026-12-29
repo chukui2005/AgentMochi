@@ -53,6 +53,10 @@ LangString BackPrompt ${LANG_SIMPCHINESE} "还原到上一安装版本？请先�
 LangString BackPrompt ${LANG_ENGLISH} "Restore the previous version? Exit the app first. Your configuration will be kept."
 LangString BackName ${LANG_SIMPCHINESE} "还原上一版"
 LangString BackName ${LANG_ENGLISH} "Restore previous version"
+LangString RetryUpdate ${LANG_SIMPCHINESE} "未能完成更新。请重新打开 AgentMochi，退出其他实例后重试。"
+LangString RetryUpdate ${LANG_ENGLISH} "Update failed. Reopen AgentMochi and retry after exiting other instances."
+LangString StartManually ${LANG_SIMPCHINESE} "已安装更新。请从开始菜单打开 AgentMochi。"
+LangString StartManually ${LANG_ENGLISH} "Update installed. Open AgentMochi from the Start menu."
 
 Var Mode
 Var Before
@@ -60,6 +64,8 @@ Var Backup
 Var Restore
 Var Params
 Var SetupLock
+Var UpdatePid
+Var Updating
 
 !macro TakeLock
     ; Held for the lifetime of the installer / uninstaller, including the reboot-free swap.
@@ -73,20 +79,32 @@ Var SetupLock
 !macroend
 
 !macro Fail code label
-    MessageBox MB_OK|MB_ICONEXCLAMATION "$(${label})" /SD IDOK
+    ${If} $Updating == "1"
+        ; The settings process has already handed off. Never fail silently.
+        !ifdef TEST_AFTER_SWAP
+            MessageBox MB_OK|MB_ICONEXCLAMATION "$(RetryUpdate)" /SD IDOK
+        !else
+            MessageBox MB_OK|MB_ICONEXCLAMATION "$(RetryUpdate)"
+        !endif
+    ${Else}
+        MessageBox MB_OK|MB_ICONEXCLAMATION "$(${label})" /SD IDOK
+    ${EndIf}
     SetErrorLevel ${code}
     Quit
 !macroend
 
 !macro CheckFree file label
+    !insertmacro CheckFreeWithRetries "${file}" ${label} 10
+!macroend
+
+!macro CheckFreeWithRetries file label retries
     ; Do not attempt to stop a process. A write handle also detects mapped executables.
     ; Never follow a redirected product file, or begin a swap with a read-only file.
     System::Call 'kernel32::GetFileAttributesW(w "${file}") i.r5'
     IntOp $5 $5 & 0x411 ; FILE_ATTRIBUTE_REPARSE_POINT | DIRECTORY | READONLY
     StrCmp $5 0 0 ${label}
-    ; A just-exited process can still have its image mapped. Recheck for
-    ; at most one second, without sharing, forcing release, or bypassing a lock.
-    StrCpy $R8 10
+    ; A just-exited process can still have its image mapped.
+    StrCpy $R8 ${retries}
     ${Do}
         System::Call 'kernel32::CreateFileW(w "${file}", i 0x40000000, i 0, p 0, i 3, i 128, p 0) p.r6 ?e'
         Pop $R9
@@ -243,6 +261,55 @@ Function .onInit
         ${EndIf}
     ${EndIf}
     init_done:
+    ClearErrors
+    ${GetOptions} "$Params" "/MOCHIUPDATE=" $UpdatePid
+    ${If} ${Errors}
+        StrCpy $UpdatePid ""
+    ${Else}
+        IfSilent +2
+        Goto invalid_update
+        StrCmp $Mode "user" 0 invalid_update
+        IntFmt $0 "%u" $UpdatePid
+        StrCmp $0 "0" invalid_update
+        StrCmp $0 $UpdatePid 0 invalid_update
+        IfFileExists "$INSTDIR\${STATE}" valid_update
+        invalid_update:
+            !insertmacro Fail 31 Occupied
+        valid_update:
+    ${EndIf}
+FunctionEnd
+
+; Pin the calling editor process before allowing it to request tray shutdown.
+; A PID alone, another installation, or an ordinary /S install cannot opt in.
+Function AwaitEditor
+    StrCpy $0 $UpdatePid
+    System::Call 'kernel32::OpenProcess(i 0x101000, i 0, i r0) p.r1'
+    StrCmp $1 0 rejected
+    System::Call 'kernel32::QueryFullProcessImageNameW(p r1, i 0, w .r2, *i ${NSIS_MAX_STRLEN}) i.r3'
+    StrCmp $3 0 rejected
+    StrCmp $2 "$INSTDIR\${APP}" 0 rejected
+    System::Call 'kernel32::OpenEventW(i 2, i 0, w "Local\AgentMochi.Update.$UpdatePid") p.r2'
+    StrCmp $2 0 rejected
+    System::Call 'kernel32::OpenEventW(i 0x100000, i 0, w "Local\AgentMochi.Update.$UpdatePid.Accepted") p.r4'
+    StrCmp $4 0 rejected
+    System::Call 'kernel32::SetEvent(p r2) i.r3'
+    System::Call 'kernel32::CloseHandle(p r2)'
+    StrCmp $3 0 rejected
+    ; Application exit alone cannot acknowledge readiness after a timeout.
+    ; Prefer consent if both objects are signaled. Exit alone cancels immediately.
+    System::Call '*(p r4, p r1) p.r5'
+    StrCmp $5 0 rejected
+    System::Call 'kernel32::WaitForMultipleObjects(i 2, p r5, i 0, i 15000) i.r3'
+    System::Free $5
+    System::Call 'kernel32::CloseHandle(p r4)'
+    StrCmp $3 0 0 rejected
+    StrCpy $Updating "1"
+    System::Call 'kernel32::WaitForSingleObject(p r1, i 30000) i.r3'
+    System::Call 'kernel32::CloseHandle(p r1)'
+    StrCmp $3 0 0 rejected
+    Return
+    rejected:
+        !insertmacro Fail 31 Occupied
 FunctionEnd
 
 Function VerifyCandidate
@@ -291,6 +358,7 @@ Section "AgentMochi"
     IfFileExists "$INSTDIR\.mochi-old.ini" occupied
     IfFileExists "$INSTDIR\.mochi-previous.exe" occupied
     IfFileExists "$INSTDIR\${STATE}" existing
+    StrCmp $UpdatePid "" 0 occupied
     IfFileExists "$INSTDIR\${APP}" occupied
     IfFileExists "$INSTDIR\${UN}" occupied
     IfFileExists "$INSTDIR\${OLD}" occupied
@@ -306,8 +374,9 @@ Section "AgentMochi"
         ReadINIStr $Backup "$INSTDIR\${STATE}" "Install" "Previous"
         ${VersionCompare} "$Before" "${VERSION}" $0
         StrCmp $0 1 occupied
-        !insertmacro CheckFree "$INSTDIR\${APP}" occupied
-        !insertmacro CheckImage "$INSTDIR\${APP}" "$Before" occupied
+        ${If} $UpdatePid != ""
+            StrCmp $0 2 0 occupied
+        ${EndIf}
         !insertmacro CheckFree "$INSTDIR\${UN}" occupied
         ${If} $Backup != ""
             !insertmacro CheckFree "$INSTDIR\${OLD}" occupied
@@ -315,6 +384,18 @@ Section "AgentMochi"
         ${Else}
             IfFileExists "$INSTDIR\${OLD}" occupied
         ${EndIf}
+        ${If} $UpdatePid != ""
+            !insertmacro CheckImage "$INSTDIR\${APP}" "$Before" occupied
+            Call AwaitEditor
+            ${If} $Mode == "user"
+                !insertmacro CheckRegistration occupied
+            ${EndIf}
+            ; The tray may still be stopping background workers.
+            !insertmacro CheckFreeWithRetries "$INSTDIR\${APP}" occupied 150
+        ${Else}
+            !insertmacro CheckFree "$INSTDIR\${APP}" occupied
+        ${EndIf}
+        !insertmacro CheckImage "$INSTDIR\${APP}" "$Before" occupied
         StrCpy $Restore $Backup
         ${If} $Before != "${VERSION}"
             StrCpy $Restore $Before
@@ -370,6 +451,13 @@ Section "AgentMochi"
         Delete "$INSTDIR\.mochi-old.ini"
         Delete "$INSTDIR\.mochi-old-un.exe"
         Delete "$INSTDIR\.mochi-previous.exe"
+        ${If} $Updating == "1"
+            ClearErrors
+            Exec '"$INSTDIR\${APP}" tray'
+            ${If} ${Errors}
+                MessageBox MB_OK|MB_ICONEXCLAMATION "$(StartManually)"
+            ${EndIf}
+        ${EndIf}
         SetErrorLevel 0
         Goto done
     undo_registration:

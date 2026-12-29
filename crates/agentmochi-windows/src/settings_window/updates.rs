@@ -21,6 +21,7 @@ pub(super) struct Form {
     pub info: Info,
     pending: Option<Pending>,
     error: Option<Issue>,
+    pub(super) confirming: bool,
 }
 fn hint(u: &mut Ui, text: impl Into<String>) {
     u.add(Label::new(RichText::new(text.into()).size(13.).color(SUB)).wrap());
@@ -42,6 +43,7 @@ impl Form {
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = Arc::clone(&stop);
         let job = action.clone();
+        self.confirming = false;
         self.error = None;
         if std::thread::Builder::new()
             .name("release-check".into())
@@ -79,41 +81,109 @@ impl Form {
                 .ctx()
                 .request_repaint_after(std::time::Duration::from_millis(125)),
             result => {
-                self.pending = None;
-                match result.unwrap_or(Err(Issue::Storage)) {
-                    Ok(info) => self.info = info,
-                    Err(e) => self.error = Some(e),
-                }
+                let job = self.pending.take().unwrap().action;
+                self.complete(job, result.unwrap_or(Err(Issue::Storage)));
             }
         }
     }
-    pub fn open_folder(&mut self, hwnd: HWND) {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-        let Some(dir) = self.info.downloaded.as_deref().and_then(Path::parent) else {
-            return;
-        };
-        let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-        let empty = std::ptr::null();
-        let result = unsafe {
-            ShellExecuteW(
-                hwnd,
-                crate::wide("open").as_ptr(),
-                path.as_ptr(),
-                empty,
-                empty,
-                SW_SHOWNORMAL,
-            )
-        };
-        if result as isize <= 32 {
-            self.error = Some(Issue::Storage)
+    fn complete(&mut self, job: Job, result: Result<Info>) {
+        match result {
+            Ok(mut info) => {
+                if matches!(job, Job::SetAutomatic(_) | Job::View | Job::Check)
+                    && info.latest == self.info.latest
+                {
+                    info.downloaded = self.info.downloaded.take();
+                }
+                self.info = info;
+            }
+            Err(e) if matches!(job, Job::Check) => self.info.check_error = Some(e),
+            Err(e) if matches!(job, Job::Install { .. } | Job::Download { .. }) => {
+                if !matches!(e, Issue::Installer | Issue::Busy | Issue::Cancelled) {
+                    self.info.downloaded = None;
+                }
+                self.error = Some(e);
+            }
+            Err(e) => self.error = Some(e),
         }
     }
-    pub fn draw(&mut self, ui: &mut Ui, en: bool) -> Option<Command> {
+}
+
+fn feedback(issue: Issue, en: bool, now: i64) -> String {
+    if let Issue::RateLimited(Some(at)) = issue.bounded(now) {
+        if at <= now {
+            return if en {
+                "You can retry now."
+            } else {
+                "限流等待时间已过，可以重试。"
+            }
+            .into();
+        }
+        let local = format!("{}:{:02}", agentmochi_ui::time(at), at.rem_euclid(60));
+        return if en {
+            format!("GitHub rate limit reached. Retry after {local}.")
+        } else {
+            format!("GitHub 已限流，请在 {local} 后重试。")
+        };
+    }
+    issue.label(en).into()
+}
+
+pub(super) fn open_folder(state: &RefCell<Draft>, open: impl FnOnce(&Path) -> bool) {
+    // ShellExecuteW may dispatch WM_PAINT before returning. Release the
+    // draft borrow before calling it, including on the error path.
+    let file = state.borrow().updates.info.downloaded.clone();
+    let Some(dir) = file.as_ref().and_then(|d| d.path.parent()) else {
+        return;
+    };
+    let opened = open(dir);
+    let mut draft = state.borrow_mut();
+    if !opened {
+        draft.updates.error = Some(Issue::Folder);
+    } else if draft.updates.error == Some(Issue::Folder) {
+        draft.updates.error = None;
+    }
+}
+
+pub(super) fn shell_open(hwnd: HWND, dir: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let empty = std::ptr::null();
+    let result = unsafe {
+        ShellExecuteW(
+            hwnd,
+            crate::wide("open").as_ptr(),
+            path.as_ptr(),
+            empty,
+            empty,
+            SW_SHOWNORMAL,
+        )
+    };
+    result as isize > 32
+}
+
+impl Form {
+    pub fn installing(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| matches!(p.action, Job::Install { .. }))
+    }
+
+    pub fn draw(&mut self, ui: &mut Ui, en: bool, transferring: bool) -> Option<Command> {
         let t = |zh, eng| if en { eng } else { zh };
         let mut job = None;
         let mut action = None;
         let busy = self.pending.is_some();
+        let ready = self.info.offer_install();
+        let now = agentmochi_ui::now();
+        let wait_until = match self.info.check_error.map(|e| e.bounded(now)) {
+            Some(Issue::RateLimited(Some(at))) if at > now => Some(at),
+            _ => None,
+        };
+        if let Some(at) = wait_until {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs((at - now) as u64));
+        }
         let mut automatic = self.info.automatic;
         body(ui, "updates", |u| {
             group(u, |u| {
@@ -127,11 +197,17 @@ impl Form {
                 let status = if let Some(work) = &self.pending {
                     match work.action {
                         Job::Check => t("正在获取并验证发布清单…", "Checking the signed release…"),
+                        Job::Install { .. } => t(
+                            "正在复核安装包并等待安装器就绪…",
+                            "Verifying the installer and preparing to restart…",
+                        ),
                         Job::Download { .. } => {
                             t("正在下载并校验文件…", "Downloading and verifying…")
                         }
                         _ => t("正在读取设置…", "Reading preferences…"),
                     }
+                } else if let Some(issue) = self.info.check_error {
+                    &feedback(issue, en, now)
                 } else if self.info.failed {
                     t(
                         "自动检查未完成，可手动重试。",
@@ -202,22 +278,53 @@ impl Form {
                             }
                         }
                     });
-                    if let Some(path) = &self.info.downloaded {
+                    if let Some(download) = &self.info.downloaded {
                         u.add_space(6.);
-                        let name = path.file_name().and_then(|v| v.to_str()).unwrap_or("");
+                        let name = download
+                            .path
+                            .file_name()
+                            .and_then(|v| v.to_str())
+                            .unwrap_or("");
                         hint(u, format!("{}   {name}", t("校验通过", "Verified")));
-                        u.horizontal(|u| {
-                            if u.button(t("打开目录", "Open folder")).clicked() {
-                                action = Some(Command::UpdateFolder);
-                            }
+                        if ready && self.confirming {
                             hint(
                                 u,
                                 t(
-                                    "请先从托盘退出，再安装或解压到新目录。",
-                                    "Exit from the tray before installing or extracting.",
+                                    "安装后将重新启动 AgentMochi。未保存的设置将丢失。",
+                                    "AgentMochi will restart. Unsaved changes will be lost.",
                                 ),
                             );
-                        });
+                            u.horizontal(|u| {
+                                if u.add_enabled_ui(!busy && !transferring, |u| {
+                                    primary(u, t("确认安装", "Confirm install")).clicked()
+                                })
+                                .inner
+                                {
+                                    job = Some(Job::Install {
+                                        version: version.clone(),
+                                    });
+                                }
+                                if u.button(t("取消", "Cancel")).clicked() {
+                                    self.confirming = false;
+                                }
+                            });
+                        } else {
+                            u.add_enabled_ui(!busy, |u| u.horizontal_wrapped(|u| {
+                                if ready && u.add_enabled_ui(!transferring, |u|
+                                    primary(u, t("立即安装并重启", "Install and restart")).clicked()).inner {
+                                    self.confirming = true;
+                                }
+                                if u.button(t("打开目录", "Open folder")).clicked() {
+                                    action = Some(Command::UpdateFolder);
+                                }
+                                if !ready {
+                                    hint(u, t("退出托盘后手动安装，便携包请解压到新目录。",
+                                        "Exit the tray to install. Extract ZIPs to a new folder."));
+                                } else if transferring {
+                                    hint(u, t("请等待精灵操作完成。", "Wait for sprite tasks to finish."));
+                                }
+                            }));
+                        }
                     } else {
                         hint(
                             u,
@@ -251,8 +358,14 @@ impl Form {
                     self.cancel();
                 }
             } else if u
-                .add_enabled_ui(!busy, |u| {
-                    primary(u, t("检查更新", "Check for updates")).clicked()
+                .add_enabled_ui(!busy && wait_until.is_none(), |u| {
+                    let label = t("检查更新", "Check for updates");
+                    if ready {
+                        u.button(label)
+                    } else {
+                        primary(u, label)
+                    }
+                    .clicked()
                 })
                 .inner
             {
@@ -263,7 +376,7 @@ impl Form {
                 action = Some(Command::Close);
             }
             if let Some(error) = self.error {
-                hint(u, error.label(en));
+                hint(u, feedback(error, en, now));
             }
         });
         if let Some(job) = job {
@@ -276,6 +389,157 @@ impl Form {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agentmochi_core::update::Download;
+    use agentmochi_ui::surface::Surface;
+
+    fn ready() -> Draft {
+        let mut draft = Draft::new(
+            SettingsForm::from_parts(&Settings::default(), &Preferences::default(), 180),
+            "",
+        );
+        draft.page = 9;
+        draft.updates.info = Info {
+            latest: Some("1.2.3".into()),
+            checked: Some(1798906200),
+            installer_bytes: 4691053,
+            portable_bytes: 6103000,
+            downloaded: Some(Download {
+                kind: Artifact::Installer,
+                managed: true,
+                path: Artifact::Installer.name("1.2.3").unwrap().into(),
+            }),
+            ..Default::default()
+        };
+        draft
+    }
+
+    #[test]
+    fn only_newer_installer_in_managed_copy_offers_restart() {
+        let mut page = ready().updates;
+        assert!(page.info.offer_install());
+        page.info.downloaded.as_mut().unwrap().managed = false;
+        assert!(!page.info.offer_install());
+        page.info.downloaded.as_mut().unwrap().managed = true;
+        page.info.downloaded.as_mut().unwrap().kind = Artifact::Portable;
+        assert!(!page.info.offer_install());
+        page.info.downloaded.as_mut().unwrap().kind = Artifact::Installer;
+        page.info.latest = Some(CURRENT.into());
+        assert!(!page.info.offer_install());
+        let mut page = ready().updates;
+        page.complete(
+            Job::Install {
+                version: "1.2.3".into(),
+            },
+            Err(Issue::Package),
+        );
+        assert!(!page.info.offer_install());
+        assert!(page.info.downloaded.is_none());
+    }
+
+    #[test]
+    fn install_requires_a_separate_confirmation_and_cancel_does_nothing() {
+        use agentmochi_ui::egui::{Event, PointerButton, pos2};
+        let mut draft = ready();
+        let (tx, rx) = std::sync::mpsc::channel();
+        draft.updates.service = Some(Arc::new(move |job, _| {
+            tx.send(job).unwrap();
+            Err(Issue::Installer)
+        }));
+        let mut surface = Surface::default();
+        let mut click = |draft: &mut Draft, x, y, name: &str| {
+            let pos = pos2(x, y);
+            surface.input.events.push(Event::PointerMoved(pos));
+            for press in [None, Some(true), Some(false), None] {
+                if let Some(pressed) = press {
+                    surface.input.events.push(Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    });
+                }
+                surface.frame(824, 574, 1., |ui| {
+                    background(ui);
+                    assert!(draft.draw(ui).is_none());
+                });
+            }
+            if !name.is_empty() {
+                save_settings_frame(&surface, name, 824, 574);
+            }
+        };
+        click(&mut draft, 500., 480., "updates-install");
+        click(&mut draft, 270., 400., "updates-confirm");
+        assert!(draft.updates.confirming);
+        click(&mut draft, 345., 422., "");
+        assert!(!draft.updates.confirming);
+        assert!(rx.try_recv().is_err());
+        click(&mut draft, 270., 400., "");
+        click(&mut draft, 270., 422., "");
+        assert!(
+            matches!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            Job::Install{version} if version=="1.2.3")
+        );
+        assert!(rx.try_recv().is_err());
+        draft.updates.finish();
+    }
+
+    #[test]
+    fn shell_can_repaint_and_retry_without_losing_the_download() {
+        let state = RefCell::new(Draft::new(
+            SettingsForm::from_parts(&Settings::default(), &Preferences::default(), 180),
+            "",
+        ));
+        let path = Download {
+            path: Path::new("updates").join("example.exe"),
+            managed: false,
+            kind: Artifact::Installer,
+        };
+        state.borrow_mut().updates.info.downloaded = Some(path.clone());
+        for ok in [false, true] {
+            open_folder(&state, |dir| {
+                assert_eq!(dir, Path::new("updates"));
+                assert!(
+                    state.try_borrow_mut().is_ok(),
+                    "WM_PAINT must be able to reborrow the draft"
+                );
+                ok
+            });
+            assert_eq!(state.borrow().updates.error, (!ok).then_some(Issue::Folder));
+            assert_eq!(state.borrow().updates.info.downloaded.as_ref(), Some(&path));
+        }
+    }
+
+    #[test]
+    fn failed_check_keeps_last_verification_until_successful_retry() {
+        let mut page = Form::default();
+        page.info.checked = Some(10);
+        let limit = Issue::RateLimited(Some(1800000012));
+        page.complete(Job::Check, Err(limit));
+        assert_eq!(page.info.checked, Some(10));
+        assert_eq!(page.info.check_error, Some(limit));
+        let saved = page.info;
+        let mut page = Form::default();
+        page.complete(Job::View, Ok(saved));
+        assert_eq!(page.info.check_error, Some(limit));
+        for en in [false, true] {
+            assert!(feedback(limit, en, 1800000000).contains(":12"));
+            assert!(!feedback(limit, en, 1800000012).contains(":12"));
+            assert_eq!(
+                feedback(Issue::RateLimited(Some(i64::MAX)), en, 100),
+                Issue::RateLimited(None).label(en)
+            );
+        }
+        page.complete(
+            Job::Check,
+            Ok(Info {
+                checked: Some(20),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(page.info.checked, Some(20));
+        assert_eq!(page.info.check_error, None);
+    }
+
     #[test]
     fn update_page_respects_privacy_and_shows_verified_download() {
         let mut draft = Draft::new(
@@ -296,7 +560,11 @@ mod tests {
             }
             if n == 2 {
                 draft.form.language = Language::EnUs;
-                info.downloaded = Some(Artifact::Installer.name(CURRENT).unwrap().into());
+                info.downloaded = Some(Download {
+                    path: Artifact::Installer.name(CURRENT).unwrap().into(),
+                    kind: Artifact::Installer,
+                    managed: false,
+                });
             }
             for _ in 0..2 {
                 s.frame(824, 574, 1., |u| {

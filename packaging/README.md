@@ -35,6 +35,9 @@ v0.0.22 起，公开包采用默认图标。打包前检查九张图标及 `--ic
 ```powershell
 python -B packaging/smoke_upgrades.py $folder target/releases/v0.0.31 target/releases/v0.0.24 target/releases/v0.0.20
 python -B packaging/smoke_registration.py --work $target --makensis $nsis --icon $icon --baseline $previous --binary $binary
+# 使用支持独立设置窗口的旧版程序。资源文件需要与当前构建的版本一致。
+$resource = Get-ChildItem "$release/build/agentmochi-cli-*/out/agentmochi.res" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+python -B packaging/smoke_handoff.py --work $target --compiler $nsis --icon $icon --baseline $previous --resource $resource.FullName
 pwsh -NoProfile -File packaging/Test-CleanWindows.ps1 -Releases target/releases
 ```
 
@@ -63,6 +66,8 @@ python -B packaging/check_upgrade.py --trusted $binary --previous $previous --pr
 ## 范围与发布
 
 `--qa` 在临时目录运行 `/S /LOCAL /D=...`。该模式跳过系统注册。另编译旧版、错误版本和替换失败的测试安装器，确认失败后恢复原文件。`smoke_registration.py` 编译专用测试副本，将开始菜单重定向到临时目录，使用随机命名的临时 HKCU 测试项。退出时清理这些测试项。两种测试均不操作真实的自启和卸载项。
+
+`smoke_handoff.py` 沿用相同的注册表和菜单隔离方式。测试使用旧版设置子进程及记录启动次数的测试程序，覆盖错误调用方、缺失就绪事件、等待退出、交换失败、升级成功和回退。安装器仅在应用内确认的交接流程中启动新托盘，单独运行安装器或使用普通静默安装参数不会重启应用。测试文件仅用于本地验证。
 
 历史 Beta 发行文件共六项，包括 `AgentMochi-vX.Y.Z-windows-x64.zip`、`AgentMochi-vX.Y.Z-windows-x64-setup.exe`、`AgentMochi-vX.Y.Z-winget.zip`、`update.json`、`update.sig`、`SHA256SUMS`。v0.0.21 另有上述八个 `.pack`，共 14 个附件。校验清单覆盖另 13 项。对照 Git 标签、清单和远端资产 SHA-256。WinGet 清单仅在本机用 `winget validate` 验证。开发预发布必须标记为 Pre-release。保留干净系统、跨屏 DPI 和真实账号的独立验收要求。
 

@@ -55,11 +55,12 @@ def archive(path, contents):
                 raise ValueError('Archive content mismatch')
 
 
-def compile_installer(compiler, icon, binary, output, version, fault=False):
+def compile_installer(compiler, icon, binary, output, version, fault=False, *,
+                      script=ROOT / 'packaging' / 'AgentMochi.nsi'):
     flags = ['/DTEST_AFTER_SWAP'] if fault else []
     run(compiler, '/WX', '/V2', '/INPUTCHARSET', 'UTF8', f'/DVERSION={version}',
         f'/DICON_PATH={icon}', f'/DOUTPUT={output}', f'/DBINARY={binary}',
-        *flags, ROOT / 'packaging' / 'AgentMochi.nsi')
+        *flags, script)
 
 
 def manifest(directory, installer, *, native=True):

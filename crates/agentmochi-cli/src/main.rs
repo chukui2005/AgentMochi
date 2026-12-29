@@ -223,7 +223,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 job,
                 &std::sync::atomic::AtomicBool::new(false),
             )?;
-            let file = state.downloaded.ok_or("未获得可验证的文件")?;
+            let file = state.downloaded.ok_or("未获得可验证的文件")?.path;
             println!(
                 "Verified {}",
                 file.file_name().ok_or("无效文件名")?.to_string_lossy()

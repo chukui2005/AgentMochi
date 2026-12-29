@@ -9,16 +9,24 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 mod state;
-pub use state::{Info, Job, Policy, automatic_due, check, load, selected, set_automatic};
+pub use state::{Download, Info, Job, Policy, automatic_due, check, load, selected, set_automatic};
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 pub const MANIFEST_LIMIT: u64 = 4096;
 const PIN: &str = include_str!("../../../packaging/update-key.pub");
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 pub enum Issue {
     #[error("Update service unavailable")]
     Network,
+    #[error("GitHub rate limit reached. Try again later.")]
+    RateLimited(Option<i64>),
+    #[error("GitHub denied access")]
+    Forbidden,
+    #[error("Could not open download folder")]
+    Folder,
+    #[error("Installer not ready. The current app is still running.")]
+    Installer,
     #[error("No signed release found")]
     NotFound,
     #[error("Untrusted update location")]
@@ -39,9 +47,36 @@ pub enum Issue {
     Cancelled,
 }
 impl Issue {
+    pub fn bounded(self, now: i64) -> Self {
+        match self {
+            Self::RateLimited(Some(at))
+                if at > now.saturating_add(crate::scheduler::MAX_RATE_LIMIT_SECONDS) =>
+            {
+                Self::RateLimited(None)
+            }
+            _ => self,
+        }
+    }
+
     pub fn label(self, en: bool) -> &'static str {
         let (zh, eng) = match self {
             Self::Network => ("无法连接 GitHub，稍后再试。", "Could not reach GitHub."),
+            Self::RateLimited(_) => (
+                "GitHub 已限流，请稍后重试。",
+                "GitHub rate limit reached. Try again later.",
+            ),
+            Self::Forbidden => (
+                "GitHub 拒绝访问，请检查网络权限。",
+                "GitHub denied access. Check network permissions.",
+            ),
+            Self::Folder => (
+                "无法打开下载目录，请重试。",
+                "Cannot open the download folder. Try again.",
+            ),
+            Self::Installer => (
+                "安装器未就绪，当前版本仍在运行。",
+                "Installer not ready. The current app is still running.",
+            ),
             Self::NotFound => ("未找到可验证的版本。", "No signed release found."),
             Self::Location => ("下载来源不受信任，已停止。", "Untrusted download location."),
             Self::Signature => ("更新签名无效，已停止。", "Invalid update signature."),

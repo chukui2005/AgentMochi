@@ -1,5 +1,6 @@
 use super::*;
 const PREFS: &str = "updates.json";
+const FAILURE: &str = "updates-error.json";
 const DAY: i64 = 86400;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -20,19 +21,43 @@ pub enum Job {
     View,
     SetAutomatic(bool),
     Check,
-    Download { version: String, kind: Artifact },
+    Download {
+        version: String,
+        kind: Artifact,
+    },
+    /// A separate, explicit settings action. Never accept a path from the UI.
+    Install {
+        version: String,
+    },
 }
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Info {
     pub automatic: bool,
     pub checked: Option<i64>,
     pub failed: bool,
+    pub check_error: Option<Issue>,
     pub latest: Option<String>,
     pub installer_bytes: u64,
     pub portable_bytes: u64,
-    pub downloaded: Option<PathBuf>,
+    pub downloaded: Option<Download>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Download {
+    pub path: PathBuf,
+    pub kind: Artifact,
+    pub managed: bool,
 }
 impl Info {
+    pub fn offer_install(&self) -> bool {
+        matches!(
+            self.downloaded,
+            Some(Download {
+                kind: Artifact::Installer,
+                managed: true,
+                ..
+            })
+        ) && self.newer()
+    }
     pub fn newer(&self) -> bool {
         self.latest
             .as_deref()
@@ -59,14 +84,22 @@ fn info(s: &State) -> Result<Info> {
     info_with(s, &decode(PIN.trim())?)
 }
 fn info_with(s: &State, public: &[u8]) -> Result<Info> {
+    let release = s
+        .offer
+        .as_ref()
+        .map(|raw| raw.cached_with(public))
+        .transpose()?
+        .flatten();
+    view(s, release.as_ref())
+}
+fn view(s: &State, release: Option<&Release>) -> Result<Info> {
     let mut current = Info {
         automatic: s.automatic,
         checked: s.checked,
         failed: s.attempted.is_some() && s.attempted > s.checked,
         ..Default::default()
     };
-    if let Some(raw) = &s.offer
-        && let Some(r) = raw.cached_with(public)?
+    if let Some(r) = release
         && version(r.version())? >= version(CURRENT)?
     {
         current.installer_bytes = r.size(Artifact::Installer);
@@ -97,15 +130,32 @@ fn edit(root: &Path, f: impl FnOnce(&mut State) -> Result<()>) -> Result<Info> {
         return Err(Issue::Storage);
     }
     crate::config::atomic_write(&root.join(PREFS), &bytes).map_err(|_| Issue::Storage)?;
-    Ok(view)
+    Ok(with_error(root, &state, view))
 }
 pub fn load(root: &Path) -> Result<Info> {
-    info(&read(root)?)
+    let state = read(root)?;
+    Ok(with_error(root, &state, info(&state)?))
 }
-pub fn selected(root: &Path, expected: &str) -> Result<Release> {
-    let r = read(root)?.offer.ok_or(Issue::NotFound)?.verified()?;
+fn with_error(root: &Path, state: &State, mut view: Info) -> Info {
+    // Keep diagnostics separate from the strictly versioned, signed update cache.
+    // Older clients can still read the cache after a rollback. Never trust this
+    // optional file to choose a release, authorize a request or change consent.
+    if let Ok(bytes) = read_small(&root.join(FAILURE), 256)
+        && let Ok((checked, attempted, error)) =
+            serde_json::from_slice::<(Option<i64>, Option<i64>, Issue)>(&bytes)
+        && checked == state.checked
+        && attempted == state.attempted
+    {
+        view.check_error = Some(error);
+    }
+    view
+}
+pub fn selected(root: &Path, expected: &str) -> Result<(Release, Info)> {
+    let state = read(root)?;
+    let r = state.offer.as_ref().ok_or(Issue::NotFound)?.verified()?;
     r.accepts(expected, CURRENT)?;
-    Ok(r)
+    let info = with_error(root, &state, view(&state, Some(&r))?);
+    Ok((r, info))
 }
 pub fn set_automatic(root: &Path, value: bool) -> Result<Info> {
     edit(root, |s| {
@@ -166,11 +216,25 @@ pub fn check(
         })?;
     }
     cancelled(cancel)?;
-    let (tag, raw) = fetch()?;
-    cancelled(cancel)?;
-    let release = raw.verified()?;
-    release.accepts(&tag, previous.latest.as_deref().unwrap_or(CURRENT))?;
-    edit(root, |s| {
+    let verified = fetch().and_then(|(tag, raw)| {
+        cancelled(cancel)?;
+        let release = raw.verified()?;
+        release.accepts(&tag, previous.latest.as_deref().unwrap_or(CURRENT))?;
+        Ok(raw)
+    });
+    let raw = verified.inspect_err(|&issue| {
+        if issue != Issue::Cancelled && cancelled(cancel).is_ok() {
+            let attempted = if policy == Policy::Scheduled {
+                Some(now)
+            } else {
+                base.attempted
+            };
+            if let Ok(bytes) = serde_json::to_vec(&(base.checked, attempted, issue)) {
+                let _ = crate::config::atomic_write(&root.join(FAILURE), &bytes);
+            }
+        }
+    })?;
+    let mut view = edit(root, |s| {
         cancelled(cancel)?;
         if policy == Policy::Scheduled && !s.automatic {
             return Err(Issue::Cancelled);
@@ -179,7 +243,10 @@ pub fn check(
         s.checked = Some(now);
         s.offer = Some(raw);
         Ok(())
-    })
+    })?;
+    let _ = fs::remove_file(root.join(FAILURE));
+    view.check_error = None;
+    Ok(view)
 }
 
 #[test]

@@ -8,6 +8,15 @@ use std::{
 pub fn service(root: PathBuf) -> agentmochi_windows::services::Updates {
     Arc::new(move |job, cancel| execute(&root, job, &cancel))
 }
+
+fn directory() -> Result<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join("AgentMochi").join("updates"))
+        .ok_or(Issue::Storage)
+}
+
 pub fn execute(root: &Path, job: Job, cancel: &AtomicBool) -> Result<Info> {
     update::cancelled(cancel)?;
     match job {
@@ -21,18 +30,32 @@ pub fn execute(root: &Path, job: Job, cancel: &AtomicBool) -> Result<Info> {
             || remote::discover(cancel),
         ),
         Job::Download { version, kind } => {
-            let package = update::selected(root, &version)?;
-            let dir = std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .ok_or(Issue::Storage)?
-                .join("AgentMochi")
-                .join("updates");
-            let file = remote::download(&package, kind, &dir, cancel)?;
-            let mut info = update::load(root)?;
-            info.downloaded = Some(file);
+            let (package, mut info) = update::selected(root, &version)?;
+            // A concurrent check can offer a newer release during the transfer.
+            // Return the file we verified. Installation rechecks the cache.
+            let file = remote::download(&package, kind, &directory()?, cancel)?;
+            info.downloaded = Some(update::Download {
+                path: file,
+                kind,
+                #[cfg(windows)]
+                managed: kind == update::Artifact::Installer
+                    && agentmochi_windows::installer::registered(),
+                #[cfg(not(windows))]
+                managed: false,
+            });
             Ok(info)
         }
+        #[cfg(windows)]
+        Job::Install { version } => {
+            let (package, info) = update::selected(root, &version)?;
+            if !info.newer() {
+                return Err(Issue::Downgrade);
+            }
+            agentmochi_windows::installer::start(&package, &directory()?, cancel)?;
+            Ok(info)
+        }
+        #[cfg(not(windows))]
+        Job::Install { .. } => Err(Issue::Installer),
     }
 }
 
