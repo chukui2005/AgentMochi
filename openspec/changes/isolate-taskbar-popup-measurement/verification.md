@@ -15,3 +15,7 @@ Windows 11，主屏 150% 缩放，自动隐藏任务栏，与 BatteryHub 并排�
 - 隔离桌面覆盖 6 轮收展、846 次位置检查、并排、宽度变化、真实障碍让位、窗口清理，以及[仪表盘切页](../stabilize-dashboard-switching/verification.md)等场景。
 - v0.1.1、v0.1.0、v0.0.24 与本版间配置升级再回退通过。Windows x64 静态构建、导入检查、WinGet 清单与本地安装回退检查通过。
 - 此次实测针对 Windows 11 单主屏和本次提示框问题。未重新切换主屏、重启资源管理器或测试 Windows 10。
+
+## 公开发布
+
+[PR #5](https://github.com/chukui2005/AgentMochi/pull/5) 的 Windows 检查和打包均通过。发布前核对合并后文件树与实测提交一致。[v0.1.2 正式版](https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.2) 的八项公开附件逐项下载并比对长度和 SHA-256。使用隔离配置的 v0.1.1 稳定版和 v0.0.24 Beta 分别验证签名清单，下载并核对安装器和便携 ZIP，均未执行安装。

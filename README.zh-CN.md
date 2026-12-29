@@ -11,9 +11,9 @@
 <p align="center"><a href="README.md">English</a> | 简体中文</p>
 
 <p align="center">
-  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.1/AgentMochi-v0.1.1-windows-x64-setup.exe"><strong>Windows x64 安装版</strong></a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.1/AgentMochi-v0.1.1-windows-x64.zip">便携 ZIP</a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.1">v0.1.1 正式版</a>
+  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.2/AgentMochi-v0.1.2-windows-x64-setup.exe"><strong>Windows x64 安装版</strong></a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.2/AgentMochi-v0.1.2-windows-x64.zip">便携 ZIP</a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.2">v0.1.2 正式版</a>
   · <a href="docs/getting-started.zh-CN.md">使用指南</a>
 </p>
 
@@ -39,7 +39,7 @@
 
 ## 下载与安装
 
-适用于 Windows x64，本版在 Windows 11 上验证。下载[安装版](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.1/AgentMochi-v0.1.1-windows-x64-setup.exe)，安装后从开始菜单打开。也可以下载[便携版](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.1/AgentMochi-v0.1.1-windows-x64.zip)，解压后双击 `agentmochi.exe`。升级前先退出旧版托盘程序。
+适用于 Windows x64，本版在 Windows 11 上验证。下载[安装版](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.2/AgentMochi-v0.1.2-windows-x64-setup.exe)，安装后从开始菜单打开。也可以下载[便携版](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.2/AgentMochi-v0.1.2-windows-x64.zip)，解压后双击 `agentmochi.exe`。升级前先退出旧版托盘程序。
 
 从 Beta 升级可以在「设置 → 更新」检查更新。正式版只提示稳定更新。
 
