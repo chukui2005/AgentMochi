@@ -2,7 +2,6 @@
 mod recent;
 
 use crate::{
-    records,
     report::{CliMetric, SafeMetric},
     summary::{DeepseekBalance, LocalData, deepseek_issue, local_accounts},
 };
@@ -194,8 +193,7 @@ pub fn load(root: &Path, urgent: &[agentmochi_core::model::Account]) -> Board {
                 .ok()
         });
         let history_error = history.is_none();
-        let (history, invalid) =
-            records::validated_samples(a.provider, history.unwrap_or_default());
+        let (history, invalid) = recent::validated_samples(history.unwrap_or_default(), CHART_ROWS);
         let recent = if let Some(start) = since
             && invalid.is_none_or(|t| t < start)
         {

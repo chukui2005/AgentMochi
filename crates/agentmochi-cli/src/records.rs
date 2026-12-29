@@ -4,7 +4,7 @@
 //! 读取重新解析并校验 `SafeMetric`，不直接透传库内 `metrics_json` 原文。
 
 use agentmochi_core::{
-    history::{DiagnosticOutcome, HistoryError, HistoryStore, MAX_QUERY_LIMIT, SampleBatch},
+    history::{DiagnosticOutcome, HistoryError, HistoryStore, MAX_QUERY_LIMIT, Sample},
     model::Provider,
     scheduler::AttemptOutcome,
 };
@@ -148,41 +148,21 @@ pub fn query_history(
 ) -> Result<HistoryReport, HistoryError> {
     let limit = limit.clamp(1, MAX_QUERY_LIMIT);
     let samples = store(root).latest_samples(provider, account_id, limit, now_unix)?;
-    let (samples, _) = validated_samples(
-        provider,
-        SampleBatch {
-            samples,
-            ..Default::default()
-        },
-    );
     Ok(HistoryReport {
         schema_version: HISTORY_SCHEMA_VERSION,
         provider,
         account_id,
-        samples,
+        samples: samples.into_iter().filter_map(validated_sample).collect(),
     })
 }
 
-/// Preserve a discontinuity from either validation step without exposing raw rows.
-pub(crate) fn validated_samples(
-    provider: Provider,
-    batch: SampleBatch,
-) -> (Vec<HistorySampleView>, Option<i64>) {
-    let mut views = Vec::with_capacity(batch.samples.len());
-    let mut invalid = batch.newest_invalid_unix;
-    for sample in batch.samples {
-        if let Ok(metrics) = serde_json::from_str::<Vec<SafeMetric>>(&sample.metrics_json)
-            && metrics_valid_for_history(provider, &metrics)
-        {
-            views.push(HistorySampleView {
-                sampled_unix: sample.sampled_unix,
-                metrics,
-            });
-        } else {
-            invalid = invalid.max(Some(sample.sampled_unix));
-        }
-    }
-    (views, invalid)
+/// Return only validated, typed metrics, never the raw JSON from disk.
+pub(crate) fn validated_sample(sample: Sample) -> Option<HistorySampleView> {
+    let metrics = serde_json::from_str::<Vec<SafeMetric>>(&sample.metrics_json).ok()?;
+    metrics_valid_for_history(sample.provider, &metrics).then_some(HistorySampleView {
+        sampled_unix: sample.sampled_unix,
+        metrics,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

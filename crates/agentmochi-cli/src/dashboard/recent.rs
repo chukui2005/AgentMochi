@@ -1,18 +1,41 @@
 //! A read-only view of the already-loaded dashboard history. Identity and
 //! recency come from the current observation, never from display labels.
 use crate::{
-    records::HistorySampleView,
+    records::{self, HistorySampleView},
     report::{CliMetric, SafeMetric},
     risk,
 };
 use agentmochi_adapters::Decimal;
 use agentmochi_core::{
     forecast::{MIN_QUOTA_SAMPLES, QUOTA_WINDOW_SECONDS, rolling_quota},
+    history::SampleBatch,
     model::Provider,
 };
 use agentmochi_ui::RecentUsage;
 
 const MIN_SPAN_SECONDS: i64 = 5 * 60;
+
+/// Keep the original chart boundary even when decoding drops a row. The
+/// extra samples are useful only for a continuous estimate.
+pub(super) fn validated_samples(
+    batch: SampleBatch,
+    chart_limit: usize,
+) -> (Vec<HistorySampleView>, Option<i64>) {
+    let mut views = Vec::with_capacity(batch.samples.len());
+    let mut invalid = batch.newest_invalid_unix;
+    for (index, sample) in batch.samples.into_iter().enumerate() {
+        if index >= chart_limit && invalid.is_some() {
+            break;
+        }
+        let at = sample.sampled_unix;
+        if let Some(view) = records::validated_sample(sample) {
+            views.push(view);
+        } else {
+            invalid = invalid.max(Some(at));
+        }
+    }
+    (views, invalid)
+}
 
 fn latest_per_second(
     samples: &[HistorySampleView],
@@ -144,6 +167,7 @@ impl<'a> Recent<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agentmochi_core::history::Sample;
 
     const NOW: i64 = 10_000;
     const END: i64 = NOW + 4_500;
@@ -326,23 +350,45 @@ mod tests {
         assert!(window(&rows).estimate(&current).is_none());
     }
 
+    const UNKNOWN: &str = r#"[{"kind":"unknown"}]"#;
+
+    fn sample(at: i64, json: &str) -> Sample {
+        Sample {
+            provider: Provider::Codex,
+            account_id: 1,
+            sampled_unix: at,
+            metrics_json: json.into(),
+        }
+    }
+
     #[test]
     fn a_semantically_invalid_metric_reports_the_latest_discontinuity() {
-        use agentmochi_core::history::{Sample, SampleBatch};
         for (at, newest) in [(NOW - 20, NOW - 10), (NOW, NOW)] {
             let batch = SampleBatch {
                 newest_invalid_unix: Some(NOW - 10),
-                samples: vec![Sample {
-                    provider: Provider::Codex,
-                    account_id: 1,
-                    sampled_unix: at,
-                    metrics_json: r#"[{"kind":"unknown"}]"#.into(),
-                }],
+                samples: vec![sample(at, UNKNOWN)],
             };
-            let (valid, invalid) = crate::records::validated_samples(Provider::Codex, batch);
+            let (valid, invalid) = validated_samples(batch, 1);
             assert!(valid.is_empty());
             assert_eq!(invalid, Some(newest));
         }
+    }
+
+    #[test]
+    fn estimate_only_rows_cannot_replace_a_bad_chart_reading() {
+        let json = records::canonical_metrics(&point(NOW, 24, END).metrics).unwrap();
+        let batch = SampleBatch {
+            samples: vec![
+                sample(NOW, &json),
+                sample(NOW - 1, UNKNOWN),
+                sample(NOW - 2, &json),
+            ],
+            ..Default::default()
+        };
+        let (chart, invalid) = validated_samples(batch, 2);
+        assert_eq!(chart.len(), 1);
+        assert_eq!(chart[0].sampled_unix, NOW);
+        assert_eq!(invalid, Some(NOW - 1));
     }
 
     #[test]
