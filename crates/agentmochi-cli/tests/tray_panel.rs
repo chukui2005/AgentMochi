@@ -690,7 +690,19 @@ fn panel_rechecks_settings_after_waiting_for_the_account_lock() {
         cache,
         query::{KeyQueryContext, QueryAuthorization, query_key_account},
     };
-    for change_language in [false, true] {
+    use agentmochi_core::scheduler::{AccountSchedule, AttemptOutcome};
+    const NOW: i64 = 1000;
+    enum OtherRefresh {
+        None,
+        Shared,
+        Limited,
+    }
+    for (change_language, other) in [
+        (false, OtherRefresh::None),
+        (true, OtherRefresh::None),
+        (false, OtherRefresh::Shared),
+        (true, OtherRefresh::Limited),
+    ] {
         let tmp = tempfile::tempdir().unwrap();
         let item = account(1, Provider::Kimi, "A", true);
         let (store, root) = store_with(tmp.path(), vec![item.clone()]);
@@ -699,8 +711,10 @@ fn panel_rechecks_settings_after_waiting_for_the_account_lock() {
         let mock = Mock::new([(200, None, KIMI_OK)]);
         let settings = SettingsStore::new(&root);
         let (confirmed, waiting) = std::sync::mpsc::channel();
-        let lock = cache::lock_account(&root, item.provider, item.id).unwrap();
+        let arrived_ns = coordination::now_ns();
+        let mut expected_schedule = None;
         let outcome = std::thread::scope(|scope| {
+            let lock = cache::lock_account(&root, item.provider, item.id).unwrap();
             let worker = scope.spawn(|| {
                 query_key_account(KeyQueryContext {
                     root: &root,
@@ -715,11 +729,62 @@ fn panel_rechecks_settings_after_waiting_for_the_account_lock() {
                             candidate == &item
                         },
                     },
-                    now: &now_unix,
-                    arrived_ns: coordination::now_ns(),
+                    now: &|| NOW,
+                    arrived_ns,
                 })
             });
             let ready = waiting.recv_timeout(Duration::from_secs(5));
+            // The current owner can publish a reusable result or a 429 before it unlocks.
+            match other {
+                OtherRefresh::None => {}
+                OtherRefresh::Shared => {
+                    let result = coordination::QueryResult {
+                        status: "ok".into(),
+                        stale: false,
+                        last_success_unix: Some(NOW),
+                        metrics: vec![
+                            serde_json::from_str(
+                                r#"{"kind":"balance","currency":"CNY","available":"8"}"#,
+                            )
+                            .unwrap(),
+                        ],
+                    };
+                    let fingerprint = coordination::config_fingerprint(&config);
+                    coordination::write_result(
+                        &root,
+                        item.provider,
+                        item.id,
+                        0,
+                        &fingerprint,
+                        &result,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        coordination::reusable_result(
+                            &root,
+                            item.provider,
+                            item.id,
+                            0,
+                            &fingerprint,
+                            arrived_ns
+                        ),
+                        Some(result)
+                    );
+                }
+                OtherRefresh::Limited => {
+                    let mut schedule = AccountSchedule::new(0, config.refresh_seconds, NOW);
+                    schedule.record(
+                        NOW,
+                        AttemptOutcome::RateLimited {
+                            retry_after_seconds: Some(60),
+                        },
+                        0,
+                    );
+                    assert!(schedule.manual_rate_limit_wait(NOW).is_some());
+                    coordination::save_schedule(&root, item.provider, item.id, &schedule).unwrap();
+                    expected_schedule = Some(schedule);
+                }
+            }
             let updated = if change_language {
                 settings.save(&Settings {
                     language: Language::EnUs,
@@ -737,7 +802,10 @@ fn panel_rechecks_settings_after_waiting_for_the_account_lock() {
         assert_eq!(outcome.result.status, "cancelled");
         assert!(mock.calls().is_empty());
         assert!(cache::read_snapshot(&root, item.provider, item.id).is_none());
-        assert!(coordination::load_schedule(&root, item.provider, item.id).is_none());
+        assert_eq!(
+            coordination::load_schedule(&root, item.provider, item.id),
+            expected_schedule
+        );
     }
 }
 

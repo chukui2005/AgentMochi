@@ -98,12 +98,18 @@ pub fn resolve_scope(
 
 /// 发起请求前向用户明示服务与目标。
 pub fn target_notice(target: &BalanceTarget) -> String {
+    target_summary(target).0
+}
+
+pub(crate) fn target_summary(target: &BalanceTarget) -> (String, Option<&'static str>) {
     let service = provider_label(target.provider).unwrap_or("未知服务");
     let scope = scope_label(target.scope);
-    match endpoint(target) {
-        Ok(url) => format!("将查询 {service} 的{scope}，固定地址 {url}"),
-        Err(_) => format!("将查询 {service} 的{scope}"),
-    }
+    let url = endpoint(target).ok();
+    let notice = match url {
+        Some(url) => format!("将查询 {service} 的{scope}，固定地址 {url}"),
+        None => format!("将查询 {service} 的{scope}"),
+    };
+    (notice, url)
 }
 
 /// 执行一次余额查询。禁用、取消或不支持的服务都不读取凭据，也不发起请求。

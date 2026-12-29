@@ -41,8 +41,8 @@ fn draw_message(
         FontId::proportional(18.),
         INK,
     );
-    let body = Rect::from_min_max(start + vec2(16., 56.), end - vec2(16., 70.));
-    let buttons = Rect::from_min_max(pos2(start.x + 16., end.y - 62.), end - vec2(16., 0.));
+    let buttons = Rect::from_min_max(pos2(start.x + 16., end.y - 64.), end - vec2(16., 0.));
+    let body = Rect::from_min_max(start + vec2(16., 56.), buttons.right_top() - vec2(0., 8.));
     p.hline(buttons.x_range(), buttons.top(), (1., LINE));
     let mut choice = None;
     ui.push_id(("prompt", title), |u| {

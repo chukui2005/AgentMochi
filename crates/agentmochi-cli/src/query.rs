@@ -6,7 +6,7 @@
 
 use agentmochi_adapters::{
     BalanceError, Scope, Transport, TransportError,
-    endpoint::{BalanceTarget, GLM_QUOTA_URL, endpoint},
+    endpoint::{BalanceTarget, GLM_QUOTA_URL},
     fetch_balance, fetch_glm_quota,
 };
 use agentmochi_core::{
@@ -19,7 +19,7 @@ use agentmochi_core::{
 use std::path::Path;
 
 use crate::{
-    balance::target_notice,
+    balance::target_summary,
     cache::{self, Snapshot, SnapshotStatus, WriteOutcome},
     coordination::{self, QueryResult},
     records,
@@ -70,10 +70,10 @@ pub(crate) fn key_plan(provider: Provider) -> Option<KeyPlan> {
         Provider::Deepseek | Provider::Kimi | Provider::Openrouter => {
             let scope = Scope::default_for(provider)?;
             let target = BalanceTarget::new(provider, scope);
-            let url = endpoint(&target).ok()?;
+            let (notice, url) = target_summary(&target);
             Some(KeyPlan {
-                notice: target_notice(&target),
-                url,
+                notice,
+                url: url?,
                 query: KeyQuery::Balance(target),
             })
         }
@@ -293,6 +293,19 @@ fn write_marker(
     );
 }
 
+impl KeyQueryContext<'_> {
+    // A cancelled panel action must not carry a previous account reading back to the UI.
+    fn panel_cancellation(&self) -> Option<KeyQueryOutcome> {
+        let QueryAuthorization::Panel { language, .. } = self.authorization else {
+            return None;
+        };
+        let display = check_panel_settings(self.root, language).err()?;
+        let mut outcome = KeyQueryOutcome::result(failed_snapshot(None, "cancelled"));
+        outcome.issue = Some(KeyIssue::SettingsChanged(display));
+        Some(outcome)
+    }
+}
+
 pub fn query_key_account(ctx: KeyQueryContext<'_>) -> KeyQueryOutcome {
     let account = ctx.account;
     let background = matches!(ctx.authorization, QueryAuthorization::Background { .. });
@@ -356,6 +369,11 @@ pub fn query_key_account(ctx: KeyQueryContext<'_>) -> KeyQueryOutcome {
             return KeyQueryOutcome::result(failure_result(ctx.root, account, "error"));
         }
     };
+    // The owner may have published a shared result or a rate limit while we waited.
+    // A revoked confirmation takes precedence over both.
+    if let Some(cancelled) = ctx.panel_cancellation() {
+        return cancelled;
+    }
     // 等待账号锁期间若授权被撤销或代次变化，先拒绝再读取凭据。
     if auth_state(ctx.root, account) != expected_auth {
         eprintln!(
@@ -437,15 +455,8 @@ pub fn query_key_account(ctx: KeyQueryContext<'_>) -> KeyQueryOutcome {
         );
         return KeyQueryOutcome::result(failure_result(ctx.root, account, "error"));
     }
-    let existing = cache::read_snapshot(ctx.root, account.provider, account.id);
-    // lock_account can wait behind an unrelated client or a scheduled refresh.
-    // Recheck after the wait and immediately before reading the sealed credential.
-    // This must not re-run an interactive CLI confirmation.
-    if let QueryAuthorization::Panel { language, .. } = ctx.authorization
-        && let Err(display) = check_panel_settings(ctx.root, language)
-    {
-        let mut cancelled = KeyQueryOutcome::result(failed_snapshot(existing, "cancelled"));
-        cancelled.issue = Some(KeyIssue::SettingsChanged(display));
+    // Recheck at credential access without repeating interactive CLI confirmation.
+    if let Some(cancelled) = ctx.panel_cancellation() {
         return cancelled;
     }
     let outcome = credential.with_secret(|secret| plan.query.fetch(ctx.transport, secret));
@@ -528,25 +539,19 @@ pub fn query_key_account(ctx: KeyQueryContext<'_>) -> KeyQueryOutcome {
         }
     } else {
         let status = failure_status.unwrap_or("error");
+        let result = failure_result(ctx.root, account, status);
         let Some(_guard) = commit_guard(&ctx, expected_auth) else {
             return KeyQueryOutcome::result(failure_result(ctx.root, account, "error"));
         };
-        let old_success = existing
-            .as_ref()
-            .and_then(|snapshot| snapshot.last_success_unix);
-        let old_metrics = existing
-            .as_ref()
-            .map(|snapshot| snapshot.metrics.clone())
-            .unwrap_or_default();
         let snapshot = Snapshot {
             status: if status == "needs_auth" {
                 SnapshotStatus::NeedsAuth
             } else {
                 SnapshotStatus::Error
             },
-            last_success_unix: old_success,
+            last_success_unix: result.last_success_unix,
             last_attempt_unix: completed_now,
-            metrics: old_metrics.clone(),
+            metrics: result.metrics.clone(),
         };
         let mut committed = true;
         match cache::write_snapshot_locked(
@@ -567,12 +572,6 @@ pub fn query_key_account(ctx: KeyQueryContext<'_>) -> KeyQueryOutcome {
             }
             Err(_) => eprintln!("账号 #{} 无法写入失败状态快照", account.id),
         }
-        let result = QueryResult {
-            status: status.to_owned(),
-            stale: true,
-            last_success_unix: old_success,
-            metrics: old_metrics,
-        };
         if committed {
             record_failure(
                 ctx.root,

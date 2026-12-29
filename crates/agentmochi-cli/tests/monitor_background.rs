@@ -20,10 +20,7 @@ use agentmochi_windows::TrayBackground;
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, atomic::Ordering, mpsc},
     time::{Duration, Instant},
 };
 
@@ -314,27 +311,36 @@ fn slow_account_does_not_block_other_account_with_bounded_concurrency() {
     save_secret(&root, &fast, "secret-fast");
     enable_at(&root, &store, 1, 1_000);
     enable_at(&root, &store, 2, 1_000);
-    let fast_snapshot = root.join("snapshots").join("kimi").join("2.json");
-    let fast_seen = Arc::new(AtomicBool::new(false));
-    let hook_flag = Arc::clone(&fast_seen);
-    let hook_path = fast_snapshot.clone();
+    // Require overlap in either worker order. A fast request finishing before
+    // the slow one even starts must not make a serial implementation pass.
+    let (started, receiver) = mpsc::channel();
+    let slow_started = Mutex::new(receiver);
+    let fast_snapshot = root.join("snapshots/kimi/2.json");
     let mock = Mock::new([(200, None, KIMI_OK), (200, None, KIMI_OK)]).with_hook(move |bearer| {
-        if bearer == b"secret-slow" {
-            let started = Instant::now();
-            while started.elapsed() < Duration::from_secs(2) {
-                if hook_path.exists() {
-                    hook_flag.store(true, Ordering::SeqCst);
-                    break;
+        // Bound a deadlock without timing unrelated startup and final disk writes.
+        let timeout = Duration::from_secs(10);
+        match bearer {
+            b"secret-fast" => slow_started
+                .lock()
+                .unwrap()
+                .recv_timeout(timeout)
+                .expect("slow account did not start while the fast request was pending"),
+            b"secret-slow" => {
+                started.send(()).unwrap();
+                let deadline = Instant::now() + timeout;
+                while !fast_snapshot.exists() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "fast account was blocked by the slow request"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                std::thread::sleep(Duration::from_millis(10));
             }
+            _ => panic!("unexpected test account"),
         }
     });
-    let started = Instant::now();
     let results = tick(&mock, &root, &|| 1_000);
-    assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(results, vec![(1, "ok".to_owned()), (2, "ok".to_owned())]);
-    assert!(fast_seen.load(Ordering::SeqCst));
     assert_eq!(mock.calls(), 2);
 }
 

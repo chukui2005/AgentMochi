@@ -640,7 +640,7 @@ impl Content for Draft {
                     (
                         "Restore default skin?",
                         format!(
-                            "Stop using the custom skin for {name}. If an animation pack is installed for this service, it will play on the next alert."
+                            "Remove the custom skin for {name}.\nThe next alert will use the service’s animation pack if installed."
                         ),
                         "Restore",
                     )
@@ -648,7 +648,7 @@ impl Content for Draft {
                     (
                         "恢复默认皮肤？",
                         format!(
-                            "将移除 {name} 的本地自定义皮肤。若已安装对应的精灵动画包，下次提醒将使用该动画包。"
+                            "将移除 {name} 的本地自定义皮肤。\n若已安装该服务的精灵动画包，下次提醒将使用该动画包。"
                         ),
                         "确认恢复",
                     )
