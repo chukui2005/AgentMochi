@@ -718,14 +718,24 @@ fn handle_ui_events(
 ) {
     // Recheck the snapshot before delivery: an account may just have been disabled.
     let mut notices = runtime.notices.take();
+    let active = runtime.character.borrow().clone();
+    if active.as_ref().is_none_or(|w| !w.active_alert())
+        && notices.is_empty()
+        && changes
+            .iter()
+            .all(|(_, change)| matches!(change, AlertChange::Clear(..)))
+    {
+        return;
+    }
     if (!settings.alerts.toast_enabled && !settings.alerts.character_enabled)
-        || crate::desktop_fullscreen()
-        || crate::desktop_dnd()
+        || active.as_deref().map_or_else(
+            character_window::blocked,
+            character_window::CharacterWindow::dismiss_if_blocked,
+        )
     {
         return;
     }
     notices.retain_enabled(panel);
-    let active = runtime.character.borrow().clone();
     let started = std::time::Instant::now();
     notices.route(
         settings,

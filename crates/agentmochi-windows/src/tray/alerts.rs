@@ -1,9 +1,15 @@
 //! One presentation per event. A shown sprite consumes its text fallback.
 use super::{AlertChange, Panel, SUMMARY_POLL_MS, UiEvent, character_window};
-use agentmochi_core::{model::Provider, settings::Settings};
+use agentmochi_core::{
+    model::Provider,
+    scheduler::{Clock, SystemClock},
+    settings::Settings,
+};
 use std::time::{Duration, Instant};
 
-// Allow one animation and polling jitter, never a backlog after suspend.
+// A late update can still retract an older notice. Only an already admitted
+// text fallback may wait an extra two polls behind a playing sprite.
+const MAX_AGE: Duration = Duration::from_millis(character_window::DURATION_MS as u64);
 const MAX_WAIT: Duration =
     Duration::from_millis(character_window::DURATION_MS as u64 + 2 * SUMMARY_POLL_MS as u64);
 const MAX_PENDING: usize = 256;
@@ -51,13 +57,18 @@ impl Notices {
         };
         // Full screen may have started and ended between two polls. Use the
         // original timestamps for both incoming and already waiting notices.
-        let fresh = |created| {
+        let unix_now = SystemClock.now_unix();
+        let fresh = |created, limit, event: &UiEvent| {
             suppressed_through.is_none_or(|at| created > at)
-                && now.saturating_duration_since(created) < MAX_WAIT
+                && now.saturating_duration_since(created) < limit
+                && !event.quota_expired_at(unix_now)
         };
         self.0.retain_mut(|(created, e)| {
+            if !settings.alerts.toast_enabled || !fresh(*created, MAX_WAIT, e) {
+                return false;
+            }
             redact(e);
-            settings.alerts.toast_enabled && fresh(*created)
+            true
         });
 
         let mut next: Vec<(Instant, UiEvent)> = Vec::with_capacity(changes.len());
@@ -73,7 +84,13 @@ impl Notices {
                 continue;
             }
             self.dismiss(provider, id);
-            if (matches!(change, AlertChange::Show(_)) && !fresh(created)) || reconcile(&change) {
+            let change = match change {
+                AlertChange::Show(ref e) if !fresh(created, MAX_AGE, e) => {
+                    AlertChange::Clear(provider, id)
+                }
+                other => other,
+            };
+            if reconcile(&change) {
                 continue;
             }
             let AlertChange::Show(mut event) = change else {
@@ -181,6 +198,59 @@ mod tests {
         );
         assert_eq!(closed, [(Provider::Deepseek, 1)]);
         assert_eq!(queue.batch(), Some((item(2, Error), 0)));
+    }
+
+    #[test]
+    fn stalled_tray_keeps_invalidations_but_does_not_replay_late_warnings() {
+        let start = Instant::now();
+        let s = Settings::default();
+        let mut queue = Notices::default();
+        queue.samples(
+            &s,
+            vec![item(1, Error), item(2, Error), item(3, Error)],
+            start,
+            |_| false,
+        );
+        let shortly_after = start + Duration::from_millis(200);
+        let mut closed = vec![];
+        queue.route(
+            &s,
+            vec![
+                (shortly_after, AlertChange::Clear(Provider::Deepseek, 1)),
+                (shortly_after, AlertChange::Show(item(2, Panic))),
+            ],
+            start + MAX_AGE + Duration::from_millis(SUMMARY_POLL_MS as u64),
+            None,
+            |change| {
+                assert!(matches!(change, AlertChange::Clear(..)));
+                closed.push(change.account().1);
+                true
+            },
+            |_| panic!("stale warning"),
+        );
+        assert_eq!(closed, [1, 2]);
+        assert_eq!(queue.batch(), Some((item(3, Error), 0)));
+    }
+
+    #[test]
+    fn quota_reset_expires_waiting_and_incoming_alerts_without_a_new_sample() {
+        let start = Instant::now();
+        let s = Settings::default();
+        let expired = UiEvent {
+            reset_at_unix: Some(0),
+            ..item(1, Sleepy)
+        };
+        let mut queue = Notices(vec![(start, expired.clone())]);
+        queue.samples(
+            &s,
+            vec![UiEvent {
+                account_id: 2,
+                ..expired
+            }],
+            start,
+            |_| panic!("expired sprite"),
+        );
+        assert!(queue.is_empty());
     }
 
     #[test]

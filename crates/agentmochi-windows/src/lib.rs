@@ -198,6 +198,8 @@ pub struct UiEvent {
     pub level: RiskLevel,
     pub metric_key: String,
     pub period_key: String,
+    /// A quota warning must not outlive the window it describes.
+    pub reset_at_unix: Option<i64>,
     pub title: String,
     pub body: String,
     pub language: Language,
@@ -205,11 +207,17 @@ pub struct UiEvent {
 
 impl UiEvent {
     #[cfg(windows)]
+    fn quota_expired_at(&self, now_unix: i64) -> bool {
+        self.reset_at_unix.is_some_and(|reset| reset <= now_unix)
+    }
+
+    #[cfg(windows)]
     fn same_trigger(&self, next: &Self) -> bool {
         self.kind == next.kind
             && self.level == next.level
             && self.metric_key == next.metric_key
             && self.period_key == next.period_key
+            && self.reset_at_unix == next.reset_at_unix
     }
 
     /// Authentication failures and transient errors share a visual, not a severity.
@@ -232,6 +240,7 @@ impl UiEvent {
             kind,
             metric_key: "quota".into(),
             period_key: "today".into(),
+            reset_at_unix: None,
             level: match kind {
                 EventKind::Wilted | EventKind::Panic => RiskLevel::Emergency,
                 EventKind::Sleepy | EventKind::Error => RiskLevel::Warning,

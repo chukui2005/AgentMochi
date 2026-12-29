@@ -504,6 +504,7 @@ fn reset_passed_without_new_sample_waits_without_recovery_or_error_popup() {
     let events = risk::process_account_alert_with(&root, &claude, true, false, false);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kind, EventKind::Wilted);
+    assert_eq!(events[0].reset_at_unix, Some(reset));
 
     // 到达重置时间但尚无新样本：摘要显示未知/等待，不弹错误或恢复。
     write_claude_sample(&root, 7, now, "97", now - 1);

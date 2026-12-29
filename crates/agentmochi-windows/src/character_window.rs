@@ -12,6 +12,7 @@ use crate::{
 use agentmochi_core::{
     alerts::MUTE_ONE_HOUR_SECONDS,
     model::Provider,
+    scheduler::{Clock, SystemClock},
     settings::{AlertPosition, AlertSettings, Language, localized},
 };
 use std::{
@@ -468,6 +469,16 @@ struct Presentation {
     position: AlertPosition,
 }
 
+impl Presentation {
+    fn expired(&self, elapsed_ms: u128) -> bool {
+        elapsed_ms >= DURATION_MS as u128
+            || self
+                .alert
+                .as_ref()
+                .is_some_and(|e| e.quota_expired_at(SystemClock.now_unix()))
+    }
+}
+
 // An inactive Win32 test desktop reports QUNS_BUSY even when it has no
 // foreground window. Exercise real rendering there with deterministic signals.
 #[cfg(test)]
@@ -475,7 +486,7 @@ thread_local! {
     static TEST_SUPPRESSION: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
-fn blocked() -> bool {
+pub(crate) fn blocked() -> bool {
     #[cfg(test)]
     if let Some(value) = TEST_SUPPRESSION.get() {
         return value;
@@ -627,6 +638,15 @@ impl CharacterWindow {
         true
     }
 
+    /// The tray can observe a short full-screen interval between frame ticks.
+    pub(crate) fn dismiss_if_blocked(&self) -> bool {
+        if !self.record_if_blocked() {
+            return false;
+        }
+        self.hide();
+        true
+    }
+
     pub(crate) fn last_suppression(&self) -> Option<Instant> {
         self.shared.suppressed.get()
     }
@@ -715,7 +735,11 @@ impl CharacterWindow {
     // A posted alert may arrive before the low-priority expiry timer.
     fn expire(&self) {
         let st = self.shared.state.borrow();
-        if st.event.is_some() && st.started.elapsed().as_millis() >= DURATION_MS as u128 {
+        if st
+            .event
+            .as_ref()
+            .is_some_and(|event| event.expired(st.started.elapsed().as_millis()))
+        {
             drop(st);
             self.hide();
         }
@@ -760,6 +784,9 @@ impl CharacterWindow {
     }
 
     fn publish(&self, event: Presentation, mut state: CharState) -> bool {
+        if event.expired(0) {
+            return false;
+        }
         if self.shared.closed.get() || self.record_if_blocked() {
             self.hide();
             return false;
@@ -774,8 +801,10 @@ impl CharacterWindow {
         *self.shared.state.borrow_mut() = state;
         // Loading a pack and drawing the first frame can span a change of
         // foreground window. Never expose a previous frame on a failed draw.
-        let ready =
-            self.ensure_placed(&event) && self.render_current() && !self.record_if_blocked();
+        let ready = self.ensure_placed(&event)
+            && self.render_current()
+            && !self.record_if_blocked()
+            && !event.expired(0);
         if !self.shared.state.borrow().is_current(&event) {
             return false;
         }
@@ -1007,7 +1036,7 @@ impl CharState {
             // KillTimer does not remove an already queued WM_TIMER.
             return FrameAction::Hold;
         };
-        if suppressed || elapsed_ms >= DURATION_MS as u128 {
+        if suppressed || event.expired(elapsed_ms) {
             return FrameAction::Hide;
         }
         let Visual::Sprite { state, .. } = event.visual else {
@@ -1194,6 +1223,7 @@ unsafe extern "system" fn wnd_proc(
             let current = shared.state.borrow().event.clone();
             if let Some(event) = current
                 && (window.record_if_blocked()
+                    || event.expired(shared.state.borrow().started.elapsed().as_millis())
                     || !window.ensure_placed(&event)
                     || !window.render_current())
             {
@@ -1251,10 +1281,13 @@ mod tests {
     use agentmochi_core::alerts::EventKind;
 
     fn presentation(account_id: u64, kind: EventKind) -> Rc<Presentation> {
-        let event = UiEvent::sample(account_id, kind);
+        with_alert(UiEvent::sample(account_id, kind))
+    }
+
+    fn with_alert(event: UiEvent) -> Rc<Presentation> {
         Rc::new(Presentation {
             visual: Visual::Sprite {
-                state: CharacterState::from_event(kind),
+                state: CharacterState::from_event(event.kind),
                 title: event.title.clone(),
             },
             alert: Some(event),
@@ -1342,6 +1375,16 @@ mod tests {
         st.event = Some(presentation(1, EventKind::Wilted));
         assert!(st.current_alert().is_some());
     }
+    #[test]
+    fn an_active_quota_warning_expires_at_its_reset_even_before_the_first_second() {
+        let mut st = CharState::idle();
+        st.event = Some(with_alert(UiEvent {
+            reset_at_unix: Some(0),
+            ..UiEvent::sample(1, EventKind::Sleepy)
+        }));
+        assert_eq!(st.advance(200, false), FrameAction::Hide);
+    }
+
     #[test]
     fn sixty_source_frames_follow_elapsed_time() {
         let mut indices: Vec<_> = (0..5000).step_by(25).map(hd_index).collect();
@@ -1462,6 +1505,21 @@ mod tests {
         assert!(!window.playing());
         TEST_SUPPRESSION.set(Some(false));
         assert!(window.last_suppression().is_some());
+        assert!(window.notify(event.clone(), 0, position));
+        let before_poll = Instant::now();
+        TEST_SUPPRESSION.set(Some(true));
+        assert!(window.dismiss_if_blocked());
+        TEST_SUPPRESSION.set(Some(false));
+        assert!(!window.playing());
+        assert!(window.last_suppression().unwrap() >= before_poll);
+        assert!(!window.notify(
+            UiEvent {
+                reset_at_unix: Some(0),
+                ..event.clone()
+            },
+            0,
+            position
+        ));
         assert!(window.notify(event, 0, position));
         let start = window.shared.state.borrow().started;
         let mut msg = MSG::default();

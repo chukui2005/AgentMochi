@@ -2,12 +2,11 @@
 use agentmochi_core::model::{Account, Provider};
 use agentmochi_windows::AlertChange;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-// Same account bound as the persisted alert state. An item older than one
-// presentation must never start another animation when a stalled UI wakes up.
+// The tray owns presentation deadlines. Even a late update can cancel a
+// waiting notice, so forward the latest state and its original enqueue time.
 const CAPACITY: usize = 256;
-const LIFETIME: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(super) struct Pending {
@@ -42,15 +41,7 @@ impl Pending {
     }
 
     pub(super) fn take(&self) -> Vec<(Instant, AlertChange)> {
-        self.drain(Instant::now())
-    }
-
-    fn drain(&self, now: Instant) -> Vec<(Instant, AlertChange)> {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries
-            .drain(..)
-            .filter(|(created, _)| now.saturating_duration_since(*created) < LIFETIME)
-            .collect()
+        std::mem::take(&mut *self.entries.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
@@ -58,6 +49,7 @@ impl Pending {
 mod tests {
     use super::*;
     use agentmochi_core::{alerts::EventKind::*, settings::Language};
+    use std::time::Duration;
 
     fn event(id: u64, kind: agentmochi_core::alerts::EventKind) -> AlertChange {
         AlertChange::Show(agentmochi_windows::UiEvent {
@@ -66,6 +58,7 @@ mod tests {
             kind,
             metric_key: "quota".into(),
             period_key: "week".into(),
+            reset_at_unix: None,
             level: agentmochi_core::risk::RiskLevel::Warning,
             title: String::new(),
             body: String::new(),
@@ -85,7 +78,7 @@ mod tests {
         q.dismiss(Provider::Deepseek, 3);
         q.dismiss(Provider::Kimi, 1);
         assert_eq!(
-            q.drain(now),
+            q.take(),
             vec![(now, event(2, Recovered)), (now, event(1, Error))]
         );
         assert!(q.take().is_empty());
@@ -103,7 +96,7 @@ mod tests {
         q.enqueue(vec![clear.clone()], start + Duration::from_millis(100));
         q.enqueue(vec![event(4, Sleepy)], start + Duration::from_millis(400));
         assert_eq!(
-            q.drain(start + Duration::from_millis(500)),
+            q.take(),
             vec![
                 (start, event(1, Panic)),
                 (start, event(2, Error)),
@@ -114,13 +107,20 @@ mod tests {
     }
 
     #[test]
-    fn suspended_ui_never_replays_expired_or_unbounded_events() {
+    fn bounded_queue_preserves_only_the_latest_change_per_account() {
         let q = Pending::default();
         let now = Instant::now();
         q.enqueue((1..=300).map(|i| event(i, Sleepy)).collect(), now);
         assert_eq!(q.entries.lock().unwrap().len(), CAPACITY);
         let updated = now + Duration::from_secs(2);
         q.enqueue(vec![event(1, Wilted)], updated);
-        assert_eq!(q.drain(now + LIFETIME), vec![(updated, event(1, Wilted))]);
+        let batch = q.take();
+        assert_eq!(batch.len(), CAPACITY);
+        assert_eq!(batch.last(), Some(&(updated, event(1, Wilted))));
+        assert!(
+            batch[..CAPACITY - 1]
+                .iter()
+                .all(|(at, event)| *at == now && event.account().1 > 1)
+        );
     }
 }

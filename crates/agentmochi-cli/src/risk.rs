@@ -98,6 +98,14 @@ pub struct AccountRiskView {
     pub metrics: Vec<MetricRiskView>,
 }
 
+impl AccountRiskView {
+    fn primary(&self) -> Option<&MetricRiskView> {
+        self.assessment
+            .primary_index
+            .and_then(|i| self.metrics.get(i))
+    }
+}
+
 struct HistoryPoint {
     sampled: i64,
     metrics: Vec<SafeMetric>,
@@ -914,9 +922,7 @@ pub fn summary_overrides(
             continue;
         }
         let primary = view
-            .assessment
-            .primary_index
-            .and_then(|index| view.metrics.get(index))
+            .primary()
             .map(|metric| risk_to_summary_value(&metric.value));
         map.insert(
             *id,
@@ -1324,11 +1330,7 @@ fn event_body(language: Language, event: &AlertEvent, view: &AccountRiskView) ->
             )
         };
     }
-    let Some(metric) = view
-        .assessment
-        .primary_index
-        .and_then(|index| view.metrics.get(index))
-    else {
+    let Some(metric) = view.primary() else {
         return if event.kind == EventKind::Recovered {
             tr("用量已恢复正常。", "Usage is back to normal.")
         } else {
@@ -1381,6 +1383,7 @@ fn ui_event_for(
         level: event.level,
         metric_key: event.metric_key,
         period_key: event.period_key,
+        reset_at_unix: view.primary().and_then(|metric| metric.reset_at_unix),
         title: truncate_chars(
             &format!("{} · {alias}", provider_display(event.provider)),
             62,
@@ -1403,35 +1406,41 @@ pub(crate) fn observe_account_alerts_with(
     system_dnd: bool,
 ) -> Vec<AlertChange> {
     let assessment = &view.assessment;
-    let primary = assessment
-        .primary_index
-        .and_then(|index| view.metrics.get(index));
+    // Invalid data invalidates a displayed reading without reporting recovery
+    // or changing the last valid baseline in the alert store.
+    let clear = || {
+        if emit {
+            vec![AlertChange::Clear(local.account.provider, local.account.id)]
+        } else {
+            Vec::new()
+        }
+    };
     let (valid, error) = match (&local.data, local.observation.state) {
         // 新快照或 Claude 样本处于新鲜有效状态：交给状态机比较级别变化。
-        (_, DataState::Ok) => match primary {
-            Some(primary) => {
-                // DeepSeek 耗尽是整个账号的状态。币种顺序或零额项数量变化不应重复提醒。
-                // 未耗尽时仍按各币种独立判断阈值和冷却时间。
-                let (metric, period) = if local.account.provider == Provider::Deepseek
-                    && assessment.level == RiskLevel::Exhausted
-                {
-                    ("balance:all", "balance:all")
-                } else {
-                    (primary.metric_key.as_str(), primary.period_key.as_str())
-                };
-                (
-                    Some(ValidObservation {
-                        metric_key: metric.to_owned(),
-                        period_key: period.to_owned(),
-                        level: assessment.level,
-                        predicted_panic: assessment.predicted_panic,
-                    }),
-                    None,
-                )
-            }
-            // 窗口已过重置时间且尚无新样本：暂停旧预测，等待新数据，不报错也不恢复。
-            None => return Vec::new(),
-        },
+        (_, DataState::Ok) => {
+            // 重置后等待新样本，不报错也不恢复。
+            let Some(primary) = view.primary() else {
+                return clear();
+            };
+            // DeepSeek 耗尽是整个账号的状态。币种顺序或零额项数量变化不应重复提醒。
+            // 未耗尽时仍按各币种独立判断阈值和冷却时间。
+            let (metric, period) = if local.account.provider == Provider::Deepseek
+                && assessment.level == RiskLevel::Exhausted
+            {
+                ("balance:all", "balance:all")
+            } else {
+                (primary.metric_key.as_str(), primary.period_key.as_str())
+            };
+            (
+                Some(ValidObservation {
+                    metric_key: metric.to_owned(),
+                    period_key: period.to_owned(),
+                    level: assessment.level,
+                    predicted_panic: assessment.predicted_panic,
+                }),
+                None,
+            )
+        }
         // 快照明确授权失效/查询失败：单独记录错误事件。
         (LocalData::Snapshot(_), DataState::AuthFailed) => {
             (None, Some(ObservationError::AuthFailed))
@@ -1447,12 +1456,13 @@ pub(crate) fn observe_account_alerts_with(
         }
         // 过期旧值、被动的 Claude 样本过期/重置等待、尚未取得数据：不产生通知事件，
         // 保留上次有效状态，等待新的有效读数。
-        _ => return Vec::new(),
+        _ => return clear(),
     };
     let store = AlertStore::new(root);
     // 即使两个渠道都关闭也要消耗状态变化，重新打开时不补发。
-    let emit = emit && (settings.alerts.toast_enabled || settings.alerts.character_enabled);
-    let suppression = if emit {
+    let deliver_alerts =
+        emit && (settings.alerts.toast_enabled || settings.alerts.character_enabled);
+    let suppression = if deliver_alerts {
         // 账号静音由 AlertStore 在同一把写锁下检查。
         suppression_for(
             settings,
@@ -1479,11 +1489,11 @@ pub(crate) fn observe_account_alerts_with(
     let Ok(update) = store.observe(&observation, &policy) else {
         return Vec::new();
     };
-    if !emit {
+    if !deliver_alerts {
         return Vec::new();
     }
     if update.events.is_empty() && update.supersedes_previous {
-        return vec![AlertChange::Clear(local.account.provider, local.account.id)];
+        return clear();
     }
     update
         .events
