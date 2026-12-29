@@ -11,9 +11,9 @@
 <p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.1/AgentMochi-v0.1.1-windows-x64-setup.exe"><strong>Windows x64 installer</strong></a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.1/AgentMochi-v0.1.1-windows-x64.zip">Portable ZIP</a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.1">v0.1.1 Stable</a>
+  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.2/AgentMochi-v0.1.2-windows-x64-setup.exe"><strong>Windows x64 installer</strong></a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.2/AgentMochi-v0.1.2-windows-x64.zip">Portable ZIP</a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.2">v0.1.2 Stable</a>
   · <a href="docs/getting-started.md">User guide</a>
 </p>
 
@@ -39,7 +39,7 @@
 
 ## Download and install
 
-On Windows x64, run the [installer](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.1/AgentMochi-v0.1.1-windows-x64-setup.exe) and open AgentMochi from Start. For the [portable version](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.1/AgentMochi-v0.1.1-windows-x64.zip), extract the ZIP and double-click `agentmochi.exe`. Quit the old tray app before upgrading.
+On Windows x64, run the [installer](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.2/AgentMochi-v0.1.2-windows-x64-setup.exe) and open AgentMochi from Start. For the [portable version](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.2/AgentMochi-v0.1.2-windows-x64.zip), extract the ZIP and double-click `agentmochi.exe`. Quit the old tray app before upgrading.
 
 Upgrading from the Beta? Open **Settings → Updates**. This release was tested on Windows 11 and only offers stable updates.
 
