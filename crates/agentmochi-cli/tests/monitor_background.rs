@@ -379,17 +379,20 @@ fn revoke_or_config_change_during_request_discards_all_writes() {
     assert!(!root2.join("snapshots").join("kimi").join("2.json").exists());
 }
 
+fn bridge_claude(root: &Path, store: &ConfigStore, at: i64) {
+    let mut sample =
+        br#"{"rate_limits":{"five_hour":{"used_percentage":50,"resets_at":4000003600}}}"#
+            .as_slice();
+    assert!(bridge_sample(root, store, 3, &mut sample, at));
+}
+
 #[test]
 fn claude_stale_and_corrupt_samples_back_off_without_becoming_fresh() {
     let tmp = tempfile::tempdir().unwrap();
     let claude = account(3, Provider::ClaudeCode);
     let (store, root) = store_with(tmp.path(), vec![claude]);
     enable_at(&root, &store, 3, 1_000);
-    let sample = r#"{"rate_limits":{"five_hour":{"used_percentage":50,"resets_at":4000003600}}}"#;
-    let mut input = sample.as_bytes();
-    assert!(agentmochi_cli::claude::bridge_sample(
-        &root, &store, 3, &mut input, 1_000
-    ));
+    bridge_claude(&root, &store, 1_000);
     let mock = Mock::new([]);
     let (now, reader) = clock();
     assert_eq!(tick(&mock, &root, &reader), vec![(3, "ok".to_owned())]);
@@ -519,9 +522,7 @@ fn stale_account_or_generation_is_rejected_before_any_access_or_write() {
     let (store2, root2) = store_with(tmp2.path(), vec![claude.clone()]);
     enable_at(&root2, &store2, 3, 1_000);
     let claude_gen = coordination::generation_for(&root2, Provider::ClaudeCode, 3).unwrap();
-    let sample = r#"{"rate_limits":{"five_hour":{"used_percentage":50,"resets_at":4000003600}}}"#;
-    let mut input = sample.as_bytes();
-    assert!(bridge_sample(&root2, &store2, 3, &mut input, 1_000));
+    bridge_claude(&root2, &store2, 1_000);
     store2
         .update(|config| config.accounts[0].enabled = false)
         .unwrap();
@@ -530,4 +531,68 @@ fn stale_account_or_generation_is_rejected_before_any_access_or_write() {
     assert_eq!(skipped.status, "skipped");
     assert!(!root2.join("snapshots").exists());
     assert!(!root2.join("history.sqlite3").exists());
+}
+
+#[test]
+fn claude_clock_rollback_waits_without_counting_a_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = Provider::ClaudeCode;
+    let (store, root) = store_with(tmp.path(), vec![account(3, provider)]);
+    enable_at(&root, &store, 3, 999);
+    bridge_claude(&root, &store, 1_000);
+    let mock = Mock::new([]);
+    assert_eq!(tick(&mock, &root, &|| 999), vec![(3, "waiting".to_owned())]);
+    let schedule = coordination::load_schedule(&root, provider, 3).unwrap();
+    assert_eq!(schedule.failures, 0);
+    assert_eq!(schedule.last_success_unix, None);
+    let due = schedule.next_attempt_unix.unwrap();
+    assert_eq!(due, 999 + i64::from(store.load().unwrap().refresh_seconds));
+    assert!(!root.join("snapshots/claude_code/3.json").exists());
+    assert!(!root.join("history.sqlite3").exists());
+
+    let report = agentmochi_cli::status::run_status(&root, &store, &|| 1_000).unwrap();
+    assert_eq!(report.accounts[0].status, "ok");
+    assert!(tick(&mock, &root, &|| 1_000).is_empty());
+    assert_eq!(tick(&mock, &root, &|| due), vec![(3, "ok".to_owned())]);
+    let schedule = coordination::load_schedule(&root, provider, 3).unwrap();
+    assert_eq!(schedule.failures, 0);
+    assert_eq!(schedule.last_success_unix, Some(due));
+    assert_eq!(mock.calls(), 0);
+}
+
+#[test]
+fn clock_change_during_claude_read_preserves_the_existing_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let claude = account(3, Provider::ClaudeCode);
+    let (store, root) = store_with(tmp.path(), vec![claude.clone()]);
+    enable_at(&root, &store, 3, 1_000);
+    let mock = Mock::new([]);
+    bridge_claude(&root, &store, 1_000);
+    assert_eq!(tick(&mock, &root, &|| 1_000), vec![(3, "ok".to_owned())]);
+    let snapshot = root.join("snapshots/claude_code/3.json");
+    let generation = coordination::generation_for(&root, claude.provider, claude.id).unwrap();
+    // An actual expiry during a read is still a failure. A subsequent clock
+    // rollback must neither clear nor increment this existing failure count.
+    let run = |start, end| {
+        let time = std::sync::atomic::AtomicI64::new(start);
+        run_account_once(
+            &root,
+            &claude,
+            generation,
+            &|| time.swap(end, Ordering::SeqCst),
+            &mock,
+        )
+        .status
+    };
+    assert_eq!(run(1_360, 1_361), "error");
+    let before = std::fs::read(&snapshot).unwrap();
+    for (start, end) in [(2_000, 1_999), (2_999, 3_000)] {
+        bridge_claude(&root, &store, start.max(end));
+        assert_eq!(run(start, end), "waiting");
+        let schedule = coordination::load_schedule(&root, claude.provider, claude.id).unwrap();
+        assert_eq!(schedule.failures, 1);
+        assert_eq!(schedule.last_success_unix, Some(1_000));
+        assert_eq!(std::fs::read(&snapshot).unwrap(), before);
+    }
+    assert_eq!(mock.calls(), 0);
 }

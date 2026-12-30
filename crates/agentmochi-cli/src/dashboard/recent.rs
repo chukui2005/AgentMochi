@@ -65,7 +65,6 @@ impl<'a> Recent<'a> {
         let updated = updated?;
         let oldest_sample_unix = recent.last()?.sampled_unix;
         if recent.first()?.sampled_unix != updated
-            || updated > now
             || crate::cache::is_stale(updated, refresh_seconds, now)
             || updated.saturating_sub(oldest_sample_unix) < MIN_SPAN_SECONDS
         {
