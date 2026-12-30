@@ -35,7 +35,7 @@ Suggestions use valid local readings and disappear in privacy mode. Only an inst
 
 ## Connect a service
 
-Codex and DeepSeek have been verified with live accounts. Claude Code, GitHub Copilot, Kimi, GLM and OpenRouter have been tested with offline samples only.
+The local Codex app and DeepSeek connections have been verified with live accounts. Codex OAuth, Claude Code, GitHub Copilot, Kimi, GLM and OpenRouter have been tested with offline samples only.
 
 In **Add account**, choose a service, give the account a name and save. Codex and DeepSeek open the new account in **Connections**. For other services, select the account in **Settings → Connections**. Saving an account does not start a query.
 
@@ -48,11 +48,21 @@ In **Add account**, choose a service, give the account a name and save. Codex an
 | **DeepSeek** | Enter your API key when adding the account. Verify `https://api.deepseek.com/user/balance` and choose **Allow one check**. Select **Allow monitoring** for automatic updates. |
 | **Kimi, GLM, OpenRouter** | Supply the API key when adding the account. Verify the URL in Connections, then select **Allow one check**. Use a Kimi China key for the available API balance. GLM reads the China personal Coding Plan. OpenRouter defaults to the key limit. A [separate CLI request](balance.md) can read account credits if permitted. |
 | **Claude Code** | Select **Copy bridge JSON** and merge it into Claude Code's `settings.json`. Preserve any existing `statusLine` command with a [wrapper](quota.md). The bridge is silent. After Claude Code sends a rate-limit sample, select **Read local sample**. |
-| **OpenAI Codex** | Sign in to Codex with ChatGPT. AgentMochi checks the desktop app, PATH and common npm locations. Review the full path to `codex.exe` or select **Browse…**. Enable monitoring or choose **Check once**. One-time readings stay in memory for up to two refresh intervals or until exit. |
+| **OpenAI Codex** | Sign in to Codex with ChatGPT. Check the suggested path to `codex.exe` or select [OAuth](#codex-oauth). One-time readings stay in memory for up to two refresh intervals or until exit. |
 | **GitHub Copilot** | Install and sign in to a compatible `copilot-runtime.exe`. Verify the path and enable monitoring or choose **Check once**. Both save a local usage snapshot. |
 | **Cursor, SiliconFlow China** | You can organize accounts locally. These entries currently have no live quota source. |
 
 **For relays**, open **Settings → Relays → Add site**. Use a dedicated key and HTTPS URL. Review the destination and preview the units before saving. New API, One API, Sub2API and a [custom JSON mapping](releases/v0.0.17.md) are available. Refresh manually from **Manage site**. Keep keys out of URLs.
+
+### Codex OAuth
+
+If Codex stores your sign-in in a local `auth.json` file, you can check your quota while Codex is closed. If you use a system keyring, keep **Local app** and verify the detected path or select **Browse…** to locate `codex.exe`.
+
+1. Choose your Codex account in **Settings → Connections**. If you already monitor it, choose **Stop monitoring** first. Your history stays on this PC.
+2. Select **OAuth**. For a single reading, choose **Check once → Confirm and run once**. For recurring checks, choose **Enable monitoring → Confirm monitoring** separately.
+3. After confirmation, AgentMochi reads the local sign-in and sends the access token and workspace ID to `chatgpt.com` to check usage. Codex handles sign-in and renewal. Keep your login file private. You never need to paste a token.
+
+If the sign-in expires, open Codex to renew it for the same account, then choose **Refresh now**. If monitoring has paused, verify the workspace, stop monitoring and authorize again. [View the confirmation screen](reviews/codex-oauth/confirm-en.png).
 
 ### Automatic refresh
 
@@ -60,7 +70,7 @@ In **Add account**, choose a service, give the account a name and save. Codex an
   <img src="releases/runtime-en.png" width="720" alt="Example Copilot connection with a 180-second interval and buttons to refresh, stop monitoring or view details." />
 </p>
 
-- **Codex and GitHub Copilot**. Select an account in **Connections**, verify the trusted local program and current sign-in, then choose **Enable monitoring → Confirm monitoring**. After the first successful reading, the tray app checks every three minutes by default. Choose **Refresh now** or **Stop monitoring** at any time.
+- **Codex and GitHub Copilot**. In **Connections**, verify the selected source and current sign-in, then choose **Enable monitoring → Confirm monitoring**. After the first successful reading, the tray app checks every three minutes by default. Choose **Refresh now** or **Stop monitoring** at any time.
 - **API keys and Claude Code**. Choose **Allow monitoring** on the same page. Select **Revoke** to stop. Claude Code needs fresh samples from its status line.
 
 A one-time check cannot enable or resume monitoring. **Start when I sign in** controls tray startup separately. Quitting the app pauses checks until you open it again.

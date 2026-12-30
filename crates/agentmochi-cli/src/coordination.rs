@@ -88,6 +88,23 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// 串行化监控授权文件的读改写；只在用户执行 monitor 命令时创建目录。
 pub fn lock_monitor(root: &Path) -> io::Result<File> {
+    lock_file(root, "monitor.lock")
+}
+
+/// Serialize Codex requests across aliases. Acquire before the account lock.
+/// Standalone program checks without a monitor directory stay read-only.
+pub(crate) fn lock_codex(root: &Path) -> io::Result<File> {
+    lock_file(root, "codex.lock")
+}
+
+pub(crate) fn lock_codex_if_exists(root: &Path) -> io::Result<Option<File>> {
+    monitor_dir(root)
+        .try_exists()?
+        .then(|| lock_codex(root))
+        .transpose()
+}
+
+fn lock_file(root: &Path, name: &str) -> io::Result<File> {
     let dir = monitor_dir(root);
     fs::create_dir_all(&dir)?;
     let file = OpenOptions::new()
@@ -95,7 +112,7 @@ pub fn lock_monitor(root: &Path) -> io::Result<File> {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join("monitor.lock"))?;
+        .open(dir.join(name))?;
     file.lock()?;
     Ok(file)
 }
@@ -176,6 +193,73 @@ pub fn load_schedule(root: &Path, provider: Provider, account_id: u64) -> Option
         return None;
     }
     Some(file.schedule)
+}
+
+// Aliases use the same local Codex session. Keep the service deadline even
+// when the account that hit the limit is removed or its grant is revoked.
+fn saved_codex_deadline(root: &Path) -> Option<i64> {
+    let bytes = read_bounded(&monitor_dir(root).join("codex-retry-until"))?;
+    serde_json::from_slice::<i64>(&bytes)
+        .ok()
+        .filter(|&deadline| deadline > 0)
+}
+
+pub(crate) fn codex_deadlines_excluding_account(
+    root: &Path,
+    config: &Config,
+    excluded_account_id: u64,
+    now: impl FnOnce() -> i64,
+) -> impl Iterator<Item = i64> {
+    // Upgrades can still have a wait stored only under another alias.
+    // Do not reread the schedule the caller is already checking.
+    let legacy = config
+        .accounts
+        .iter()
+        .filter(move |a| a.provider == Provider::Codex && a.id != excluded_account_id)
+        .filter_map(move |a| load_schedule(root, Provider::Codex, a.id)?.rate_limit_deadline());
+    active_codex_deadlines(root, legacy, now)
+}
+
+pub(crate) fn active_codex_deadlines(
+    root: &Path,
+    legacy: impl Iterator<Item = i64>,
+    now: impl FnOnce() -> i64,
+) -> impl Iterator<Item = i64> {
+    // A rollback can leave a newer deadline in an older client's per-alias file.
+    // Queries can stop at the first wait. Scheduling and display need the latest.
+    let now = std::cell::LazyCell::new(now);
+    saved_codex_deadline(root)
+        .into_iter()
+        .chain(legacy)
+        .filter(move |&until| until > *now)
+}
+
+// Call before taking the monitor lock, in the same order as a refresh.
+pub(crate) fn preserve_codex_limit_before_delete(
+    root: &Path,
+    account_id: u64,
+    now: i64,
+) -> io::Result<()> {
+    if let Some(schedule) = load_schedule(root, Provider::Codex, account_id)
+        && schedule.manual_rate_limit_wait(now).is_some()
+    {
+        let _service = lock_codex(root)?;
+        save_codex_limit(root, &schedule)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn save_codex_limit(root: &Path, schedule: &AccountSchedule) -> io::Result<()> {
+    let Some(until) = schedule.rate_limit_deadline() else {
+        return Ok(());
+    };
+    if saved_codex_deadline(root).is_some_and(|old| old >= until) {
+        return Ok(());
+    }
+    atomic_write(
+        &monitor_dir(root).join("codex-retry-until"),
+        until.to_string().as_bytes(),
+    )
 }
 
 pub fn save_schedule(

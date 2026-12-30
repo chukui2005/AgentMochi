@@ -1,6 +1,6 @@
 use super::onboarding::access_note;
 use super::*;
-use crate::connections::{ApprovedRuntime, Connector, Job, Report, State};
+use crate::connections::{ApprovedRuntime, Connector, Job, Report, RuntimeSource, State};
 use agentmochi_core::model::Account;
 use agentmochi_ui::egui::Key;
 use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
@@ -96,6 +96,80 @@ fn connection_message(state: State, provider: Option<Provider>, en: bool) -> &'s
     if en { eng } else { zh }
 }
 
+fn oauth_note(
+    u: &mut Ui,
+    en: bool,
+    form: &Form,
+    row: &crate::connections::Entry,
+    changed: bool,
+    conflict: bool,
+) {
+    let tr = |zh, eng| if en { eng } else { zh };
+    let seconds = form.report.interval;
+    let monitoring = row.monitoring;
+    if form.confirm.is_some() || monitoring {
+        u.horizontal(|u| {
+            u.set_height(ROW);
+            u.label(tr("连接方式", "Connection"));
+            u.with_layout(Layout::right_to_left(Align::Center), |u| {
+                u.label("OAuth");
+            });
+        });
+    }
+    let text = if changed {
+        tr("监控已暂停。请在 Codex 更新登录并核对工作区，关闭监控后重新授权或改用本机程序。", "Monitoring paused. Sign in again in Codex and check your workspace. Stop monitoring, then reauthorize or choose Local app.").to_owned()
+    } else if conflict && form.confirm.is_none() {
+        tr(
+            "另一个 Codex 账号正在监控。仍可确认当前登录后查询一次。",
+            "Another Codex account is monitored. You can still verify this sign-in and check once.",
+        )
+        .to_owned()
+    } else if monitoring && row.runtime.as_ref().is_some_and(|r| r.retrying) {
+        tr("上次未读到额度，将自动重试。请在 Codex 中检查登录，或关闭监控后改用本机程序。",
+            "No reading. Retrying automatically. Check your sign-in in Codex or stop monitoring and choose Local app.").to_owned()
+    } else if monitoring {
+        if en {
+            format!(
+                "Checks every {seconds}s. Stop monitoring before changing accounts or connection methods."
+            )
+        } else {
+            format!("每 {seconds} 秒自动刷新。切换账号或连接方式前，请先关闭监控。")
+        }
+    } else if let Some(confirm) = form.confirm {
+        u.add(Label::new(tr(
+            "只读 Codex 的 auth.json，向 chatgpt.com 发送访问令牌和工作区 ID 查询用量。",
+            "Reads Codex auth.json and sends the access token and workspace ID to chatgpt.com for usage."
+        )).wrap());
+        match confirm {
+            Consent::Test => tr(
+                "仅查询一次，读数保留在内存中。",
+                "Checks once. The result stays in memory.",
+            )
+            .to_owned(),
+            Consent::Monitor if en => format!(
+                "Check now and every {seconds}s. Save the account link and usage history locally. No tokens are saved."
+            ),
+            Consent::Monitor => format!(
+                "立即查询，之后每 {seconds} 秒刷新。本机保存账号绑定和用量历史，不保存令牌。"
+            ),
+        }
+    } else {
+        u.add(
+            Label::new(tr(
+                "使用 Codex 已有的 ChatGPT 登录，无需启动程序。",
+                "Use your existing ChatGPT sign-in without launching Codex.",
+            ))
+            .wrap(),
+        );
+        tr(
+            "需要本机 auth.json 文件。若登录保存在系统凭据库，请选「本机程序」。",
+            "Requires a local auth.json file. For keyring sign-ins, choose Local app.",
+        )
+        .to_owned()
+    };
+    u.add(Label::new(RichText::new(text).size(13.).color(SUB)).wrap());
+    u.add_space(5.);
+}
 #[derive(Default)]
 pub(super) struct Form {
     pub service: Option<Connector>,
@@ -106,6 +180,7 @@ pub(super) struct Form {
     queued: Option<Destination>,
     path: String,
     manual_path: bool,
+    oauth: bool,
     confirm: Option<Consent>,
     detecting: bool,
     replacement: Option<Zeroizing<String>>,
@@ -117,6 +192,7 @@ impl Form {
     }
 
     pub fn set_path(&mut self, path: String) {
+        self.oauth = false;
         self.path = path;
         self.manual_path = !self.path.trim().is_empty();
         self.confirm = None;
@@ -190,7 +266,10 @@ impl Form {
                 .or_else(|| entries.first()),
         };
         let id = selected.map(|e| e.account.id);
-        if self.manual_path && id == self.selected && selected.is_some_and(|e| !e.monitoring) {
+        if (self.manual_path || self.oauth)
+            && id == self.selected
+            && selected.is_some_and(|e| !e.monitoring)
+        {
             // Re-scanning must not overwrite a path chosen with Browse.
             self.confirm = None;
             return;
@@ -204,6 +283,7 @@ impl Form {
         self.clear_key();
         self.selected = id;
         self.manual_path = false;
+        self.oauth = false;
         self.path = self
             .report
             .entries
@@ -212,7 +292,13 @@ impl Form {
             .and_then(|r| {
                 // Never replace an approved path with a newly detected executable.
                 if r.monitoring {
-                    return r.runtime.as_ref().map(|runtime| runtime.path.clone());
+                    match &r.runtime.as_ref()?.source {
+                        RuntimeSource::Program(path) => return Some(path.clone()),
+                        RuntimeSource::CodexOAuth => {
+                            self.oauth = true;
+                            return None;
+                        }
+                    }
                 }
                 self.report
                     .detected
@@ -273,14 +359,30 @@ impl Form {
             }
         }
     }
+    fn uses_oauth(&self, index: usize) -> bool {
+        let row = &self.report.entries[index];
+        row.account.provider == Provider::Codex
+            && if row.monitoring {
+                row.runtime
+                    .as_ref()
+                    .is_some_and(|r| r.source == RuntimeSource::CodexOAuth)
+            } else {
+                self.oauth
+            }
+    }
+
     fn refreshable_runtime(&self, index: usize) -> Option<&ApprovedRuntime> {
         let row = self.report.entries.get(index)?;
-        if !row.monitoring || self.report.state == State::RuntimeChanged {
+        if !row.monitoring || row.paused || self.report.state == State::RuntimeChanged {
             return None;
         }
-        row.runtime
-            .as_ref()
-            .filter(|r| r.generation != 0 && !r.path.trim().is_empty())
+        row.runtime.as_ref().filter(|r| {
+            r.generation != 0
+                && match &r.source {
+                    RuntimeSource::Program(path) => !path.trim().is_empty(),
+                    RuntimeSource::CodexOAuth => row.account.provider == Provider::Codex,
+                }
+        })
     }
 
     fn confirmed_job(&self, index: usize) -> Option<Job> {
@@ -297,18 +399,19 @@ impl Form {
             let grant = self.refreshable_runtime(index)?;
             return Some(Job::RefreshRuntime(account.clone(), grant.generation));
         }
-        let path = self.path.trim();
-        if path.is_empty() {
-            return None;
-        }
-        match self.confirm? {
-            Consent::Test => Some(Job::Test(account.clone(), path.to_owned())),
-            Consent::Monitor => Some(Job::EnableRuntime(
-                account.clone(),
-                self.report.interval,
-                path.to_owned(),
-            )),
-        }
+        let consent = self.confirm?;
+        let source = match (self.oauth, self.path.trim()) {
+            (true, _) if account.provider == Provider::Codex => RuntimeSource::CodexOAuth,
+            (true, _) | (false, "") => return None,
+            (false, path) => RuntimeSource::Program(path.to_owned()),
+        };
+        Some(match (consent, source) {
+            (Consent::Test, RuntimeSource::CodexOAuth) => Job::TestCodexOAuth(account.clone()),
+            (Consent::Test, RuntimeSource::Program(path)) => Job::Test(account.clone(), path),
+            (Consent::Monitor, source) => {
+                Job::EnableRuntime(account.clone(), self.report.interval, source)
+            }
+        })
     }
     fn unconfigured_programs(&self) -> impl Iterator<Item = &(Provider, String)> {
         self.report
@@ -332,8 +435,6 @@ impl Form {
             "copilot-runtime.exe"
         };
         let seconds = self.report.interval;
-        let runtime = self.refreshable_runtime(index);
-        let changed = row.monitoring && runtime.is_none();
         let conflict =
             !row.monitoring
                 && self.report.entries.iter().any(|e| {
@@ -341,8 +442,27 @@ impl Form {
                 });
         let mut action = None;
         let mut job = None;
+        if codex && a.enabled && !row.monitoring && self.confirm.is_none() {
+            let previous = self.oauth;
+            u.horizontal(|u| {
+                u.set_height(ROW);
+                u.label(tr("连接方式", "Connection"));
+                u.with_layout(Layout::right_to_left(Align::Center), |u| {
+                    choice(u, &mut self.oauth, true, "OAuth");
+                    choice(u, &mut self.oauth, false, tr("本机程序", "Local app"));
+                });
+            });
+            if self.oauth != previous {
+                self.report.state = State::Ready;
+            }
+        }
+        let runtime = self.refreshable_runtime(index);
+        let changed = row.monitoring && runtime.is_none();
+        let oauth = self.uses_oauth(index);
         if !a.enabled {
             u.label(tr("账号已停用。", "Account disabled."));
+        } else if oauth {
+            oauth_note(u, en, self, row, changed, conflict);
         } else if changed {
             u.label(State::RuntimeChanged.label(en));
         } else {
@@ -355,8 +475,12 @@ impl Form {
                 )
             };
             u.label(RichText::new(name).color(SUB));
-            if let Some(grant) = runtime {
-                program_path(u, &grant.path);
+            if let Some(ApprovedRuntime {
+                source: RuntimeSource::Program(path),
+                ..
+            }) = runtime
+            {
+                program_path(u, path);
             } else if self.confirm.is_some() {
                 program_path(u, self.path.trim());
             } else {
@@ -466,7 +590,7 @@ impl Form {
         } else {
             let mut refresh = false;
             u.horizontal(|u| {
-                let ready = !self.path.trim().is_empty();
+                let ready = oauth || !self.path.trim().is_empty();
                 if row.monitoring {
                     if a.enabled && !changed && primary(u, tr("立即刷新", "Refresh now")).clicked()
                     {
@@ -705,7 +829,7 @@ impl Form {
                         } else {
                             tr("添加账号", "Add account")
                         };
-                        u.label(tr("请先添加账号。Codex 可手动选择程序，DeepSeek 使用 API Key。", "Add an account first. You can select Codex manually or use a DeepSeek API key."));
+                        u.label(tr("请先添加账号。Codex 可选本机程序或 OAuth，DeepSeek 使用 API Key。", "Add an account first. Codex supports the local app or OAuth. DeepSeek uses an API key."));
                         if primary(u, add).clicked() {
                             action = Some(Command::Add(Provider::Deepseek))
                         }
@@ -740,10 +864,22 @@ impl Form {
                 job = Some(Job::Inspect)
             }
             let provider = index.map(|i| self.report.entries[i].account.provider);
-            let msg = if busy {
-                tr("正在处理…", "Working…")
-            } else {
-                connection_message(self.report.state, provider, en)
+            let oauth = index.is_some_and(|i| self.uses_oauth(i));
+            let msg = match self.report.state {
+                _ if busy => tr("正在处理…", "Working…"),
+                State::Auth | State::Waiting if oauth => tr(
+                    "请在 Codex 中更新登录，或改用本机程序。",
+                    "Sign in again in Codex or use the local app.",
+                ),
+                State::RuntimeChanged if oauth => tr(
+                    "OAuth 监控已暂停，请重新授权。",
+                    "OAuth paused. Authorize again.",
+                ),
+                State::Failed if oauth => tr(
+                    "未能读取用量，请稍后重试或改用本机程序。",
+                    "Usage unavailable. Retry later or use the local app.",
+                ),
+                state => connection_message(state, provider, en),
             };
             u.add(Label::new(RichText::new(msg).color(SUB).size(13.)).wrap());
         });
@@ -765,8 +901,9 @@ mod tests {
     use crate::connections::Entry;
     fn approved(path: &str) -> ApprovedRuntime {
         ApprovedRuntime {
-            path: path.to_owned(),
+            source: RuntimeSource::Program(path.to_owned()),
             generation: 42,
+            retrying: false,
         }
     }
     fn runtime(provider: Provider) -> Form {
@@ -898,7 +1035,7 @@ mod tests {
             );
             f.confirm = Some(Consent::Monitor);
             assert!(
-                matches!(f.confirmed_job(0), Some(Job::EnableRuntime(a, 180, p)) if a.provider == provider && p == f.path)
+                matches!(f.confirmed_job(0), Some(Job::EnableRuntime(a, 180, RuntimeSource::Program(p))) if a.provider == provider && p == f.path)
             );
             f.set_path(String::new());
             assert!(f.confirm.is_none());
@@ -951,6 +1088,82 @@ mod tests {
     }
 
     #[test]
+    fn codex_oauth_needs_its_own_confirmation_and_ignores_detected_programs() {
+        let mut f = runtime(Provider::Codex);
+        assert!(!f.oauth);
+        f.oauth = true;
+        assert!(f.confirmed_job(0).is_none());
+        f.confirm = Some(Consent::Test);
+        assert!(matches!(f.confirmed_job(0), Some(Job::TestCodexOAuth(a)) if a.id == 1));
+        f.path.clear();
+        f.confirm = Some(Consent::Monitor);
+        assert!(
+            matches!(f.confirmed_job(0), Some(Job::EnableRuntime(a, 180, RuntimeSource::CodexOAuth)) if a.id == 1)
+        );
+        f.choose(Some(1));
+        assert!(!f.oauth && f.confirmed_job(0).is_none());
+        let e = &mut f.report.entries[0];
+        e.monitoring = true;
+        e.runtime = Some(ApprovedRuntime {
+            source: RuntimeSource::CodexOAuth,
+            generation: 9,
+            retrying: false,
+        });
+        f.choose(Some(1));
+        assert!(f.oauth && f.path.is_empty());
+        f.oauth = false;
+        assert!(
+            f.uses_oauth(0),
+            "the approved source owns the status message"
+        );
+        assert!(matches!(
+            f.confirmed_job(0),
+            Some(Job::RefreshRuntime(_, 9))
+        ));
+        f.report.entries[0].paused = true;
+        assert!(f.confirmed_job(0).is_none());
+        f.choose(None);
+        assert!(!f.oauth && f.confirmed_job(0).is_none());
+        let mut other = runtime(Provider::GithubCopilot);
+        other.oauth = true;
+        other.confirm = Some(Consent::Monitor);
+        assert!(other.confirmed_job(0).is_none());
+    }
+
+    #[test]
+    fn selecting_oauth_and_cancelling_never_dispatches_a_job() {
+        use crate::settings_window::interaction::{click, frame};
+        let mut draft = Draft::new(
+            SettingsForm::from_parts(&Settings::default(), &Preferences::default(), 180),
+            "",
+        );
+        draft.page = 5;
+        draft.form.language = Language::ZhCn;
+        draft.connections = runtime(Provider::Codex);
+        let (tx, rx) = std::sync::mpsc::channel();
+        draft.connections.service = Some(std::sync::Arc::new(move |job| {
+            tx.send(job).unwrap();
+            Err(State::Failed)
+        }));
+        let mut surface = agentmochi_ui::surface::Surface::default();
+        frame(&mut draft, &mut surface, vec![]);
+        click(&mut draft, &mut surface, 740., 164.);
+        assert!(draft.connections.oauth);
+        click(&mut draft, &mut surface, 280., 251.);
+        assert!(draft.connections.confirm == Some(Consent::Monitor));
+        click(&mut draft, &mut surface, 379., 275.);
+        assert!(draft.connections.confirm.is_none());
+        assert!(rx.try_recv().is_err());
+        click(&mut draft, &mut surface, 371., 251.);
+        assert!(draft.connections.confirm == Some(Consent::Test));
+        assert!(rx.try_recv().is_err());
+        click(&mut draft, &mut surface, 274., 275.);
+        draft.connections.finish();
+        assert!(matches!(rx.try_recv(),Ok(Job::TestCodexOAuth(a)) if a.id==1));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn runtime_monitoring_screens() {
         for (service, en, name) in [
             (Provider::Codex, false, "zh"),
@@ -970,20 +1183,51 @@ mod tests {
             draft.form.language = if en { Language::EnUs } else { Language::ZhCn };
             let mut surface = agentmochi_ui::surface::Surface::default();
             for stage in [
-                "off", "monitor", "test", "on", "waiting", "changed", "missing",
+                "off",
+                "monitor",
+                "test",
+                "on",
+                "waiting",
+                "changed",
+                "oauth-off",
+                "oauth-monitor",
+                "oauth-test",
+                "oauth-on",
+                "oauth-waiting",
+                "oauth-reopen",
+                "oauth-changed",
+                "oauth-login",
+                "missing",
             ] {
+                let oauth = stage.starts_with("oauth-");
+                if oauth && service != Provider::Codex {
+                    continue;
+                }
+                let phase = stage.strip_prefix("oauth-").unwrap_or(stage);
                 let f = &mut draft.connections;
                 if stage == "missing" {
                     f.report.detected.clear();
                 }
                 let e = &mut f.report.entries[0];
-                e.monitoring = matches!(stage, "on" | "waiting" | "changed");
-                e.runtime = matches!(stage, "on" | "waiting").then(|| approved(&f.path));
+                e.monitoring = matches!(phase, "on" | "waiting" | "reopen" | "changed");
+                e.paused = phase == "changed";
+                e.runtime = if oauth && e.monitoring {
+                    Some(ApprovedRuntime {
+                        source: RuntimeSource::CodexOAuth,
+                        generation: 42,
+                        retrying: matches!(phase, "waiting" | "reopen"),
+                    })
+                } else {
+                    matches!(phase, "on" | "waiting").then(|| approved(&f.path))
+                };
                 f.choose(Some(1));
-                if stage == "waiting" {
+                f.oauth = oauth;
+                if phase == "waiting" {
                     f.report.state = State::Waiting;
+                } else if phase == "login" {
+                    f.report.state = State::Auth;
                 }
-                f.confirm = match stage {
+                f.confirm = match phase {
                     "monitor" => Some(Consent::Monitor),
                     "test" => Some(Consent::Test),
                     _ => None,

@@ -12,7 +12,7 @@ const TERMS: [&str; PAGES.len()] = [
     "提醒位置 精灵位置 文字提醒 屏幕 显示器 预览文字 拖动 副屏 alert position display location move sprite preview text 预警 通知 阈值 警告 紧急 冷却 免打扰 静音 notification toast threshold warning emergency critical cooldown quiet hours mute",
     "精灵皮肤 预警动画 推荐 预览 下载 安装 移除 本地皮肤 skin pack animation preview download install remove",
     "新增 新建 账户 名称 new create name",
-    "账号 账户 后台监控 自动监控 自动刷新 登录 授权 测试连接 密钥 余额 account monitor login authorize test key balance codex deepseek",
+    "账号 账户 后台监控 自动监控 自动刷新 登录 授权 测试连接 连接方式 本机程序 密钥 余额 account monitor login authorize test key balance codex deepseek oauth chatgpt local app",
     "自定义 站点 中转 密钥 余额 custom site key balance relay",
     "续费 账单 费用 套餐 billing plan cost renewal",
     "日报 统计 导入 服务状态 token report import status",
@@ -160,29 +160,21 @@ pub(super) fn filter(ui: &mut Ui, text: &mut String, en: bool) -> Results {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings_window::{Content, Draft, Repair, save_settings_frame};
+    use crate::settings_window::{
+        Content, Draft, Repair,
+        interaction::{click, frame, pointer_button},
+        save_settings_frame,
+    };
     use agentmochi_core::{
         settings::{Language, Settings, SettingsForm},
         summary::Preferences,
     };
-    use agentmochi_ui::{
-        egui::{Event, PointerButton},
-        surface::Surface,
-    };
+    use agentmochi_ui::{egui::Event, surface::Surface};
 
     fn sample(language: Language) -> Draft {
         let mut form = SettingsForm::from_parts(&Settings::default(), &Preferences::default(), 300);
         form.language = language;
         Draft::new(form, "")
-    }
-
-    fn frame(draft: &mut Draft, s: &mut Surface, events: Vec<Event>) {
-        s.input.events = events;
-        for _ in 0..2 {
-            s.frame(824, 574, 1., |ui| {
-                assert!(draft.frame(ui).0.is_none());
-            });
-        }
     }
 
     fn key(key: Key, ctrl: bool) -> Event {
@@ -198,25 +190,6 @@ mod tests {
             },
         }
     }
-    fn pointer_button(pos: agentmochi_ui::egui::Pos2, pressed: bool) -> Event {
-        Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        }
-    }
-    fn click(d: &mut Draft, s: &mut Surface, x: f32, y: f32) {
-        let pos = pos2(x, y);
-        for pressed in [true, false] {
-            frame(
-                d,
-                s,
-                vec![Event::PointerMoved(pos), pointer_button(pos, pressed)],
-            );
-        }
-    }
-
     #[test]
     fn alert_preview_map_handles_a_drag_and_focus_stays_for_arrows() {
         for language in [Language::ZhCn, Language::EnUs] {
@@ -373,6 +346,8 @@ mod tests {
             ("skin", 3),
             ("账户 new", 4),
             ("监控", 5),
+            ("codex oauth", 5),
+            ("连接方式", 5),
             ("中转", 6),
             ("billing", 7),
             ("token", 8),

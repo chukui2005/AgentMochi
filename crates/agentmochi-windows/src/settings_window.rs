@@ -1010,6 +1010,43 @@ pub(crate) fn save_settings_frame(
     );
 }
 #[cfg(test)]
+mod interaction {
+    use super::{Content, Draft};
+    use agentmochi_ui::{
+        egui::{Event, Modifiers, PointerButton, pos2},
+        surface::Surface,
+    };
+
+    pub(super) fn frame(draft: &mut Draft, s: &mut Surface, events: Vec<Event>) {
+        s.input.events = events;
+        for _ in 0..2 {
+            s.frame(824, 574, 1., |ui| {
+                assert!(draft.frame(ui).0.is_none());
+            });
+        }
+    }
+
+    pub(super) fn pointer_button(pos: agentmochi_ui::egui::Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+    pub(super) fn click(d: &mut Draft, s: &mut Surface, x: f32, y: f32) {
+        let pos = pos2(x, y);
+        for pressed in [true, false] {
+            frame(
+                d,
+                s,
+                vec![Event::PointerMoved(pos), pointer_button(pos, pressed)],
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -1033,12 +1070,7 @@ mod tests {
         ] {
             draft.page = page;
             let mut draw = |event| {
-                surface.input.events.push(event);
-                for _ in 0..2 {
-                    surface.frame(824, 574, 1., |ui| {
-                        assert!(draft.frame(ui).0.is_none());
-                    });
-                }
+                interaction::frame(&mut draft, &mut surface, vec![event]);
                 surface.pixels.clone()
             };
             let base = draw(Event::PointerGone);

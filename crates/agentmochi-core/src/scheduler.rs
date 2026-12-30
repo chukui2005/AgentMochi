@@ -157,15 +157,20 @@ impl AccountSchedule {
         self.next_attempt_unix = Some(now.saturating_add(delay));
     }
 
-    /// 手动刷新只受尚未到期的 429 等待限制；普通成功间隔与退避不阻止手动操作。
-    pub fn manual_rate_limit_wait(&self, now: i64) -> Option<i64> {
+    /// 当前限流记录的绝对截止时间。普通退避和成功间隔不属于服务限流。
+    pub fn rate_limit_deadline(&self) -> Option<i64> {
         if matches!(self.last_outcome, Some(AttemptOutcome::RateLimited { .. })) {
             self.next_attempt_unix
-                .filter(|next| *next > now)
-                .map(|next| next.saturating_sub(now))
         } else {
             None
         }
+    }
+
+    /// 手动刷新只受尚未到期的 429 等待限制；普通成功间隔与退避不阻止手动操作。
+    pub fn manual_rate_limit_wait(&self, now: i64) -> Option<i64> {
+        self.rate_limit_deadline()
+            .filter(|next| *next > now)
+            .map(|next| next.saturating_sub(now))
     }
 
     /// 无数据可读（如 Claude 尚未桥接样本）时按正常间隔再试，不累计失败退避。

@@ -12,6 +12,9 @@ pub const OPENROUTER_CREDITS_URL: &str = "https://openrouter.ai/api/v1/credits";
 /// 智谱 GLM Coding Plan 官方插件使用的唯一额度地址。
 pub const GLM_QUOTA_URL: &str = "https://open.bigmodel.cn/api/monitor/usage/quota/limit";
 
+/// OAuth 单独构造请求，通用密钥接口不能使用这个地址。
+pub const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+
 pub const KNOWN_URLS: [&str; 5] = [
     DEEPSEEK_BALANCE_URL,
     KIMI_BALANCE_URL,

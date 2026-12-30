@@ -1,6 +1,6 @@
 # Claude Code 与 Codex 额度读取
 
-如果希望用量球定时刷新，见[设置中的自动监控](monitor.md#codex-与-github-copilot)。以下为手动命令说明，Codex 的单次查询适用于没有绑定自动监控的账号。
+如果希望用量球定时刷新，见[设置中的自动监控](monitor.md#codex-与-github-copilot)。[Codex OAuth](monitor.md#codex-oauth) 在设置中单独确认。以下为手动命令说明，Codex 命令只通过本机程序查询，适用于没有绑定自动监控的账号。
 
 [图形界面接入指南](getting-started.zh-CN.md#连接服务) · [连接与授权](settings.md) · [服务核验表](providers.md)
 

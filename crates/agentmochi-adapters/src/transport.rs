@@ -1,7 +1,7 @@
 //! 传输隔离层：真实实现使用 reqwest blocking + rustls，测试使用内存实现。
 
 use crate::{
-    endpoint::{GLM_QUOTA_URL, is_known_url},
+    endpoint::{CODEX_USAGE_URL, GLM_QUOTA_URL, is_known_url},
     error::TransportError,
 };
 use std::{fmt, io::Read, time::Duration};
@@ -20,9 +20,13 @@ const BEARER_PREFIX: &[u8] = b"Bearer ";
 
 /// 一次携带凭据的 GET 请求。地址必须来自固定清单。
 pub struct TransportRequest<'a> {
-    url: &'a str,
+    target: Target<'a>,
     bearer: &'a [u8],
-    raw_authorization: bool,
+}
+
+enum Target<'a> {
+    ApiKey(&'a str),
+    Codex { account_id: &'a str },
 }
 
 impl<'a> TransportRequest<'a> {
@@ -31,14 +35,34 @@ impl<'a> TransportRequest<'a> {
             return Err(TransportError::NotAllowed);
         }
         Ok(Self {
-            url,
+            target: Target::ApiKey(url),
             bearer,
-            raw_authorization: url == GLM_QUOTA_URL,
+        })
+    }
+
+    pub(crate) fn codex_usage(
+        bearer: &'a [u8],
+        account_id: &'a str,
+    ) -> Result<Self, TransportError> {
+        if account_id.is_empty()
+            || account_id.len() > 256
+            || !account_id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return Err(TransportError::MalformedRequest);
+        }
+        Ok(Self {
+            target: Target::Codex { account_id },
+            bearer,
         })
     }
 
     pub fn url(&self) -> &'a str {
-        self.url
+        match self.target {
+            Target::ApiKey(url) => url,
+            Target::Codex { .. } => CODEX_USAGE_URL,
+        }
     }
 
     pub fn bearer(&self) -> &'a [u8] {
@@ -47,7 +71,7 @@ impl<'a> TransportRequest<'a> {
 
     /// 仅 GLM 固定地址使用原始 Key 作为 Authorization，其余地址保持 Bearer。
     pub fn raw_authorization(&self) -> bool {
-        self.raw_authorization
+        matches!(self.target, Target::ApiKey(GLM_QUOTA_URL))
     }
 }
 
@@ -94,21 +118,38 @@ impl HttpTransport {
             .map_err(|_| TransportError::Network)?;
         Ok(Self { client })
     }
+    fn prepare(
+        &self,
+        request: &TransportRequest<'_>,
+    ) -> Result<reqwest::blocking::Request, TransportError> {
+        if matches!(request.target, Target::ApiKey(url) if !is_known_url(url)) {
+            return Err(TransportError::NotAllowed);
+        }
+        let value = authorization_header(request.bearer(), request.raw_authorization())?;
+        let mut get = self
+            .client
+            .get(request.url())
+            .header(reqwest::header::AUTHORIZATION, value)
+            .header(reqwest::header::ACCEPT, "application/json");
+        if let Target::Codex { account_id } = request.target {
+            let mut workspace = reqwest::header::HeaderValue::from_str(account_id)
+                .map_err(|_| TransportError::MalformedRequest)?;
+            workspace.set_sensitive(true);
+            get = get.header("ChatGPT-Account-Id", workspace).header(
+                reqwest::header::USER_AGENT,
+                concat!("AgentMochi/", env!("CARGO_PKG_VERSION")),
+            );
+        }
+        get.build().map_err(|_| TransportError::MalformedRequest)
+    }
 }
 
 impl Transport for HttpTransport {
     fn get(&self, request: &TransportRequest<'_>) -> Result<TransportResponse, TransportError> {
-        if !is_known_url(request.url()) {
-            return Err(TransportError::NotAllowed);
-        }
-        let value = authorization_header(request.bearer(), request.raw_authorization())?;
         // 单次发送：reqwest 不自动重试，这里也不包重试循环。
         let response = self
             .client
-            .get(request.url())
-            .header(reqwest::header::AUTHORIZATION, value)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
+            .execute(self.prepare(request)?)
             .map_err(map_send_error)?;
         let status = response.status().as_u16();
         let retry_after_seconds = if status == 429 {
@@ -215,6 +256,36 @@ mod tests {
         let header = authorization_header(b"fictional-test-key", false).unwrap();
         assert_eq!(header.to_str().unwrap(), "Bearer fictional-test-key");
         assert!(header.is_sensitive());
+    }
+
+    #[test]
+    fn codex_headers_are_scoped_to_one_read_only_endpoint() {
+        let client = HttpTransport::new().unwrap();
+        assert!(TransportRequest::new(CODEX_USAGE_URL, b"api-key").is_err());
+        for id in ["", "abc xyz", "abc\r\nheader", "a,b", "文"] {
+            assert!(TransportRequest::codex_usage(b"test", id).is_err());
+        }
+        let request = TransportRequest::codex_usage(b"test-token", "workspace-1").unwrap();
+        let prepared = client.prepare(&request).unwrap();
+        assert_eq!(prepared.method(), reqwest::Method::GET);
+        assert_eq!(
+            prepared.url().as_str(),
+            "https://chatgpt.com/backend-api/wham/usage"
+        );
+        assert!(prepared.body().is_none());
+        let headers = prepared.headers();
+        assert_eq!(headers["authorization"], "Bearer test-token");
+        assert_eq!(headers["chatgpt-account-id"], "workspace-1");
+        assert!(headers["authorization"].is_sensitive());
+        assert!(headers["chatgpt-account-id"].is_sensitive());
+        let api = TransportRequest::new(GLM_QUOTA_URL, b"other-key").unwrap();
+        assert!(
+            !client
+                .prepare(&api)
+                .unwrap()
+                .headers()
+                .contains_key("chatgpt-account-id")
+        );
     }
 
     #[test]

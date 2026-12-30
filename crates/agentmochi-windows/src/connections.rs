@@ -7,17 +7,27 @@ pub type Connector = Arc<dyn Fn(Job) -> Result<Report, State> + Send + Sync>;
 pub enum Job {
     Inspect,
     Test(Account, String),
+    TestCodexOAuth(Account),
     SaveKey(Account, zeroize::Zeroizing<String>),
     Enable(Account, u32),
-    EnableRuntime(Account, u32, String),
+    EnableRuntime(Account, u32, RuntimeSource),
     /// Refresh the existing grant, never launch a path supplied by the UI.
     RefreshRuntime(Account, u64),
     Disable(Account),
 }
+#[derive(Clone, PartialEq, Eq)]
+pub enum RuntimeSource {
+    Program(String),
+    CodexOAuth,
+}
+
 #[derive(Clone)]
 pub struct ApprovedRuntime {
-    pub path: String,
+    pub source: RuntimeSource,
     pub generation: u64,
+    /// A previous attempt produced no usable reading. Keep showing recovery
+    /// guidance when the connection page is reopened without running a query.
+    pub retrying: bool,
 }
 
 #[derive(Clone)]
@@ -26,7 +36,7 @@ pub struct Entry {
     pub monitoring: bool,
     /// A matching authorization still exists but authentication failed.
     pub paused: bool,
-    /// The approved executable for this account, never a PATH suggestion.
+    /// The approved source for this account, never a discovery suggestion.
     pub runtime: Option<ApprovedRuntime>,
     pub target: Option<String>,
     pub bridge: Option<String>,

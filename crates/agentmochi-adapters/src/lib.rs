@@ -19,7 +19,7 @@ pub use copilot::{
 };
 pub use endpoint::{BalanceTarget, Scope};
 pub use error::{BalanceError, TransportError};
-pub use fetch::{fetch_balance, fetch_glm_quota};
+pub use fetch::{fetch_balance, fetch_codex_usage, fetch_glm_quota};
 pub use glm::{GlmKind, GlmLimit, GlmQuotaReport, parse_glm};
 pub use parse::{
     BalanceAmount, BalanceMetric, BalanceReport, CreditsInfo, Currency, KeyLimitInfo,
@@ -27,8 +27,8 @@ pub use parse::{
 };
 pub use quota::{
     CLAUDE_FIVE_HOUR_LIMIT_ID, CLAUDE_FIVE_HOUR_MINUTES, CLAUDE_SEVEN_DAY_LIMIT_ID,
-    CLAUDE_SEVEN_DAY_MINUTES, ClaudeLimits, CodexQuotaReport, CreditsState, QuotaCredits,
-    QuotaParseError, parse_claude_limits, parse_codex_rate_limits,
+    CLAUDE_SEVEN_DAY_MINUTES, ClaudeLimits, CodexIdentity, CodexQuotaReport, CreditsState,
+    QuotaCredits, QuotaParseError, parse_claude_limits, parse_codex_rate_limits,
 };
 pub use rust_decimal::Decimal;
 pub use transport::{HttpTransport, Transport, TransportRequest, TransportResponse};

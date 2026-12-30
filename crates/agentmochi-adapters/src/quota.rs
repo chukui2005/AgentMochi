@@ -1,7 +1,8 @@
-//! Claude Code 状态栏事件与 Codex app-server 额度响应解析。
+//! Claude Code 状态栏事件与 Codex app-server、OAuth 额度响应解析。
 //!
 //! 只保留额度字段，不保存或转发原始响应。
 
+use crate::error::BalanceError;
 use agentmochi_core::model::QuotaWindow;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -154,6 +155,83 @@ pub fn parse_codex_rate_limits(result: &Value) -> Result<CodexQuotaReport, Quota
     Ok(CodexQuotaReport { windows, credits })
 }
 
+/// Account and user that must own this usage reading. Never serialize or log.
+#[derive(Clone, Copy)]
+pub struct CodexIdentity<'a> {
+    pub account_id: &'a str,
+    pub user_id: &'a str,
+}
+
+// Skip profile fields and unrelated quotas without allocating their JSON trees.
+// Check the owner before interpreting success or quota fields. A field type
+// change must not hide an explicit account or workspace mismatch.
+#[derive(Deserialize)]
+struct UsageReply {
+    error: Option<serde::de::IgnoredAny>,
+    success: Option<Value>,
+    account_id: Option<Value>,
+    user_id: Option<Value>,
+    rate_limit: Option<Value>,
+    credits: Option<Value>,
+}
+
+/// ChatGPT 用量接口只取订阅窗口及独立积分，忽略服务端的展示文案和资料。
+pub(crate) fn parse_codex_usage(
+    input: &str,
+    owner: CodexIdentity<'_>,
+) -> Result<CodexQuotaReport, BalanceError> {
+    // Serde also accepts a positional array for a struct. Require a named object.
+    if !input.trim_ascii_start().starts_with('{') {
+        return Err(BalanceError::MalformedResponse);
+    }
+    let root: UsageReply =
+        serde_json::from_str(input).map_err(|_| BalanceError::MalformedResponse)?;
+    for (value, expected) in [
+        (root.account_id, owner.account_id),
+        (root.user_id, owner.user_id),
+    ] {
+        if value.is_some_and(|id| id.as_str() != Some(expected)) {
+            return Err(BalanceError::IdentityMismatch);
+        }
+    }
+    if root.success.as_ref().is_some_and(|v| !v.is_boolean()) {
+        return Err(BalanceError::MalformedResponse);
+    }
+    if root.error.is_some() || root.success == Some(Value::Bool(false)) {
+        return Err(BalanceError::BusinessFailure { code: None });
+    }
+    let mut windows = Vec::new();
+    if let Some(limits) = root.rate_limit {
+        let limits = limits.as_object().ok_or(BalanceError::MalformedResponse)?;
+        for field in ["primary_window", "secondary_window"] {
+            let Some(window) = limits.get(field).filter(|v| !v.is_null()) else {
+                continue;
+            };
+            let seconds = parse_duration(window.get("limit_window_seconds"))
+                .filter(|s| s % 60 == 0)
+                .ok_or(BalanceError::MalformedResponse)?;
+            let used = parse_percentage(window.get("used_percent"))
+                .ok_or(BalanceError::MalformedResponse)?;
+            let reset = parse_unix_seconds(window.get("reset_at"))
+                .ok_or(BalanceError::MalformedResponse)?;
+            windows.push(QuotaWindow {
+                limit_id: "codex".into(),
+                duration_minutes: Some(seconds / 60),
+                reset_at_unix: Some(reset),
+                used_percent: Some(used),
+            });
+        }
+    }
+    let credits = parse_credits("codex", root.credits.as_ref());
+    if windows.is_empty() && credits.unlimited != Some(true) && credits.balance.is_none() {
+        return Err(BalanceError::NoUsableData);
+    }
+    Ok(CodexQuotaReport {
+        windows,
+        credits: vec![credits],
+    })
+}
+
 struct LimitEntry {
     limit_id: String,
     primary: Option<QuotaWindow>,
@@ -248,7 +326,7 @@ fn missing_credits(limit_id: &str) -> QuotaCredits {
 fn parse_codex_window(value: Option<&Value>, limit_id: &str) -> Option<QuotaWindow> {
     let object = value?.as_object()?;
     let used_percent = parse_percentage(object.get("usedPercent"));
-    let duration_minutes = parse_duration_minutes(object.get("windowDurationMins"));
+    let duration_minutes = parse_duration(object.get("windowDurationMins"));
     let reset_at_unix = parse_unix_seconds(object.get("resetsAt"));
     if used_percent.is_none() && duration_minutes.is_none() && reset_at_unix.is_none() {
         return None;
@@ -265,7 +343,10 @@ fn parse_credits(limit_id: &str, value: Option<&Value>) -> QuotaCredits {
     let Some(object) = value.and_then(Value::as_object) else {
         return missing_credits(limit_id);
     };
-    let has_credits = object.get("hasCredits").and_then(Value::as_bool);
+    let has_credits = object
+        .get("hasCredits")
+        .or_else(|| object.get("has_credits"))
+        .and_then(Value::as_bool);
     let unlimited = object.get("unlimited").and_then(Value::as_bool);
     let balance = object.get("balance").and_then(decimal_from_value);
     let state = if unlimited == Some(true) {
@@ -314,10 +395,10 @@ fn parse_percentage(value: Option<&Value>) -> Option<Decimal> {
         .then_some(used)
 }
 
-fn parse_duration_minutes(value: Option<&Value>) -> Option<u32> {
+fn parse_duration(value: Option<&Value>) -> Option<u32> {
     let text = integer_text(value?)?;
-    let minutes = text.parse::<u64>().ok()?;
-    (minutes > 0).then(|| u32::try_from(minutes).ok()).flatten()
+    let duration = text.parse::<u32>().ok()?;
+    (duration > 0).then_some(duration)
 }
 
 fn parse_unix_seconds(value: Option<&Value>) -> Option<i64> {
@@ -407,6 +488,86 @@ mod tests {
         assert_eq!(limits.windows[1].reset_at_unix, None);
         assert_eq!(limits.windows[0].remaining_percent(), Some(decimal("100")));
         assert_eq!(limits.windows[1].remaining_percent(), Some(decimal("12")));
+    }
+
+    const CODEX_OWNER: CodexIdentity<'static> = CodexIdentity {
+        account_id: "a",
+        user_id: "u",
+    };
+
+    #[test]
+    fn codex_oauth_maps_real_window_lengths_and_separate_credits() {
+        let input = r#"{
+          "user_id":"u","account_id":"a","email":"never display",
+          "rate_limit":{
+            "primary_window":{"limit_window_seconds":18000,"used_percent":12.5,"reset_at":6000},
+            "secondary_window":{"limit_window_seconds":604800,"used_percent":0,"reset_at":8000}
+          },
+          "credits":{"balance":"0.00","has_credits":false,"unlimited":false}
+        }"#;
+        let report = parse_codex_usage(input, CODEX_OWNER).unwrap();
+        assert_eq!(report.windows.len(), 2);
+        assert_eq!(report.windows[0].duration_minutes, Some(300));
+        assert_eq!(report.windows[0].used_percent, Some(decimal("12.5")));
+        assert_eq!(report.windows[1].duration_minutes, Some(10080));
+        assert_eq!(report.windows[1].used_percent, Some(Decimal::ZERO));
+        assert_eq!(report.windows[1].reset_at_unix, Some(8000));
+        assert_eq!(report.credits[0].state, CreditsState::Zero);
+        assert_eq!(report.credits[0].has_credits, Some(false));
+        assert!(!format!("{report:?}").contains("never display"));
+        for (account, user) in [("a", "other"), ("other", "u")] {
+            assert_eq!(
+                parse_codex_usage(
+                    input,
+                    CodexIdentity {
+                        account_id: account,
+                        user_id: user
+                    }
+                ),
+                Err(BalanceError::IdentityMismatch)
+            );
+        }
+        let single = r#"{"rate_limit":{"primary_window":null,"secondary_window":{"limit_window_seconds":900,"used_percent":100,"reset_at":45}}}"#;
+        let report = parse_codex_usage(single, CODEX_OWNER).unwrap();
+        assert_eq!(report.windows[0].duration_minutes, Some(15));
+        assert_eq!(report.credits[0].state, CreditsState::Missing);
+    }
+
+    #[test]
+    fn codex_oauth_owner_mismatch_takes_priority_over_bad_usage_fields() {
+        for input in [
+            r#"{"success":false,"account_id":"other"}"#,
+            r#"{"success":"error","user_id":"other"}"#,
+            r#"{"account_id":"other","rate_limit":"bad","credits":{"balance":42}}"#,
+        ] {
+            assert_eq!(
+                parse_codex_usage(input, CODEX_OWNER),
+                Err(BalanceError::IdentityMismatch)
+            );
+        }
+    }
+
+    #[test]
+    fn codex_oauth_rejects_missing_and_invalid_readings_even_with_placeholder_zeros() {
+        for input in [
+            "null",
+            "{}",
+            "not json",
+            r#"[null,true,"a","u",null,{"balance":0}]"#,
+            r#"{"account_id":"other","account_id":"a","credits":{"balance":0}}"#,
+            r#"{"success":"error","credits":{"balance":0}}"#,
+            r#"{"credits":{"has_credits":false}}"#,
+            r#"{"success":false,"credits":{"balance":0}}"#,
+            r#"{"error":{"message":"not public"},"credits":{"balance":"0"}}"#,
+            r#"{"rate_limit":"bad","credits":{"balance":0}}"#,
+            r#"{"rate_limit":{"primary_window":{"used_percent":1}},"credits":{"balance":0}}"#,
+            r#"{"rate_limit":{"primary_window":{"used_percent":101,"limit_window_seconds":60,"reset_at":30}}}"#,
+            r#"{"rate_limit":{"primary_window":{"used_percent":2,"limit_window_seconds":61,"reset_at":30}}}"#,
+            r#"{"rate_limit":{"primary_window":{"used_percent":3,"limit_window_seconds":60,"reset_at":1700000000000}}}"#,
+        ] {
+            let err = parse_codex_usage(input, CODEX_OWNER).unwrap_err();
+            assert!(!format!("{err:?}").contains("not public"));
+        }
     }
 
     #[test]
