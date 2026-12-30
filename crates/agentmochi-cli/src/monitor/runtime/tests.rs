@@ -39,7 +39,10 @@ fn reading(p: Provider, at: i64, used: i32) -> Reading {
 
 fn fixture(p: Provider, test: impl FnOnce(&Request<'_>, &str, &Cell<i64>)) {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+    // The runner's TEMP can contain an 8.3 alias. Model the registered package
+    // under its long path, then introduce short names only in the alias tests.
+    let expanded = expand_short_path(temp.path().to_str().unwrap());
+    let root = expanded.as_deref().unwrap_or_else(|| temp.path());
     let store = ConfigStore::new(root);
     let account = crate::accounts::add(root, &store, p, "Demo", true).unwrap();
     crate::accounts::add(root, &store, p, "Other", true).unwrap();
