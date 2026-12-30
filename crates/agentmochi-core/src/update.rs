@@ -9,7 +9,10 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 mod state;
-pub use state::{Download, Info, Job, Policy, automatic_due, check, load, selected, set_automatic};
+pub use state::{
+    Download, Info, Job, Policy, automatic_due, check, load, query_release_tag, selected,
+    set_automatic,
+};
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 pub const MANIFEST_LIMIT: u64 = 4096;
@@ -21,6 +24,8 @@ pub enum Issue {
     Network,
     #[error("GitHub rate limit reached. Try again later.")]
     RateLimited(Option<i64>),
+    #[error("GitHub API rate limit reached. Release fallback unavailable.")]
+    FallbackUnavailable(Option<i64>),
     #[error("GitHub denied access")]
     Forbidden,
     #[error("Could not open download folder")]
@@ -47,14 +52,12 @@ pub enum Issue {
     Cancelled,
 }
 impl Issue {
-    pub fn bounded(self, now: i64) -> Self {
+    pub fn retry_at(self, now: i64) -> Option<i64> {
         match self {
-            Self::RateLimited(Some(at))
-                if at > now.saturating_add(crate::scheduler::MAX_RATE_LIMIT_SECONDS) =>
-            {
-                Self::RateLimited(None)
+            Self::RateLimited(at) | Self::FallbackUnavailable(at) => {
+                at.filter(|t| *t <= now.saturating_add(crate::scheduler::MAX_RATE_LIMIT_SECONDS))
             }
-            _ => self,
+            _ => None,
         }
     }
 
@@ -64,6 +67,10 @@ impl Issue {
             Self::RateLimited(_) => (
                 "GitHub 已限流，请稍后重试。",
                 "GitHub rate limit reached. Try again later.",
+            ),
+            Self::FallbackUnavailable(_) => (
+                "GitHub 已限流，备用通道暂不可用。请稍后重试。",
+                "GitHub is rate limiting requests. The backup check failed. Try again later.",
             ),
             Self::Forbidden => (
                 "GitHub 拒绝访问，请检查网络权限。",

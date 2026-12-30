@@ -1,7 +1,8 @@
 //! GitHub's public feed is a hint. Only the embedded project key authenticates a release.
 use agentmochi_core::scheduler::{Clock, MAX_RATE_LIMIT_SECONDS, SystemClock};
 use agentmochi_core::update::{
-    Artifact, CURRENT, Issue, MANIFEST_LIMIT, Release, Result, Signed, cancelled, version,
+    Artifact, CURRENT, Issue, MANIFEST_LIMIT, Release, Result, Signed, cancelled,
+    query_release_tag, version,
 };
 use reqwest::{
     Url,
@@ -16,6 +17,8 @@ use std::{
 };
 
 const FEED: &str = "https://api.github.com/repos/chukui2005/AgentMochi/releases/latest";
+const LATEST_MANIFEST: &str =
+    "https://github.com/chukui2005/AgentMochi/releases/latest/download/stable.json";
 const ASSETS: &str = "https://github.com/chukui2005/AgentMochi/releases/download";
 const MAX_FEED: u64 = 1_048_576;
 
@@ -66,9 +69,6 @@ fn rate_limit(status: u16, headers: &reqwest::header::HeaderMap, now: i64) -> Op
     };
     let exhausted = number("x-ratelimit-remaining") == Some(0);
     let delay = number("retry-after");
-    if status == 403 && !exhausted && delay.is_none() {
-        return Some(Issue::Forbidden);
-    }
     let valid = |&at: &i64| at > now && at <= now.saturating_add(MAX_RATE_LIMIT_SECONDS);
     let at = delay
         .and_then(|n| now.checked_add(n))
@@ -78,6 +78,9 @@ fn rate_limit(status: u16, headers: &reqwest::header::HeaderMap, now: i64) -> Op
                 .filter(|_| exhausted)
                 .filter(valid)
         });
+    if status == 403 && !exhausted && at.is_none() {
+        return Some(Issue::Forbidden);
+    }
     Some(Issue::RateLimited(at))
 }
 
@@ -103,8 +106,9 @@ fn request<T>(
             .checked_sub(start.elapsed())
             .filter(|d| !d.is_zero())
             .ok_or(Issue::Network)?;
-        let r = send(&url, left)?;
+        let r = send(&url, left);
         cancelled(cancel)?;
+        let r = r?;
         match r.status {
             200 => {
                 if r.size.is_some_and(|n| n > limit) {
@@ -273,14 +277,20 @@ pub fn sprite(pack: Pack, cancel: &AtomicBool) -> sprites::Result<impl Read + '_
     })
 }
 
-fn small(c: &Client, url: &str, max: u64, cancel: &AtomicBool) -> Result<Vec<u8>> {
-    let mut r = get(c, url, max, 15, cancel)?.take(max + 1);
+fn small<R: Read>(
+    url: &str,
+    max: u64,
+    cancel: &AtomicBool,
+    send: impl FnMut(&Url, Duration) -> Result<Reply<R>>,
+) -> Result<Vec<u8>> {
+    let mut r = request(url, max, 15, cancel, send)?.body.take(max + 1);
     let mut data = Vec::new();
-    r.read_to_end(&mut data).map_err(|_| Issue::Network)?;
+    let read = r.read_to_end(&mut data);
+    cancelled(cancel)?;
+    read.map_err(|_| Issue::Network)?;
     if data.len() as u64 > max {
         return Err(Issue::Manifest);
     }
-    cancelled(cancel)?;
     Ok(data)
 }
 fn latest(feed: &[u8]) -> Result<String> {
@@ -298,16 +308,78 @@ fn latest(feed: &[u8]) -> Result<String> {
     version(tag)?;
     Ok(tag.to_owned())
 }
-pub fn discover(cancel: &AtomicBool) -> Result<(String, Signed)> {
+pub fn discover(root: &Path, cancel: &AtomicBool) -> Result<(String, Signed)> {
+    cancelled(cancel)?;
     let c = client()?;
-    let data = small(&c, FEED, MAX_FEED, cancel)?;
-    let tag = latest(&data)?;
+    let send = |url: &Url, left| fetch(&c, url, left);
+    let feed = query_release_tag(root, SystemClock.now_unix(), || {
+        latest(&small(FEED, MAX_FEED, cancel, send)?)
+    });
+    resolve(feed, cancel, send)
+}
+
+// Inspect exactly one redirect from the fixed permalink. Never follow a supplied
+// URL here or allow "latest" for ordinary package and sprite downloads.
+fn permalink_tag<T>(
+    cancel: &AtomicBool,
+    send: impl FnOnce(&Url, Duration) -> Result<Reply<T>>,
+) -> Result<String> {
+    cancelled(cancel)?;
+    let url = Url::parse(LATEST_MANIFEST).map_err(|_| Issue::Location)?;
+    let reply = send(&url, Duration::from_secs(15));
+    cancelled(cancel)?;
+    let reply = reply?;
+    match reply.status {
+        301 | 302 | 303 | 307 | 308 => {}
+        404 => return Err(Issue::NotFound),
+        200..=399 => return Err(Issue::Location),
+        _ => return Err(Issue::Network),
+    }
+    let tag = reply
+        .target
+        .as_deref()
+        .and_then(|url| url.strip_prefix(ASSETS))
+        .and_then(|path| path.strip_prefix("/v"))
+        .and_then(|tail| tail.strip_suffix("/stable.json"))
+        .ok_or(Issue::Location)?;
+    Ok(tag.to_owned())
+}
+
+fn resolve<R: Read>(
+    feed: Result<String>,
+    cancel: &AtomicBool,
+    mut send: impl FnMut(&Url, Duration) -> Result<Reply<R>>,
+) -> Result<(String, Signed)> {
+    cancelled(cancel)?;
+    match feed {
+        Ok(tag) => signed_pair(tag, cancel, send),
+        Err(Issue::RateLimited(first)) => permalink_tag(cancel, &mut send)
+            .and_then(|tag| signed_pair(tag, cancel, send))
+            .map_err(|err| match err {
+                Issue::Network | Issue::NotFound => Issue::FallbackUnavailable(first),
+                Issue::RateLimited(other) => Issue::RateLimited(first.max(other)),
+                _ => err,
+            }),
+        Err(err) => Err(err),
+    }
+}
+
+fn signed_pair<R: Read>(
+    tag: String,
+    cancel: &AtomicBool,
+    mut send: impl FnMut(&Url, Duration) -> Result<Reply<R>>,
+) -> Result<(String, Signed)> {
     if version(&tag)? < version(CURRENT)? {
         return Err(Issue::Downgrade);
     }
     let base = format!("{ASSETS}/v{tag}");
-    let payload = small(&c, &format!("{base}/stable.json"), MANIFEST_LIMIT, cancel)?;
-    let signature = small(&c, &format!("{base}/stable.sig"), 64, cancel)?;
+    let payload = small(
+        &format!("{base}/stable.json"),
+        MANIFEST_LIMIT,
+        cancel,
+        &mut send,
+    )?;
+    let signature = small(&format!("{base}/stable.sig"), 64, cancel, send)?;
     Ok((tag, Signed::new(payload, signature)?))
 }
 pub fn download(
@@ -334,6 +406,8 @@ pub fn download(
     release.stage(dir, kind, response, cancel)
 }
 
+#[cfg(test)]
+mod fallback_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,6 +439,7 @@ mod tests {
         );
         for bad in ["-6", "9999999999999999999999999", "n/a", "0", "86401"] {
             headers.insert("retry-after", bad.parse().unwrap());
+            assert_eq!(rate_limit(403, &headers, now), Some(Issue::Forbidden));
             assert_eq!(
                 rate_limit(429, &headers, now),
                 Some(Issue::RateLimited(None))

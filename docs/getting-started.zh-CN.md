@@ -125,7 +125,7 @@ Get-Content -LiteralPath .\SHA256SUMS
 - **安装版**　如果看到「立即安装并重启」，先保存设置，再按提示确认。使用 v0.1.2 及更早的安装版时，请退出托盘程序，再运行下载的安装包。升级后可从开始菜单选择「还原上一版」回退一次。
 - **便携版**　如果启用了登录自启，请先关闭。退出旧程序，将 ZIP 解压到新目录，保留旧目录以便回退。打开新版后可重新开启自启。
 
-遇到限流或打不开下载目录时，见[更新与验证](releases/distribution.md)。
+遇到 GitHub 限流，可等到提示的时间再试，或直接从[正式发布页](https://github.com/chukui2005/AgentMochi/releases/latest)下载。打不开下载目录时，见[更新与验证](releases/distribution.md)。
 
 ## 常见问题
 

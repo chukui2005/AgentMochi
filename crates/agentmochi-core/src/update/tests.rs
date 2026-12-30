@@ -181,6 +181,7 @@ fn manual_errors_survive_reopen_without_authorizing_requests_or_changing_policy(
     let cancel = AtomicBool::new(false);
     for failure in [
         Issue::RateLimited(Some(1800000012)),
+        Issue::FallbackUnavailable(Some(1800000012)),
         Issue::Forbidden,
         Issue::Network,
     ] {

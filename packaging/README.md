@@ -73,7 +73,9 @@ python -B packaging/check_upgrade.py --trusted $binary --previous $previous --pr
 
 历史 Beta 发行文件共六项，包括 `AgentMochi-vX.Y.Z-windows-x64.zip`、`AgentMochi-vX.Y.Z-windows-x64-setup.exe`、`AgentMochi-vX.Y.Z-winget.zip`、`update.json`、`update.sig`、`SHA256SUMS`。v0.0.21 另有上述八个 `.pack`，共 14 个附件。校验清单覆盖另 13 项。对照 Git 标签、清单和远端资产 SHA-256。WinGet 清单仅在本机用 `winget validate` 验证。开发预发布必须标记为 Pre-release。保留干净系统、跨屏 DPI 和真实账号的独立验收要求。
 
-v0.1.0 起正式版共八项。新增 `stable.json` 和 `stable.sig`，签名清单通道为 stable。保留 `update.json` 和 `update.sig` 供旧 Beta 读取，通道为 development。两份清单必须对应相同的版本及安装文件。新版只根据固定仓库的 [Latest 接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)检查正式更新。历史 Beta 不会被推荐。签名目录须有七条 SHA256SUMS 记录。
+v0.1.0 起正式版共八项。新增 `stable.json` 和 `stable.sig`，签名清单通道为 stable。保留 `update.json` 和 `update.sig` 供旧 Beta 读取，通道为 development。两份清单必须对应相同的版本及安装文件。历史 Beta 不会被推荐。签名目录须有七条 SHA256SUMS 记录。
+
+正式版默认使用固定仓库的 [Latest 接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)。支持备用检查的构建在 API 限流时还会读取[最新附件的固定链接](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases#linking-to-the-latest-release)。发布后确认 `releases/latest/download/stable.json` 首跳指向本仓库 `releases/download/vX.Y.Z/stable.json`。保留附件名称、同标签签名和现有校验步骤。
 
 ## 持续集成与正式版交付
 

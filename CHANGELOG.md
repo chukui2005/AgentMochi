@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- GitHub 限流时，检查更新会自动改从本项目的 Releases 读取正式版签名清单。等待期间再次检查也会使用这个入口，无需登录 GitHub。
+
 ## v0.1.3 · Windows x64 正式版
 
 [发行说明](docs/releases/v0.1.3.md)

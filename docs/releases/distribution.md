@@ -24,7 +24,9 @@ v0.0.20 首次提供安装器。v0.0.16–19 的 ZIP 没有安装回退记录。
 4. 若看到「立即安装并重启」，请先保存设置，然后点击该按钮并选择「确认安装」。客户端复核新版签名、文件和安装位置，待安装器就绪后退出，升级成功再启动托盘。选择「取消」可继续使用当前版本。自动检查不会下载或安装文件。
 5. 手动升级时，选择「打开目录」，或在文件资源管理器打开 `%LOCALAPPDATA%\AgentMochi\updates`。安装版 v0.1.2 及更早版本请退出托盘程序，再运行新安装包。便携版请退出旧程序，解压到独立目录并保留旧版文件。
 
-若共享网络的 GitHub 匿名 API [请求限额](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)耗尽，请等界面显示的本地时间过后重试。服务没有提供有效时间时稍后再试。若访问被拒或网络不可达，请检查网络权限和代理，或从[正式发布页](https://github.com/chukui2005/AgentMochi/releases/latest)手动下载。无需向应用提供 GitHub 令牌。
+**检查更新时遇到限流**　同一出口 IP 上的程序共用 GitHub 匿名 API [请求限额](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)。v0.1.2 可能显示「无法连接 GitHub」，v0.1.3 会区分限流、拒绝访问和网络故障。可等到提示的本地时间再试，或直接从[正式发布页](https://github.com/chukui2005/AgentMochi/releases/latest)手动下载。无需向应用提供 GitHub 令牌。
+
+**备用入口（尚未发布）**　如果查询最新版时确认遇到限流，应用会自动从官方 Releases 定位同一版本的 `stable.json` 和 `stable.sig`。验签成功即显示检查结果，下载和安装仍由你决定。已知等待时间时，再次点击「检查更新」会直接重试备用入口，到期后恢复主通道。若下载服务也限流，请等到提示的时间再试。检查失败会保留上次验证记录。
 
 若安装器未就绪，应用会继续运行。若已退出但升级失败，请关闭占用文件的其他实例，重新打开 AgentMochi 后重试。安装器在替换前后核验版本，替换失败尝试恢复原程序。若提示更新已安装但未能启动，请从开始菜单打开 AgentMochi。
 
@@ -74,7 +76,9 @@ v0.0.20 首次提供安装器。v0.0.16–19 的 ZIP 没有安装回退记录。
 
 Use the installer for a Start menu entry or extract the portable ZIP to a folder of your choice. Both editions use the same Windows user profile. Turn off login startup in the old copy before changing paths. Uninstalling keeps your data.
 
-Open **Settings → Updates** to check for a new version. Daily checks are optional. If GitHub limits requests on your network, use the [release page](https://github.com/chukui2005/AgentMochi/releases/latest) or wait until the retry time.
+Open **Settings → Updates** to check for a new version. Daily checks are optional. GitHub limits anonymous API requests by public IP address. In v0.1.2 this can appear as “Could not reach GitHub.” In v0.1.3, wait until the retry time shown or download from the [release page](https://github.com/chukui2005/AgentMochi/releases/latest). No GitHub sign-in is required.
+
+**Fallback for rate limits (unreleased)** — When GitHub limits the latest release API, AgentMochi gets the manifest and signature from the same version on GitHub Releases. Until the API retry time, **Check for updates** retries this route directly. If the download service also limits requests, wait until the time shown. A failed check keeps the last verified release. You still decide when to download and install.
 
 - **Installed v0.1.3 or later** offers **Install and restart** once the new installer has been verified. Save your settings and confirm when ready.
 - **Installed v0.1.2 or earlier** requires a manual upgrade. Open the download folder, quit the tray app and run the installer.

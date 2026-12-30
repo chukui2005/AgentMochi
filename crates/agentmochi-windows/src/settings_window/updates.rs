@@ -109,23 +109,28 @@ impl Form {
 }
 
 fn feedback(issue: Issue, en: bool, now: i64) -> String {
-    if let Issue::RateLimited(Some(at)) = issue.bounded(now) {
-        if at <= now {
-            return if en {
-                "You can retry now."
-            } else {
-                "限流等待时间已过，可以重试。"
-            }
-            .into();
-        }
-        let local = format!("{}:{:02}", agentmochi_ui::time(at), at.rem_euclid(60));
+    let Some(at) = issue.retry_at(now) else {
+        return issue.label(en).into();
+    };
+    if at <= now {
         return if en {
-            format!("GitHub rate limit reached. Retry after {local}.")
+            "You can retry now."
         } else {
-            format!("GitHub 已限流，请在 {local} 后重试。")
-        };
+            "限流等待时间已过，可以重试。"
+        }
+        .into();
     }
-    issue.label(en).into()
+    let local = format!("{}:{:02}", agentmochi_ui::time(at), at.rem_euclid(60));
+    match (issue, en) {
+        (Issue::FallbackUnavailable(_), true) => format!(
+            "GitHub API limited until {local}. Select “Check for updates” to retry via Releases."
+        ),
+        (Issue::FallbackUnavailable(_), false) => {
+            format!("GitHub 限流至 {local}。点击「检查更新」可重试备用通道。")
+        }
+        (_, true) => format!("GitHub rate limit reached. Retry after {local}."),
+        (_, false) => format!("GitHub 已限流，请在 {local} 后重试。"),
+    }
 }
 
 pub(super) fn open_folder(state: &RefCell<Draft>, open: impl FnOnce(&Path) -> bool) {
@@ -176,10 +181,14 @@ impl Form {
         let busy = self.pending.is_some();
         let ready = self.info.offer_install();
         let now = agentmochi_ui::now();
-        let wait_until = match self.info.check_error.map(|e| e.bounded(now)) {
-            Some(Issue::RateLimited(Some(at))) if at > now => Some(at),
-            _ => None,
-        };
+        let wait_until = self
+            .info
+            .check_error
+            .and_then(|issue| issue.retry_at(now))
+            .filter(|at| *at > now);
+        // If only the API is limited, another explicit check can retry Releases.
+        let limited =
+            wait_until.is_some() && matches!(self.info.check_error, Some(Issue::RateLimited(_)));
         if let Some(at) = wait_until {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs((at - now) as u64));
@@ -358,7 +367,7 @@ impl Form {
                     self.cancel();
                 }
             } else if u
-                .add_enabled_ui(!busy && wait_until.is_none(), |u| {
+                .add_enabled_ui(!busy && !limited, |u| {
                     let label = t("检查更新", "Check for updates");
                     if ready {
                         u.button(label)
@@ -506,6 +515,51 @@ mod tests {
             });
             assert_eq!(state.borrow().updates.error, (!ok).then_some(Issue::Folder));
             assert_eq!(state.borrow().updates.info.downloaded.as_ref(), Some(&path));
+        }
+    }
+
+    #[test]
+    fn retry_is_available_for_a_temporary_fallback_failure_only() {
+        use crate::settings_window::interaction::{click, frame};
+        let at = agentmochi_ui::now() + 1200;
+        for (issue, enabled, language, name) in [
+            (
+                Issue::RateLimited(Some(at)),
+                false,
+                Language::ZhCn,
+                "update-wait",
+            ),
+            (
+                Issue::FallbackUnavailable(Some(at)),
+                true,
+                Language::ZhCn,
+                "update-fallback",
+            ),
+            (
+                Issue::FallbackUnavailable(Some(at)),
+                true,
+                Language::EnUs,
+                "update-fallback-en",
+            ),
+        ] {
+            let mut draft = ready();
+            draft.form.language = language;
+            draft.updates.info = Info {
+                check_error: Some(issue),
+                ..Info::default()
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            draft.updates.service = Some(Arc::new(move |job, _| {
+                tx.send(job).unwrap();
+                Ok(Info::default())
+            }));
+            let mut surface = Surface::default();
+            frame(&mut draft, &mut surface, vec![]);
+            save_settings_frame(&surface, name, 824, 574);
+            click(&mut draft, &mut surface, 756., 542.);
+            draft.updates.finish();
+            assert_eq!(matches!(rx.try_recv(), Ok(Job::Check)), enabled, "{name}");
+            assert!(rx.try_recv().is_err());
         }
     }
 
