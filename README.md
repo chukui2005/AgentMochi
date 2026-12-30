@@ -41,7 +41,7 @@
 
 On Windows x64, run the [installer](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.3/AgentMochi-v0.1.3-windows-x64-setup.exe) and open AgentMochi from Start. For the [portable version](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.3/AgentMochi-v0.1.3-windows-x64.zip), extract the ZIP and double-click `agentmochi.exe`.
 
-Already using AgentMochi? Open **Settings → Updates** to download the stable release. If you’re on v0.1.2 or earlier, quit the tray app and run the downloaded installer. [Upgrade and rollback](docs/releases/distribution.md#english)
+Upgrading? Download the stable release in **Settings → Updates**. If you installed v0.1.2 or earlier, quit the tray app and run the new installer. For a portable copy, quit the app and extract the ZIP to a new folder. [Upgrade and rollback](docs/releases/distribution.md#english)
 
 Windows may show an “Unknown publisher” warning because the installer and app have no Authenticode certificate. [Verify your download](docs/getting-started.md#verify-a-download).
 

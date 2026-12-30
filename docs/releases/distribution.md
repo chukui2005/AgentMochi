@@ -22,7 +22,7 @@ v0.0.20 首次提供安装器。v0.0.16–19 的 ZIP 没有安装回退记录。
 2. 正式版验证 `stable.json` 原始字节的 Ed25519 签名、版本、通道和平台。签名在 `stable.sig`，信任的公钥随程序编译。更新记录保存在 `%APPDATA%\AgentMochi\updates.json`。检查失败时，旁边的 `updates-error.json` 只记录错误类型和时间，方便重开设置后查看，不含账号、凭据和响应内容。
 3. 选择安装包或便携包，文件先写入临时文件。长度和 SHA-256 通过后才保留到 `%LOCALAPPDATA%\AgentMochi\updates`。取消、断流或内容不符会终止本次下载。已存在的同名文件不被覆盖。若同名文件损坏，请先移到其他位置。
 4. 若看到「立即安装并重启」，请先保存设置，然后点击该按钮并选择「确认安装」。客户端复核新版签名、文件和安装位置，待安装器就绪后退出，升级成功再启动托盘。选择「取消」可继续使用当前版本。自动检查不会下载或安装文件。
-5. v0.1.2 及更早版本需手动安装。选择「打开目录」，或直接在文件资源管理器打开 `%LOCALAPPDATA%\AgentMochi\updates`。退出托盘后运行安装器。便携版请解压到独立目录，保留旧版文件。
+5. 手动升级时，选择「打开目录」，或在文件资源管理器打开 `%LOCALAPPDATA%\AgentMochi\updates`。安装版 v0.1.2 及更早版本请退出托盘程序，再运行新安装包。便携版请退出旧程序，解压到独立目录并保留旧版文件。
 
 若共享网络的 GitHub 匿名 API [请求限额](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)耗尽，请等界面显示的本地时间过后重试。服务没有提供有效时间时稍后再试。若访问被拒或网络不可达，请检查网络权限和代理，或从[正式发布页](https://github.com/chukui2005/AgentMochi/releases/latest)手动下载。无需向应用提供 GitHub 令牌。
 

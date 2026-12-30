@@ -122,9 +122,12 @@ Compare all 64 hexadecimal characters with the entry for that exact filename. St
 
 ## Update or go back
 
-If **Install and restart** appears after the newer installer is verified, save your settings first and confirm the installation. On v0.1.2 and earlier, exit the tray app and run the downloaded installer manually. If the folder button fails, open `%LOCALAPPDATA%\AgentMochi\updates` in File Explorer. When GitHub limits requests, wait until the local retry time shown in Settings.
+Open **Settings → Updates → Check for updates**. Daily checks are off by default. The Beta can download v0.1.3 directly. Stable builds offer stable updates only. The app verifies the signed update manifest, file size and SHA-256. You decide when to download and install.
 
-Open **Settings → Updates → Check for updates**. Daily checks are off by default. The Beta can download v0.1.3 directly. Stable builds offer stable updates only. The app verifies the signed update manifest, the downloaded file size and SHA-256. You decide when to download and run the installer. After upgrading between installed versions, use **Restore previous version** in Start to roll back once. For ZIP builds, keep the previous folder. When changing paths, turn off sign-in startup in the old copy first, then enable it in the new one.
+- **Installed app** — If **Install and restart** appears, save your settings and confirm the installation. For an installed copy of v0.1.2 or earlier, quit the tray app and run the downloaded installer. After upgrading, use **Restore previous version** in Start to roll back once.
+- **Portable ZIP** — If you start AgentMochi at sign-in, turn that option off first. Quit the app, extract the ZIP to a new folder and keep the old folder for rollback. Open the new copy and turn sign-in startup back on if needed.
+
+If the folder button fails, open `%LOCALAPPDATA%\AgentMochi\updates` in File Explorer. When GitHub limits requests, wait until the local retry time shown in Settings.
 
 ## If something looks wrong
 

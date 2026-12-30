@@ -41,7 +41,7 @@
 
 适用于 Windows x64，本版在 Windows 11 上验证。下载[安装版](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.3/AgentMochi-v0.1.3-windows-x64-setup.exe)，安装后从开始菜单打开。也可以下载[便携版](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.3/AgentMochi-v0.1.3-windows-x64.zip)，解压后双击 `agentmochi.exe`。
 
-已安装旧版？在「设置 → 更新」检查并下载正式版。使用 v0.1.2 及更早版本时，请退出托盘程序，再手动运行下载的安装包。[升级与回退](docs/releases/distribution.md)
+已有旧版？在「设置 → 更新」下载正式版。安装版 v0.1.2 及更早版本请先退出托盘程序，再运行新安装包。便携版请退出旧程序，将 ZIP 解压到新目录。[升级与回退](docs/releases/distribution.md)
 
 安装文件没有 Windows 发布者证书，可能提示「未知发布者」。可按[校验步骤](docs/getting-started.zh-CN.md#校验下载文件)核对下载文件。
 
