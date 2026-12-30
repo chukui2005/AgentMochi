@@ -160,25 +160,44 @@ struct Diagnostic(
     Option<i64>,
     Option<i64>,
     Issue,
-    #[serde(default, skip_serializing_if = "Option::is_none")] Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] Option<u128>,
 );
-fn diagnostic(root: &Path, file: &str) -> Option<Diagnostic> {
-    serde_json::from_slice(&read_small(&root.join(file), 256).ok()?).ok()
+fn diagnostic(path: &Path) -> Option<Diagnostic> {
+    serde_json::from_slice(&read_small(path, 256).ok()?).ok()
 }
 fn last_error(root: &Path, state: &State) -> Option<Issue> {
     DIAGNOSTICS
         .into_iter()
-        .filter_map(|file| diagnostic(root, file))
-        .filter(|d| d.0 == state.checked && matches_attempt(state, d.1))
-        .max_by_key(|d| d.3)
-        .map(|d| d.2)
+        .filter_map(|file| diagnostic(&root.join(file)))
+        .filter(|Diagnostic(checked, attempted, ..)| {
+            *checked == state.checked && matches_attempt(state, *attempted)
+        })
+        .max_by_key(|Diagnostic(.., order)| *order)
+        .map(|Diagnostic(_, _, issue, _)| issue)
+}
+fn next_order(other: &Path) -> Option<u128> {
+    if matches!(other.try_exists(), Ok(false)) {
+        return None;
+    }
+    // A file locked against reads may outlive this write. Use write time
+    // even then, advancing past a readable peer if the clock went backwards.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let previous = diagnostic(other).and_then(|Diagnostic(.., order)| order);
+    Some(now.max(previous.unwrap_or(0).saturating_add(1)))
 }
 fn save_error(root: &Path, state: &State, issue: Issue) {
     // The check lock serializes writers. Either file may be readable but
     // locked against replacement or deletion, even on consecutive checks.
     let write = |file, other| {
-        let order = diagnostic(root, other).map(|d| d.3.unwrap_or(0).saturating_add(1));
-        let record = Diagnostic(state.checked, state.attempted, issue, order);
+        let record = Diagnostic(
+            state.checked,
+            state.attempted,
+            issue,
+            next_order(&root.join(other)),
+        );
         serde_json::to_vec(&record)
             .is_ok_and(|bytes| crate::config::atomic_write(&root.join(file), &bytes).is_ok())
     };

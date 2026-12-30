@@ -3,6 +3,8 @@ use ring::{
     rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair},
 };
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 fn signed() -> (Signed, Vec<u8>, Vec<u8>) {
     signed_for("0.0.25", "development")
 }
@@ -208,7 +210,7 @@ fn cancelling_the_next_daily_check_keeps_the_last_completed_check_result() {
     let path = root.join("updates-error.json");
     let before = fs::read(&path).unwrap();
     #[cfg(windows)]
-    let _reader = hold_diagnostic(&path);
+    let _reader = hold_diagnostic(&path, FILE_SHARE_READ);
     assert_eq!(
         check(root, Policy::Scheduled, now + 1, &stop, || Err(
             Issue::Cancelled
@@ -221,11 +223,11 @@ fn cancelling_the_next_daily_check_keeps_the_last_completed_check_result() {
 }
 
 #[cfg(windows)]
-fn hold_diagnostic(path: &Path) -> fs::File {
+fn hold_diagnostic(path: &Path, share_mode: u32) -> fs::File {
     use std::os::windows::fs::OpenOptionsExt;
     fs::File::options()
         .read(true)
-        .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+        .share_mode(share_mode)
         .open(path)
         .unwrap()
 }
@@ -245,7 +247,7 @@ fn latest_error_survives_alternating_read_locks_on_the_two_diagnostics() {
     );
     let primary = root.join("updates-error.json");
     let pending = root.join("updates-error-pending.json");
-    let reader = hold_diagnostic(&primary);
+    let reader = hold_diagnostic(&primary, FILE_SHARE_READ);
     let (untrusted, _, _) = signed();
     assert_eq!(
         check(root, Policy::Scheduled, later, &stop, || Ok((
@@ -256,15 +258,19 @@ fn latest_error_survives_alternating_read_locks_on_the_two_diagnostics() {
     );
     assert_eq!(load(root).unwrap().check_error, Some(Issue::Signature));
     drop(reader);
-    for (file, at, issue) in [
-        (pending, later + 1, Issue::Forbidden),
-        (primary, later + 2, Issue::Location),
+    for (file, share, at, issue) in [
+        (&pending, FILE_SHARE_READ, later + 1, Issue::Forbidden),
+        (&primary, FILE_SHARE_READ, later + 2, Issue::Location),
+        (&pending, 0, later + 3, Issue::Network),
+        (&primary, 0, later + 4, Issue::Signature),
     ] {
-        let _reader = hold_diagnostic(&file);
+        let reader = hold_diagnostic(file, share);
         assert_eq!(
             check(root, Policy::Manual, at, &stop, || Err(issue)),
             Err(issue)
         );
+        assert_eq!(load(root).unwrap().check_error, Some(issue));
+        drop(reader);
         assert_eq!(load(root).unwrap().check_error, Some(issue));
     }
 }
