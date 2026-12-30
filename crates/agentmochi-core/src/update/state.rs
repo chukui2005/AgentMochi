@@ -2,7 +2,7 @@ use super::*;
 const PREFS: &str = "updates.json";
 const FAILURE: &str = "updates-error.json";
 const PENDING_FAILURE: &str = "updates-error-pending.json";
-const DIAGNOSTICS: [&str; 2] = [PENDING_FAILURE, FAILURE];
+const DIAGNOSTICS: [&str; 2] = [FAILURE, PENDING_FAILURE];
 const API_RETRY: &str = "updates-api-retry";
 const DAY: i64 = 86400;
 
@@ -154,25 +154,38 @@ fn matches_attempt(state: &State, attempted: Option<i64>) -> bool {
     attempted.is_none_or(|t| t >= 0)
         && (attempted == state.attempted || (state.checked..state.attempted).contains(&attempted))
 }
+// Retain the three-field format when there is no competing file.
+#[derive(Deserialize, Serialize)]
+struct Diagnostic(
+    Option<i64>,
+    Option<i64>,
+    Issue,
+    #[serde(default, skip_serializing_if = "Option::is_none")] Option<u64>,
+);
+fn diagnostic(root: &Path, file: &str) -> Option<Diagnostic> {
+    serde_json::from_slice(&read_small(&root.join(file), 256).ok()?).ok()
+}
 fn last_error(root: &Path, state: &State) -> Option<Issue> {
-    DIAGNOSTICS.into_iter().find_map(|file| {
-        let bytes = read_small(&root.join(file), 256).ok()?;
-        let (checked, attempted, error): (Option<i64>, Option<i64>, Issue) =
-            serde_json::from_slice(&bytes).ok()?;
-        (checked == state.checked && matches_attempt(state, attempted)).then_some(error)
-    })
+    DIAGNOSTICS
+        .into_iter()
+        .filter_map(|file| diagnostic(root, file))
+        .filter(|d| d.0 == state.checked && matches_attempt(state, d.1))
+        .max_by_key(|d| d.3)
+        .map(|d| d.2)
 }
 fn save_error(root: &Path, state: &State, issue: Issue) {
-    let Ok(bytes) = serde_json::to_vec(&(state.checked, state.attempted, issue)) else {
-        return;
+    // The check lock serializes writers. Either file may be readable but
+    // locked against replacement or deletion, even on consecutive checks.
+    let write = |file, other| {
+        let order = diagnostic(root, other).map(|d| d.3.unwrap_or(0).saturating_add(1));
+        let record = Diagnostic(state.checked, state.attempted, issue, order);
+        serde_json::to_vec(&record)
+            .is_ok_and(|bytes| crate::config::atomic_write(&root.join(file), &bytes).is_ok())
     };
-    // Windows may let us read the previous diagnostic but deny replacing
-    // it. Never let that stale message hide a new verification failure.
-    let pending = root.join(PENDING_FAILURE);
-    if crate::config::atomic_write(&root.join(FAILURE), &bytes).is_ok() {
-        let _ = fs::remove_file(pending);
+    if write(FAILURE, PENDING_FAILURE) {
+        let _ = fs::remove_file(root.join(PENDING_FAILURE));
     } else {
-        let _ = crate::config::atomic_write(&pending, &bytes);
+        write(PENDING_FAILURE, FAILURE);
     }
 }
 fn clear_error(root: &Path) {

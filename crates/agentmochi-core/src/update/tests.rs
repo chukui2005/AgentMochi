@@ -207,16 +207,8 @@ fn cancelling_the_next_daily_check_keeps_the_last_completed_check_result() {
     set_automatic(root, true).unwrap();
     let path = root.join("updates-error.json");
     let before = fs::read(&path).unwrap();
-    // A concurrent reader may allow reads but deny replacing the file.
     #[cfg(windows)]
-    let reader = {
-        use std::os::windows::fs::OpenOptionsExt;
-        fs::File::options()
-            .read(true)
-            .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
-            .open(&path)
-            .unwrap()
-    };
+    let _reader = hold_diagnostic(&path);
     assert_eq!(
         check(root, Policy::Scheduled, now + 1, &stop, || Err(
             Issue::Cancelled
@@ -226,7 +218,34 @@ fn cancelling_the_next_daily_check_keeps_the_last_completed_check_result() {
     assert_eq!(load(root).unwrap().check_error, Some(last));
     assert_eq!(fs::read(&path).unwrap(), before);
     assert!(!automatic_due(root, now + 2));
-    let later = now + 86_402;
+}
+
+#[cfg(windows)]
+fn hold_diagnostic(path: &Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::File::options()
+        .read(true)
+        .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+        .open(path)
+        .unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn latest_error_survives_alternating_read_locks_on_the_two_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let stop = AtomicBool::new(false);
+    let later = 1_800_086_402;
+    let last = Issue::FallbackUnavailable(Some(later));
+    set_automatic(root, true).unwrap();
+    assert_eq!(
+        check(root, Policy::Manual, later - 120, &stop, || Err(last)),
+        Err(last)
+    );
+    let primary = root.join("updates-error.json");
+    let pending = root.join("updates-error-pending.json");
+    let reader = hold_diagnostic(&primary);
     let (untrusted, _, _) = signed();
     assert_eq!(
         check(root, Policy::Scheduled, later, &stop, || Ok((
@@ -236,15 +255,18 @@ fn cancelling_the_next_daily_check_keeps_the_last_completed_check_result() {
         Err(Issue::Signature)
     );
     assert_eq!(load(root).unwrap().check_error, Some(Issue::Signature));
-    #[cfg(windows)]
     drop(reader);
-    assert_eq!(
-        check(root, Policy::Manual, later + 1, &stop, || Err(
-            Issue::Forbidden
-        )),
-        Err(Issue::Forbidden)
-    );
-    assert_eq!(load(root).unwrap().check_error, Some(Issue::Forbidden));
+    for (file, at, issue) in [
+        (pending, later + 1, Issue::Forbidden),
+        (primary, later + 2, Issue::Location),
+    ] {
+        let _reader = hold_diagnostic(&file);
+        assert_eq!(
+            check(root, Policy::Manual, at, &stop, || Err(issue)),
+            Err(issue)
+        );
+        assert_eq!(load(root).unwrap().check_error, Some(issue));
+    }
 }
 
 #[test]
