@@ -247,6 +247,43 @@ fn incomplete_store_upgrade_retries_but_same_version_replacement_pauses() {
 }
 
 #[test]
+fn account_change_at_commit_discards_the_upgrade_and_success() {
+    fixture(Provider::Codex, |r, _, clock| {
+        let (auth, _, next) = prepare_codex_upgrade(r);
+        let file = binding_path(r.root, auth.account_id);
+        let binding = fs::read(&file).unwrap();
+        let snapshot = || cache::read_snapshot(r.root, auth.provider, auth.account_id).unwrap();
+        let previous = snapshot();
+        let after_read = Cell::new(false);
+        let request = Request {
+            now: &|| {
+                if after_read.replace(false) {
+                    crate::accounts::rename(r.store, auth.account_id, "Renamed").unwrap();
+                }
+                clock.get()
+            },
+            ..*r
+        };
+        clock.set(2000);
+        let result = request.refresh_with_registry(
+            auth.generation,
+            false,
+            || package_root(&next),
+            |exe, _, _| {
+                assert_eq!(exe, next);
+                after_read.set(true);
+                reading(Provider::Codex, clock.get(), 50)
+            },
+        );
+        assert_eq!(result, Err(State::Changed));
+        assert_eq!(snapshot(), previous);
+        let schedule = coordination::load_schedule(r.root, auth.provider, auth.account_id).unwrap();
+        assert_eq!(schedule.last_success_unix, Some(1000));
+        assert!(fs::read(&file).unwrap() == binding);
+    });
+}
+
+#[test]
 fn locked_binding_does_not_publish_a_success_before_the_upgrade_is_durable() {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
@@ -260,6 +297,7 @@ fn locked_binding_does_not_publish_a_success_before_the_upgrade_is_durable() {
             .open(&file)
             .unwrap();
         let snapshot = || cache::read_snapshot(r.root, auth.provider, auth.account_id).unwrap();
+        let previous = snapshot();
         let interval = i64::from(r.config.refresh_seconds);
         let refresh = || {
             r.refresh_with_registry(
@@ -276,7 +314,7 @@ fn locked_binding_does_not_publish_a_success_before_the_upgrade_is_durable() {
         let result = refresh();
         let schedule = coordination::load_schedule(r.root, auth.provider, auth.account_id).unwrap();
         assert_eq!(fs::read(&file).unwrap(), original);
-        assert_eq!(snapshot().last_success_unix, Some(1000));
+        assert_eq!(snapshot(), previous);
         assert_eq!(schedule.last_success_unix, Some(1000));
         assert_eq!(schedule.next_attempt_unix, Some(2000 + interval));
         assert_eq!(result.unwrap().status, "waiting");
@@ -704,12 +742,21 @@ fn short_name(dir: &Path) -> PathBuf {
 }
 
 #[test]
-fn successful_same_version_refresh_preserves_a_legacy_package_alias_before_removal() {
+fn same_version_refresh_replaces_legacy_alias_with_long_path() {
     fixture(Provider::Codex, |r, _, clock| {
         let old = packaged_codex(r.root, "1.0.0.0");
         let auth = grant(r, old.to_str().unwrap());
         let mut binding = load(r.root, &auth).unwrap();
         let alias = short_name(old.parent().unwrap()).join("codex.exe");
+        let short_dir = package_root(&alias).unwrap();
+        if short_dir
+            .file_name()
+            .unwrap()
+            .eq_ignore_ascii_case(package_root(&old).unwrap().file_name().unwrap())
+        {
+            eprintln!("8.3 package alias check skipped: no short names on this volume");
+            return;
+        }
         binding.path = alias.to_str().unwrap().to_owned();
         let file = binding_path(r.root, auth.account_id);
         fs::write(&file, seal(&auth, &binding).unwrap()).unwrap();

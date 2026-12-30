@@ -7,6 +7,7 @@ use crate::{
     local_program::{VerificationError, local_path},
     runtime_reading::{Identity, Reading, failed},
 };
+use agentmochi_core::config::ConfigWriter;
 use agentmochi_windows::connections::State;
 use ring::digest;
 use serde::{Deserialize, Serialize};
@@ -377,6 +378,14 @@ pub(super) fn poll(
 }
 
 impl Request<'_> {
+    // Acquire after the external read, in the same order as account removal.
+    // The monitor lock alone does not serialize a rename or preference import.
+    fn commit_locks(&self) -> Result<(File, ConfigWriter<'_>), State> {
+        let monitor = coordination::lock_monitor(self.root).map_err(|_| State::Failed)?;
+        let config = self.store.writer().map_err(|_| State::Failed)?;
+        Ok((monitor, config))
+    }
+
     fn active(&self, generation: u64) -> bool {
         config_matches(self.store, self.config)
             && coordination::generation_for(self.root, self.account.provider, self.account.id)
@@ -423,8 +432,7 @@ impl Request<'_> {
         }
         let (result, identity) = read(Path::new(path), self, None);
         let time = (self.now)();
-        // Never hold the global authorization lock over an external call.
-        let _lock = coordination::lock_monitor(root).map_err(|_| State::Failed)?;
+        let (_monitor, config_guard) = self.commit_locks()?;
         let mut entries = self.available()?;
         if result.status != "ok" {
             return Err(match result.status.as_str() {
@@ -481,6 +489,7 @@ impl Request<'_> {
             }
             return commit;
         }
+        drop(config_guard);
         coordination::remove_marker(root, provider, id);
         records::record_success(
             root,
@@ -556,11 +565,11 @@ impl Request<'_> {
             Err(VerificationError::Unavailable) => PendingRead::Waiting,
             Err(VerificationError::Untrusted) => PendingRead::Complete(failed("needs_auth").0),
         };
-        let _lock = coordination::lock_monitor(root).map_err(|_| State::Failed)?;
+        let time = (self.now)();
+        let (_monitor, config_guard) = self.commit_locks()?;
         if !self.active(generation) {
             return Err(State::Changed);
         }
-        let time = (self.now)();
         let retry_later = |mut schedule: AccountSchedule| {
             schedule.record_retry_later(time);
             coordination::save_schedule(root, provider, id, &schedule)
@@ -601,6 +610,7 @@ impl Request<'_> {
         }
         schedule.record(time, outcome, jitter_for(id, time));
         self.save(&schedule, &result, time)?;
+        drop(config_guard);
         if outcome == AttemptOutcome::Success {
             records::record_success(
                 root,
