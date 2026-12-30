@@ -121,6 +121,17 @@ fn main() -> ExitCode {
     }
 }
 
+fn update_error(issue: agentmochi_core::update::Issue) -> String {
+    let now = now_unix();
+    match issue.wait_until(now) {
+        Some(at) => {
+            let local = agentmochi_ui::time_with_seconds(at);
+            format!("{issue} Rate limit resets at {local} (local time).")
+        }
+        None => issue.to_string(),
+    }
+}
+
 fn run() -> Result<ExitCode, Box<dyn Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let args: Vec<_> = args.iter().map(|a| a.to_str().unwrap_or("")).collect();
@@ -222,7 +233,8 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 &root,
                 job,
                 &std::sync::atomic::AtomicBool::new(false),
-            )?;
+            )
+            .map_err(update_error)?;
             let file = state.downloaded.ok_or("未获得可验证的文件")?.path;
             println!(
                 "Verified {}",
@@ -234,7 +246,8 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
                 &root,
                 agentmochi_core::update::Job::Check,
                 &std::sync::atomic::AtomicBool::new(false),
-            )?;
+            )
+            .map_err(update_error)?;
             println!(
                 "Verified AgentMochi {}",
                 state.latest.as_deref().unwrap_or("—")

@@ -127,7 +127,7 @@ Open **Settings → Updates → Check for updates**. Daily checks are off by def
 - **Installed app** — If **Install and restart** appears, save your settings and confirm the installation. For an installed copy of v0.1.2 or earlier, quit the tray app and run the downloaded installer. After upgrading, use **Restore previous version** in Start to roll back once.
 - **Portable ZIP** — If you start AgentMochi at sign-in, turn that option off first. Quit the app, extract the ZIP to a new folder and keep the old folder for rollback. Open the new copy and turn sign-in startup back on if needed.
 
-If the folder button fails, open `%LOCALAPPDATA%\AgentMochi\updates` in File Explorer. When GitHub limits requests, wait until the local retry time shown in Settings.
+If the folder button fails, open `%LOCALAPPDATA%\AgentMochi\updates` in File Explorer. If GitHub limits requests, wait until the retry time shown in Settings or [download the release directly](https://github.com/chukui2005/AgentMochi/releases/latest). [Troubleshoot updates](releases/distribution.md#english).
 
 ## If something looks wrong
 

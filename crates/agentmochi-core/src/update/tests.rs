@@ -3,6 +3,8 @@ use ring::{
     rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair},
 };
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 fn signed() -> (Signed, Vec<u8>, Vec<u8>) {
     signed_for("0.0.25", "development")
 }
@@ -158,7 +160,7 @@ fn opt_in_is_explicit_rate_limited_and_can_be_revoked() {
     );
     assert!(!automatic_due(root, now + 86399));
     assert!(automatic_due(root, now + 86400));
-    assert!(load(root).unwrap().failed);
+    assert_eq!(load(root).unwrap().check_error, Some(Issue::Signature));
     assert!(load(root).unwrap().latest.is_none());
     assert!(!set_automatic(root, false).unwrap().automatic);
     assert!(!automatic_due(root, now + 86400));
@@ -175,12 +177,129 @@ fn opt_in_is_explicit_rate_limited_and_can_be_revoked() {
 }
 
 #[test]
+fn scheduled_cancellation_keeps_the_daily_interval_but_does_not_report_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let stop = AtomicBool::new(false);
+    let now = 1_800_000_000;
+    set_automatic(root, true).unwrap();
+    let result = check(root, Policy::Scheduled, now, &stop, || {
+        stop.store(true, Ordering::Release);
+        Err(Issue::Cancelled)
+    });
+    assert_eq!(result, Err(Issue::Cancelled));
+    let view = load(root).unwrap();
+    assert!(view.incomplete);
+    assert!(view.check_error.is_none());
+    assert!(!automatic_due(root, now + 86_399));
+    assert!(automatic_due(root, now + 86_400));
+}
+
+#[test]
+fn cancelling_the_next_daily_check_keeps_the_last_completed_check_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let stop = AtomicBool::new(false);
+    let now = 1_800_000_000;
+    let last = Issue::FallbackUnavailable(Some(now + 120));
+    assert_eq!(
+        check(root, Policy::Manual, now, &stop, || Err(last)),
+        Err(last)
+    );
+    set_automatic(root, true).unwrap();
+    let path = root.join("updates-error.json");
+    let before = fs::read(&path).unwrap();
+    #[cfg(windows)]
+    let _reader = hold_diagnostic(&path, FILE_SHARE_READ);
+    assert_eq!(
+        check(root, Policy::Scheduled, now + 1, &stop, || Err(
+            Issue::Cancelled
+        )),
+        Err(Issue::Cancelled)
+    );
+    assert_eq!(load(root).unwrap().check_error, Some(last));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(!automatic_due(root, now + 2));
+}
+
+#[cfg(windows)]
+fn hold_diagnostic(path: &Path, share_mode: u32) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::File::options()
+        .read(true)
+        .share_mode(share_mode)
+        .open(path)
+        .unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn latest_error_survives_alternating_read_locks_on_the_two_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let stop = AtomicBool::new(false);
+    let later = 1_800_086_402;
+    let last = Issue::FallbackUnavailable(Some(later));
+    set_automatic(root, true).unwrap();
+    assert_eq!(
+        check(root, Policy::Manual, later - 120, &stop, || Err(last)),
+        Err(last)
+    );
+    let primary = root.join("updates-error.json");
+    let pending = root.join("updates-error-pending.json");
+    let reader = hold_diagnostic(&primary, FILE_SHARE_READ);
+    let (untrusted, _, _) = signed();
+    assert_eq!(
+        check(root, Policy::Scheduled, later, &stop, || Ok((
+            CURRENT.into(),
+            untrusted
+        ))),
+        Err(Issue::Signature)
+    );
+    assert_eq!(load(root).unwrap().check_error, Some(Issue::Signature));
+    drop(reader);
+    for (file, share, at, issue) in [
+        (&pending, FILE_SHARE_READ, later + 1, Issue::Forbidden),
+        (&primary, FILE_SHARE_READ, later + 2, Issue::Location),
+        (&pending, 0, later + 3, Issue::Network),
+        (&primary, 0, later + 4, Issue::Signature),
+    ] {
+        let reader = hold_diagnostic(file, share);
+        assert_eq!(
+            check(root, Policy::Manual, at, &stop, || Err(issue)),
+            Err(issue)
+        );
+        assert_eq!(load(root).unwrap().check_error, Some(issue));
+        drop(reader);
+        assert_eq!(load(root).unwrap().check_error, Some(issue));
+    }
+}
+
+#[test]
+fn cancelling_after_clock_rewind_preserves_the_most_recent_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let stop = AtomicBool::new(false);
+    set_automatic(root, true).unwrap();
+    for (policy, at, issue) in [
+        (Policy::Scheduled, 200_000, Issue::Network),
+        (Policy::Manual, 200_001, Issue::Forbidden),
+        (Policy::Scheduled, 1, Issue::Cancelled),
+    ] {
+        assert_eq!(check(root, policy, at, &stop, || Err(issue)), Err(issue));
+    }
+    assert_eq!(load(root).unwrap().check_error, Some(Issue::Forbidden));
+    assert!(!automatic_due(root, 2));
+}
+
+#[test]
 fn manual_errors_survive_reopen_without_authorizing_requests_or_changing_policy() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let cancel = AtomicBool::new(false);
     for failure in [
         Issue::RateLimited(Some(1800000012)),
+        Issue::FallbackUnavailable(Some(1800000012)),
         Issue::Forbidden,
         Issue::Network,
     ] {

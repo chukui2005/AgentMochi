@@ -23,6 +23,9 @@ $mochi = ".\target\release\agentmochi.exe"
 |---|---|
 | config.json | 版本、刷新间隔、账号 ID、服务、标签及启用状态。不得填入密钥 |
 | config.json.bak | 上一次配置，恢复前校验结构、版本与字段值 |
+| `updates.json` 和 `updates-error.json` | 更新偏好和已验证的发布清单。检查失败时单独保存时间和错误类别 |
+| `updates-error-pending.json` | 诊断文件无法替换时暂存错误类别和时间。两份诊断同时存在时按写入序号显示较新的一份，正常写入或成功检查后尝试清理 |
+| `updates-api-retry` | [备用检查](releases/distribution.md)只记录 GitHub API 可重试时间，单位为 Unix 秒。到期或异常时忽略 |
 | monitor\authorizations.json | 持久后台授权，按服务、账号 ID 和授权代次区分 |
 | monitor\schedules | 各账号调度、限流、失败计数和暂停状态 |
 | coordination | 同一账号并发刷新时共享的本地结果，包含额度数据 |

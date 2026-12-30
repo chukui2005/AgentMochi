@@ -27,7 +27,7 @@ pub fn execute(root: &Path, job: Job, cancel: &AtomicBool) -> Result<Info> {
             Policy::Manual,
             crate::quota::now_unix(),
             cancel,
-            || remote::discover(cancel),
+            || remote::discover(root, cancel),
         ),
         Job::Download { version, kind } => {
             let (package, mut info) = update::selected(root, &version)?;
@@ -62,6 +62,6 @@ pub fn execute(root: &Path, job: Job, cancel: &AtomicBool) -> Result<Info> {
 pub fn scheduled(root: &Path, cancel: &AtomicBool) {
     let now = crate::quota::now_unix();
     let _ = update::check(root, Policy::Scheduled, now, cancel, || {
-        remote::discover(cancel)
+        remote::discover(root, cancel)
     });
 }

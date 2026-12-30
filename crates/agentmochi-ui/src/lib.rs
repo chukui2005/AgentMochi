@@ -268,14 +268,17 @@ pub fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 pub fn time(t: i64) -> String {
-    local_time(t, &Local)
+    local_time(t, &Local, "%m/%d %H:%M")
 }
-fn local_time<T: chrono::TimeZone>(t: i64, zone: &T) -> String
+pub fn time_with_seconds(t: i64) -> String {
+    local_time(t, &Local, "%m/%d %H:%M:%S")
+}
+fn local_time<T: chrono::TimeZone>(t: i64, zone: &T, pattern: &str) -> String
 where
     T::Offset: std::fmt::Display,
 {
     DateTime::from_timestamp(t, 0)
-        .map(|d| d.with_timezone(zone).format("%m/%d %H:%M").to_string())
+        .map(|d| d.with_timezone(zone).format(pattern).to_string())
         .unwrap_or_else(|| "—".into())
 }
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
@@ -433,12 +436,21 @@ mod tests {
     #[test]
     fn timezone_can_change_the_calendar_day() {
         assert_eq!(
-            local_time(0, &chrono::FixedOffset::west_opt(8 * 3600).unwrap()),
+            local_time(
+                0,
+                &chrono::FixedOffset::west_opt(8 * 3600).unwrap(),
+                "%m/%d %H:%M"
+            ),
             "12/31 16:00"
         );
         assert_eq!(
-            local_time(0, &chrono::FixedOffset::east_opt(8 * 3600).unwrap()),
+            local_time(
+                0,
+                &chrono::FixedOffset::east_opt(8 * 3600).unwrap(),
+                "%m/%d %H:%M"
+            ),
             "01/01 08:00"
         );
+        assert_eq!(time_with_seconds(i64::MAX), "—");
     }
 }
