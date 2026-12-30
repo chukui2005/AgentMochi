@@ -102,6 +102,7 @@ pub(crate) fn inspect_grant(root: &Path, auth: &Authorization) -> (Option<Approv
         Some(ApprovedRuntime {
             source,
             generation: auth.generation,
+            retrying: schedule.last_outcome == Some(AttemptOutcome::OtherFailure),
         }),
         paused,
     )
@@ -251,20 +252,41 @@ enum PendingRead {
 struct RuntimeRead {
     result: QueryResult,
     grant: Option<Grant>,
-    retry_after_seconds: Option<u64>,
+    limit: Option<AttemptOutcome>,
 }
 
-fn oauth_failure(error: codex_oauth::Error) -> (&'static str, Option<u64>) {
+fn program_limit(result: &QueryResult) -> Option<AttemptOutcome> {
+    (result.status == "rate_limited").then_some(AttemptOutcome::RateLimited {
+        retry_after_seconds: None,
+    })
+}
+
+fn oauth_failure(error: codex_oauth::Error) -> (&'static str, Option<AttemptOutcome>) {
     use agentmochi_adapters::{BalanceError as B, TransportError as T};
     use codex_oauth::Error::*;
     let status = match error {
         Unavailable | Expired => "waiting",
         Changed => "identity_changed",
+        ChangedWhileLimited(retry_after_seconds) => {
+            return (
+                "identity_changed",
+                Some(AttemptOutcome::RateLimited {
+                    retry_after_seconds,
+                }),
+            );
+        }
         InvalidLogin | Service(B::Unauthorized | B::Forbidden) => "needs_auth",
         NoReading | Service(B::NoUsableData) => "no_reading",
         Service(B::RateLimited {
             retry_after_seconds,
-        }) => return ("rate_limited", retry_after_seconds),
+        }) => {
+            return (
+                "rate_limited",
+                Some(AttemptOutcome::RateLimited {
+                    retry_after_seconds,
+                }),
+            );
+        }
         Service(B::Transport(T::Timeout)) => "timeout",
         Service(B::Transport(T::Network)) => "network_error",
         Service(_) => "error",
@@ -329,6 +351,12 @@ impl Binding {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Intent {
+    CheckOnce,
+    EnableMonitoring,
+}
+
 struct Request<'a> {
     root: &'a Path,
     store: &'a ConfigStore,
@@ -362,18 +390,11 @@ pub(crate) fn enable(
     now: &dyn Fn() -> i64,
 ) -> Result<(), State> {
     let http = LazyHttp::default();
-    let request = Request {
-        root,
-        store,
-        config,
-        account,
-        now,
-        oauth: codex_oauth::Reader::new(&http),
-    };
+    let request = Request::new(root, store, config, account, now, &http);
     match source {
         RuntimeSource::Program(path) => request.enroll(path.trim(), query)?,
         RuntimeSource::CodexOAuth => {
-            request.connect_oauth(false)?;
+            request.connect_oauth(Intent::EnableMonitoring)?;
         }
     }
     // Set the initial alert baseline without popping a notification on setup.
@@ -388,15 +409,8 @@ pub(crate) fn test_oauth(
     account: &Account,
     now: &dyn Fn() -> i64,
 ) -> Result<QueryResult, State> {
-    Request {
-        root,
-        store,
-        config,
-        account,
-        now,
-        oauth: codex_oauth::Reader::new(&LazyHttp::default()),
-    }
-    .connect_oauth(true)
+    Request::new(root, store, config, account, now, &LazyHttp::default())
+        .connect_oauth(Intent::CheckOnce)
 }
 
 pub(crate) fn refresh_now(
@@ -412,15 +426,8 @@ pub(crate) fn refresh_now(
     }
     // The path may have advanced while Settings was open. Re-read the protected
     // binding under the account lock, never follow a new grant for the same id.
-    Request {
-        root,
-        store,
-        config,
-        account,
-        now,
-        oauth: codex_oauth::Reader::new(&LazyHttp::default()),
-    }
-    .refresh(generation, true, query)
+    Request::new(root, store, config, account, now, &LazyHttp::default())
+        .refresh(generation, true, query)
 }
 
 pub(super) fn poll(
@@ -432,38 +439,56 @@ pub(super) fn poll(
     now: &dyn Fn() -> i64,
     transport: &dyn Transport,
 ) -> QueryResult {
-    Request {
-        root,
-        store,
-        config,
-        account,
-        now,
-        oauth: codex_oauth::Reader::new(transport),
-    }
-    .refresh(generation, false, query)
-    .unwrap_or_else(|state| {
-        failure_result(
-            root,
-            account,
-            if state == State::Failed {
-                "error"
-            } else {
-                "skipped"
-            },
-        )
-    })
+    Request::new(root, store, config, account, now, transport)
+        .refresh(generation, false, query)
+        .unwrap_or_else(|state| {
+            failure_result(
+                root,
+                account,
+                if state == State::Failed {
+                    "error"
+                } else {
+                    "skipped"
+                },
+            )
+        })
 }
 
-impl Request<'_> {
+impl<'a> Request<'a> {
+    fn new(
+        root: &'a Path,
+        store: &'a ConfigStore,
+        config: &'a Config,
+        account: &'a Account,
+        now: &'a dyn Fn() -> i64,
+        transport: &'a dyn Transport,
+    ) -> Self {
+        Self {
+            root,
+            store,
+            config,
+            account,
+            now,
+            oauth: codex_oauth::Reader::new(transport),
+        }
+    }
+
+    fn lock_service(&self) -> Result<Option<File>, State> {
+        (self.account.provider == Provider::Codex)
+            .then(|| coordination::lock_codex(self.root))
+            .transpose()
+            .map_err(|_| State::Failed)
+    }
+
+    fn service_limited(&self, now: i64) -> bool {
+        self.account.provider == Provider::Codex && coordination::codex_limited(self.root, now)
+    }
+
     // Settings can expose a temporary config.json before the last write commits.
     // Wait for the writer before choosing a program, not while holding it open.
-    fn preflight(&self, generation: Option<u64>) -> Result<(), State> {
+    fn preflight(&self, generation: u64) -> Result<(), State> {
         let _config = self.store.writer().map_err(|_| State::Failed)?;
-        match generation {
-            Some(generation) if !self.active(generation) => Err(State::Changed),
-            Some(_) => Ok(()),
-            None => self.available().map(|_| ()),
-        }
+        self.active(generation).then_some(()).ok_or(State::Changed)
     }
 
     // Acquire after the external read, in the same order as account removal.
@@ -480,7 +505,7 @@ impl Request<'_> {
                 == Some(generation)
     }
 
-    fn available(&self) -> Result<Vec<Authorization>, State> {
+    fn available(&self, intent: Intent) -> Result<Vec<Authorization>, State> {
         if !self.account.enabled
             || !self.config.accounts.contains(self.account)
             || !config_matches(self.store, self.config)
@@ -488,10 +513,10 @@ impl Request<'_> {
             return Err(State::Changed);
         }
         let entries = coordination::load_authorizations_strict(self.root).ok_or(State::Failed)?;
-        if entries
-            .iter()
-            .any(|a| a.account_id == self.account.id || a.provider == self.account.provider)
-        {
+        if entries.iter().any(|a| {
+            a.account_id == self.account.id
+                || (intent == Intent::EnableMonitoring && a.provider == self.account.provider)
+        }) {
             return Err(State::RuntimeConflict);
         }
         Ok(entries)
@@ -502,7 +527,7 @@ impl Request<'_> {
         path: &str,
         read: impl FnOnce(&Path, &Self, Option<Identity>) -> Reading,
     ) -> Result<(), State> {
-        self.connect(false, || {
+        self.connect(Intent::EnableMonitoring, || {
             let provider = self.account.provider;
             let pinned = inspect_executable(provider, path).map_err(|_| State::InvalidPath)?;
             if pinned.size == 0 {
@@ -511,19 +536,19 @@ impl Request<'_> {
             let (result, identity) = read(Path::new(path), self, None);
             let grant = identity.map(|id| Grant::Program(Binding::new(provider, path, pinned, id)));
             Ok(RuntimeRead {
+                limit: program_limit(&result),
                 result,
                 grant,
-                retry_after_seconds: None,
             })
         })
         .map(|_| ())
     }
 
-    fn connect_oauth(&self, once: bool) -> Result<QueryResult, State> {
+    fn connect_oauth(&self, intent: Intent) -> Result<QueryResult, State> {
         if self.account.provider != Provider::Codex {
             return Err(State::Unsupported);
         }
-        self.connect(once, || Ok(self.read_oauth(None)))
+        self.connect(intent, || Ok(self.read_oauth(None)))
     }
 
     fn read_oauth(&self, expected: Option<codex_oauth::Binding>) -> RuntimeRead {
@@ -531,56 +556,74 @@ impl Request<'_> {
             Ok((result, binding)) => RuntimeRead {
                 result,
                 grant: Some(Grant::CodexOAuth(binding)),
-                retry_after_seconds: None,
+                limit: None,
             },
             Err(error) => {
-                let (status, retry_after_seconds) = oauth_failure(error);
+                let (status, limit) = oauth_failure(error);
                 RuntimeRead {
                     result: failed(status).0,
                     grant: None,
-                    retry_after_seconds,
+                    limit,
                 }
             }
         }
     }
 
+    // The service wait survives revocation and identity changes. Only commit
+    // the account's copy if its grant and configuration still match.
+    fn limited_schedule(
+        &self,
+        schedule: &AccountSchedule,
+        limit: Option<AttemptOutcome>,
+        time: i64,
+        jitter: u64,
+    ) -> Result<Option<AccountSchedule>, State> {
+        let Some(outcome) = limit else {
+            return Ok(None);
+        };
+        let mut limited = schedule.clone();
+        limited.record(time, outcome, jitter);
+        if self.account.provider == Provider::Codex {
+            coordination::save_codex_limit(self.root, &limited).map_err(|_| State::Failed)?;
+        }
+        Ok(Some(limited))
+    }
+
     fn connect(
         &self,
-        once: bool,
+        intent: Intent,
         read: impl FnOnce() -> Result<RuntimeRead, State>,
     ) -> Result<QueryResult, State> {
         let (root, provider, id) = (self.root, self.account.provider, self.account.id);
         if !supports(provider) {
             return Err(State::Unsupported);
         }
+        let _service = self.lock_service()?;
         let _account_lock = cache::lock_account(root, provider, id).map_err(|_| State::Failed)?;
-        self.preflight(None)?;
+        {
+            let _config = self.store.writer().map_err(|_| State::Failed)?;
+            self.available(intent)?;
+        }
         let start = (self.now)();
         let mut schedule = coordination::load_schedule(root, provider, id)
             .unwrap_or_else(|| AccountSchedule::new(0, self.config.refresh_seconds, start));
-        if schedule.manual_rate_limit_wait(start).is_some() {
+        if schedule.manual_rate_limit_wait(start).is_some() || self.service_limited(start) {
             return Err(State::Limited);
         }
         let RuntimeRead {
             result,
             grant,
-            retry_after_seconds,
+            limit,
         } = read()?;
         let time = (self.now)();
+        let limited = self.limited_schedule(&schedule, limit, time, 0)?;
         let (_monitor, config_guard) = self.commit_locks()?;
-        let mut entries = self.available()?;
+        let mut entries = self.available(intent)?;
         if result.status != "ok" {
             return Err(match result.status.as_str() {
                 "identity_changed" | "waiting" => State::Auth,
                 "rate_limited" => {
-                    schedule.record(
-                        time,
-                        AttemptOutcome::RateLimited {
-                            retry_after_seconds,
-                        },
-                        0,
-                    );
-                    coordination::save_schedule(root, provider, id, &schedule)
+                    coordination::save_schedule(root, provider, id, &limited.ok_or(State::Failed)?)
                         .map_err(|_| State::Failed)?;
                     State::Limited
                 }
@@ -588,7 +631,7 @@ impl Request<'_> {
             });
         }
         let binding = grant.ok_or(State::Auth)?;
-        if once {
+        if intent == Intent::CheckOnce {
             return Ok(result);
         }
         let generation = coordination::now_ns().max(schedule.generation.saturating_add(1));
@@ -625,6 +668,7 @@ impl Request<'_> {
             return Err(error);
         }
         drop(config_guard);
+        drop(_service);
         coordination::remove_marker(root, provider, id);
         records::record_success(
             root,
@@ -654,6 +698,7 @@ impl Request<'_> {
         read: impl FnOnce(&Path, &Self, Option<Identity>) -> Reading,
     ) -> Result<QueryResult, State> {
         let (root, provider, id) = (self.root, self.account.provider, self.account.id);
+        let _service = self.lock_service()?;
         let _account_lock = cache::lock_account(root, provider, id).map_err(|_| State::Failed)?;
         let mut schedule = coordination::load_schedule(root, provider, id).ok_or(State::Changed)?;
         schedule.set_refresh_seconds(self.config.refresh_seconds);
@@ -667,20 +712,23 @@ impl Request<'_> {
         if schedule.generation != generation || (!manual && !schedule.is_due(start)) {
             return Err(State::Changed);
         }
-        self.preflight(Some(generation))?;
+        if self.service_limited(start) {
+            return Err(State::Limited);
+        }
+        self.preflight(generation)?;
         let auth = Authorization {
             provider,
             account_id: id,
             generation,
         };
-        let mut retry_after_seconds = None;
+        let mut limit = None;
         let attempt = match load(root, &auth) {
             Some(Grant::CodexOAuth(binding)) if provider == Provider::Codex => {
                 if !self.active(generation) {
                     return Err(State::Changed);
                 }
                 let read = self.read_oauth(Some(binding));
-                retry_after_seconds = read.retry_after_seconds;
+                limit = read.limit;
                 if read.result.status == "waiting" {
                     PendingRead::Waiting
                 } else {
@@ -695,6 +743,7 @@ impl Request<'_> {
                     let binding = program.binding;
                     let (result, identity) =
                         read(Path::new(&binding.path), self, Some(binding.identity));
+                    limit = program_limit(&result);
                     match result.status.as_str() {
                         "ok" if identity != Some(binding.identity) => {
                             PendingRead::Complete(failed("identity_changed").0)
@@ -713,6 +762,8 @@ impl Request<'_> {
             _ => PendingRead::Complete(failed("needs_auth").0),
         };
         let time = (self.now)();
+        let jitter = jitter_for(id, time);
+        let limited = self.limited_schedule(&schedule, limit, time, jitter)?;
         let (_monitor, config_guard) = self.commit_locks()?;
         if !self.active(generation) {
             return Err(State::Changed);
@@ -738,9 +789,7 @@ impl Request<'_> {
         let outcome = match result.status.as_str() {
             "ok" => AttemptOutcome::Success,
             "identity_changed" | "needs_auth" | "unsupported" => AttemptOutcome::AuthFailure,
-            "rate_limited" => AttemptOutcome::RateLimited {
-                retry_after_seconds,
-            },
+            "rate_limited" => limit.ok_or(State::Failed)?,
             "timeout" | "network_error" => AttemptOutcome::NetworkFailure,
             _ => AttemptOutcome::OtherFailure,
         };
@@ -755,9 +804,14 @@ impl Request<'_> {
                 },
             );
         }
-        schedule.record(time, outcome, jitter_for(id, time));
+        if matches!(outcome, AttemptOutcome::RateLimited { .. }) {
+            schedule = limited.ok_or(State::Failed)?;
+        } else {
+            schedule.record(time, outcome, jitter);
+        }
         self.save(&schedule, &result, time)?;
         drop(config_guard);
+        drop(_service);
         if outcome == AttemptOutcome::Success {
             records::record_success(
                 root,

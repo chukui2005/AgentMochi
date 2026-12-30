@@ -6,7 +6,7 @@ use crate::{
     local_program,
     runtime_reading::{Identity, LoginCheck},
 };
-use agentmochi_adapters::{BalanceError, Transport, fetch_codex_usage};
+use agentmochi_adapters::{BalanceError, CodexIdentity, Transport, fetch_codex_usage};
 use agentmochi_core::model::Provider;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::digest;
@@ -36,6 +36,7 @@ pub(crate) enum Error {
     InvalidLogin,
     Expired,
     Changed,
+    ChangedWhileLimited(Option<u64>),
     NoReading,
     Service(BalanceError),
 }
@@ -79,19 +80,33 @@ impl<'a> Reader<'a> {
             fetch_codex_usage(
                 self.transport,
                 session.token.as_bytes(),
-                &session.account,
-                &session.user,
+                CodexIdentity {
+                    account_id: &session.account,
+                    user_id: &session.user,
+                },
             )
-            .map_err(Error::Service)?
         };
 
         // Codex can atomically replace auth.json during a network request. A
         // new token is fine only when it still represents the same login.
-        if (self.home)().as_deref() != Some(&home) {
-            return Err(Error::Changed);
-        }
         let observed = now();
-        Session::inspect(&home, observed, &mut login, |_, _, _| ())?;
+        let check = if (self.home)().as_deref() == Some(&home) {
+            Session::inspect(&home, observed, &mut login, |_, _| ())
+        } else {
+            Err(Error::Changed)
+        };
+        // A failed request can still coincide with a workspace change. Pause
+        // the old grant while honoring any service-wide Retry-After as well.
+        if matches!(check, Err(Error::Changed | Error::InvalidLogin)) {
+            return Err(match report {
+                Err(BalanceError::RateLimited {
+                    retry_after_seconds,
+                }) => Error::ChangedWhileLimited(retry_after_seconds),
+                _ => Error::Changed,
+            });
+        }
+        let report = report.map_err(Error::Service)?;
+        check?;
         let (result, identity) = codex::verified_reading(login, report, observed);
         Ok((
             result,
@@ -103,6 +118,34 @@ impl<'a> Reader<'a> {
     }
 }
 
+// Struct deserializers also accept positional arrays. Enforce a JSON object
+// at each boundary without allocating a tree containing unneeded secrets.
+fn named_object<'de, D, T>(input: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+    input.deserialize_map(Object(std::marker::PhantomData))
+}
+
+fn parse_object<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, Error> {
+    let mut parser = serde_json::Deserializer::from_slice(bytes);
+    let value = named_object(&mut parser).map_err(|_| Error::InvalidLogin)?;
+    parser.end().map_err(|_| Error::InvalidLogin)?;
+    Ok(value)
+}
+
 // Borrow directly from the bounded, zeroized input. In particular, do not
 // deserialize the refresh token, id_token or profile into owned strings.
 #[derive(Deserialize)]
@@ -110,7 +153,7 @@ struct AuthFile<'a> {
     auth_mode: Option<&'a str>,
     #[serde(rename = "OPENAI_API_KEY")]
     api_key: Option<&'a str>,
-    #[serde(borrow)]
+    #[serde(borrow, deserialize_with = "named_object")]
     tokens: Tokens<'a>,
 }
 
@@ -125,7 +168,11 @@ struct Claims<'a> {
     exp: i64,
     iss: Option<&'a str>,
     sub: Option<&'a str>,
-    #[serde(rename = "https://api.openai.com/auth", borrow)]
+    #[serde(
+        rename = "https://api.openai.com/auth",
+        borrow,
+        deserialize_with = "named_object"
+    )]
     auth: ChatGpt<'a>,
 }
 
@@ -180,11 +227,11 @@ fn login_bytes(home: &Path) -> Result<Zeroizing<Vec<u8>>, Error> {
 }
 
 impl Session {
-    fn capture(token: &str, account: &str, user: &str) -> Self {
+    fn capture(token: &str, owner: CodexIdentity<'_>) -> Self {
         Self {
             token: Zeroizing::new(token.into()),
-            account: Zeroizing::new(account.into()),
-            user: Zeroizing::new(user.into()),
+            account: Zeroizing::new(owner.account_id.into()),
+            user: Zeroizing::new(owner.user_id.into()),
         }
     }
 
@@ -194,10 +241,10 @@ impl Session {
         home: &Path,
         now: i64,
         login: &mut LoginCheck,
-        project: impl FnOnce(&str, &str, &str) -> T,
+        project: impl FnOnce(&str, CodexIdentity<'_>) -> T,
     ) -> Result<T, Error> {
         let bytes = login_bytes(home)?;
-        let file: AuthFile<'_> = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidLogin)?;
+        let file: AuthFile<'_> = parse_object(&bytes)?;
         if !matches!(file.auth_mode, None | Some("chatgpt")) || file.api_key.is_some() {
             return Err(Error::InvalidLogin);
         }
@@ -224,8 +271,7 @@ impl Session {
                 .decode(payload)
                 .map_err(|_| Error::InvalidLogin)?,
         );
-        let claims: Claims<'_> =
-            serde_json::from_slice(&decoded).map_err(|_| Error::InvalidLogin)?;
+        let claims: Claims<'_> = parse_object(&decoded)?;
         if claims
             .iss
             .is_some_and(|iss| iss.trim_end_matches('/') != "https://auth.openai.com")
@@ -247,12 +293,16 @@ impl Session {
             .or(claims.auth.user_id)
             .or(claims.sub)
             .ok_or(Error::Changed)?;
-        if !login.matches(Some(user), Some(account)) {
+        let owner = CodexIdentity {
+            account_id: account,
+            user_id: user,
+        };
+        if !login.matches(Some(owner.user_id), Some(owner.account_id)) {
             return Err(Error::Changed);
         }
         if now < 0 || claims.exp <= now {
             return Err(Error::Expired);
         }
-        Ok(project(token, account, user))
+        Ok(project(token, owner))
     }
 }

@@ -288,6 +288,17 @@ fn format_line(
     fields.join(" ")
 }
 
+// A delay from another alias only affects the effective next attempt.
+// Never attribute that alias's attempts or failures to the monitored account.
+fn apply_service_wait(schedule: &mut AccountSchedule, until: Option<i64>) {
+    if !schedule.paused_until_reauth
+        && let Some(next) = &mut schedule.next_attempt_unix
+        && let Some(until) = until
+    {
+        *next = (*next).max(until);
+    }
+}
+
 /// 查看配置账号与授权/调度状态；不读取凭据、不联网。
 pub fn list(
     root: &Path,
@@ -299,6 +310,16 @@ pub fn list(
         coordination::load_authorizations_strict(root).ok_or(MonitorError::CorruptAuth)?;
     let now_unix = now();
     let mut lines = Vec::new();
+    let codex_until = std::cell::LazyCell::new(|| {
+        coordination::codex_retry_until(root).filter(|&t| t > now_unix)
+    });
+    let schedule_for = |provider, id| {
+        let mut schedule = coordination::load_schedule(root, provider, id)?;
+        if provider == Provider::Codex {
+            apply_service_wait(&mut schedule, *codex_until);
+        }
+        Some(schedule)
+    };
     if let Some(config) = &config {
         let mut accounts: Vec<&Account> = config.accounts.iter().collect();
         accounts.sort_by_key(|account| account.id);
@@ -307,7 +328,7 @@ pub fn list(
                 .iter()
                 .find(|entry| entry.provider == account.provider && entry.account_id == account.id)
                 .map(|entry| entry.generation);
-            let schedule = coordination::load_schedule(root, account.provider, account.id);
+            let schedule = schedule_for(account.provider, account.id);
             lines.push(format_line(
                 Some(account),
                 account.id,
@@ -326,7 +347,7 @@ pub fn list(
                 .any(|account| account.provider == entry.provider && account.id == entry.account_id)
         });
         if !known {
-            let schedule = coordination::load_schedule(root, entry.provider, entry.account_id);
+            let schedule = schedule_for(entry.provider, entry.account_id);
             lines.push(format_line(
                 None,
                 entry.account_id,
@@ -510,7 +531,17 @@ fn run_claude_background(
     }
 }
 
-fn due_accounts(root: &Path, config: &Config, now: &dyn Fn() -> i64) -> Vec<(Account, u64)> {
+fn due_accounts(
+    root: &Path,
+    now: &dyn Fn() -> i64,
+    codex_until: &mut Option<i64>,
+) -> Vec<(Account, u64)> {
+    let Ok(Some(config)) = load_config(&ConfigStore::new(root)) else {
+        return Vec::new();
+    };
+    if config.accounts.is_empty() {
+        return Vec::new();
+    }
     let entries = coordination::load_authorizations(root);
     if entries.is_empty() {
         return Vec::new();
@@ -527,7 +558,9 @@ fn due_accounts(root: &Path, config: &Config, now: &dyn Fn() -> i64) -> Vec<(Acc
         else {
             continue;
         };
-        if entry.generation == 0 {
+        if entry.generation == 0
+            || (account.provider == Provider::Codex && codex_until.is_some_and(|t| t > now_unix))
+        {
             continue;
         }
         if let Some(mut schedule) = coordination::load_schedule(root, account.provider, account.id)
@@ -537,6 +570,15 @@ fn due_accounts(root: &Path, config: &Config, now: &dyn Fn() -> i64) -> Vec<(Acc
                 || (runtime::supports(account.provider) && schedule.generation != entry.generation)
             {
                 continue;
+            }
+            // A one-off query on another alias may extend the service delay.
+            // Avoid polling its file every second. Dispatch rechecks under lock.
+            if account.provider == Provider::Codex {
+                *codex_until = coordination::codex_retry_until(root).filter(|&t| t > now_unix);
+                apply_service_wait(&mut schedule, *codex_until);
+                if !schedule.is_due(now_unix) {
+                    continue;
+                }
             }
         } else if runtime::supports(account.provider) {
             // Missing runtime state requires fresh consent. Avoid a hot retry loop.
@@ -561,14 +603,7 @@ pub fn run_due_accounts<T: Transport + Sync>(
     transport: &T,
     max_concurrency: usize,
 ) -> Vec<TickResult> {
-    let store = ConfigStore::new(root);
-    let Ok(Some(config)) = load_config(&store) else {
-        return Vec::new();
-    };
-    if config.accounts.is_empty() {
-        return Vec::new();
-    }
-    let due = due_accounts(root, &config, now);
+    let due = due_accounts_now(root, now);
     if due.is_empty() {
         return Vec::new();
     }
@@ -601,14 +636,7 @@ pub fn run_due_accounts<T: Transport + Sync>(
 
 /// 读取配置与授权，返回到期账号及派发时的授权代次。无配置或无授权时不创建目录。
 pub fn due_accounts_now(root: &Path, now: &dyn Fn() -> i64) -> Vec<(Account, u64)> {
-    let store = ConfigStore::new(root);
-    let Ok(Some(config)) = load_config(&store) else {
-        return Vec::new();
-    };
-    if config.accounts.is_empty() {
-        return Vec::new();
-    }
-    due_accounts(root, &config, now)
+    due_accounts(root, now, &mut None)
 }
 
 /// 轮转选取到期且不在途的账号，避免账号数超过并发上限时后面的账号长期饥饿。
@@ -902,6 +930,7 @@ impl MonitorService {
                 let mut inflight: HashSet<u64> = HashSet::new();
                 let mut running = std::collections::HashMap::new();
                 let mut cursor: u64 = 0;
+                let mut codex_until = None;
                 let mut next_update = std::time::Instant::now();
                 while !stop.load(Ordering::SeqCst) {
                     // No extra resident worker or wake-up. Check the local opt-in
@@ -921,7 +950,7 @@ impl MonitorService {
                     reap_finished(&mut tasks, &mut running, &mut inflight);
                     if !stop.load(Ordering::SeqCst) && inflight.len() < MAX_CONCURRENT_ACCOUNTS {
                         let now = || crate::quota::now_unix();
-                        let due = due_accounts_now(&root, &now);
+                        let due = due_accounts(&root, &now, &mut codex_until);
                         let limit = MAX_CONCURRENT_ACCOUNTS - inflight.len();
                         let picked = select_round_robin(&due, &inflight, &mut cursor, limit);
                         for (account, generation) in picked {

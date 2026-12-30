@@ -155,6 +155,13 @@ pub fn parse_codex_rate_limits(result: &Value) -> Result<CodexQuotaReport, Quota
     Ok(CodexQuotaReport { windows, credits })
 }
 
+/// Account and user that must own this usage reading. Never serialize or log.
+#[derive(Clone, Copy)]
+pub struct CodexIdentity<'a> {
+    pub account_id: &'a str,
+    pub user_id: &'a str,
+}
+
 // Skip profile fields and unrelated quotas without allocating their JSON trees.
 #[derive(Deserialize)]
 struct UsageReply {
@@ -169,8 +176,7 @@ struct UsageReply {
 /// ChatGPT 用量接口只取订阅窗口及独立积分，忽略服务端的展示文案和资料。
 pub(crate) fn parse_codex_usage(
     input: &str,
-    account_id: &str,
-    user_id: &str,
+    owner: CodexIdentity<'_>,
 ) -> Result<CodexQuotaReport, BalanceError> {
     // Serde also accepts a positional array for a struct. Require a named object.
     if !input.trim_ascii_start().starts_with('{') {
@@ -181,7 +187,10 @@ pub(crate) fn parse_codex_usage(
     if root.error.is_some() || root.success == Some(false) {
         return Err(BalanceError::BusinessFailure { code: None });
     }
-    for (value, expected) in [(root.account_id, account_id), (root.user_id, user_id)] {
+    for (value, expected) in [
+        (root.account_id, owner.account_id),
+        (root.user_id, owner.user_id),
+    ] {
         if value.is_some_and(|id| id.as_str() != Some(expected)) {
             return Err(BalanceError::Unauthorized);
         }
@@ -485,7 +494,11 @@ mod tests {
           },
           "credits":{"balance":"0.00","has_credits":false,"unlimited":false}
         }"#;
-        let report = parse_codex_usage(input, "a", "u").unwrap();
+        let owner = CodexIdentity {
+            account_id: "a",
+            user_id: "u",
+        };
+        let report = parse_codex_usage(input, owner).unwrap();
         assert_eq!(report.windows.len(), 2);
         assert_eq!(report.windows[0].duration_minutes, Some(300));
         assert_eq!(report.windows[0].used_percent, Some(decimal("12.5")));
@@ -497,12 +510,18 @@ mod tests {
         assert!(!format!("{report:?}").contains("never display"));
         for (account, user) in [("a", "other"), ("other", "u")] {
             assert_eq!(
-                parse_codex_usage(input, account, user),
+                parse_codex_usage(
+                    input,
+                    CodexIdentity {
+                        account_id: account,
+                        user_id: user
+                    }
+                ),
                 Err(BalanceError::Unauthorized)
             );
         }
         let single = r#"{"rate_limit":{"primary_window":null,"secondary_window":{"limit_window_seconds":900,"used_percent":100,"reset_at":45}}}"#;
-        let report = parse_codex_usage(single, "a", "u").unwrap();
+        let report = parse_codex_usage(single, owner).unwrap();
         assert_eq!(report.windows[0].duration_minutes, Some(15));
         assert_eq!(report.credits[0].state, CreditsState::Missing);
     }
@@ -525,7 +544,14 @@ mod tests {
             r#"{"rate_limit":{"primary_window":{"used_percent":2,"limit_window_seconds":61,"reset_at":30}}}"#,
             r#"{"rate_limit":{"primary_window":{"used_percent":3,"limit_window_seconds":60,"reset_at":1700000000000}}}"#,
         ] {
-            let err = parse_codex_usage(input, "a", "u").unwrap_err();
+            let err = parse_codex_usage(
+                input,
+                CodexIdentity {
+                    account_id: "a",
+                    user_id: "u",
+                },
+            )
+            .unwrap_err();
             assert!(!format!("{err:?}").contains("not public"));
         }
     }

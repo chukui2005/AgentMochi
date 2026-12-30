@@ -50,7 +50,9 @@ $mochi = ".\target\release\agentmochi.exe"
 
 从 0.0.4 起，只有手动配置 [Claude Code 桥接](quota.md) 后才会产生该服务的样本。停用桥接并等命令退出后，可删除对应 ID 的 JSON 和锁文件。删除后下次查询显示等待数据。Codex 的单次查询不在此目录保存限额或客户端路径。
 
-v0.0.23 起，Codex 和 Copilot 启用监控后会在 `monitor/runtimes/<账号 ID>.bin` 保存由 Windows DPAPI 保护的程序路径、程序摘要和登录指纹。程序按本地账号记录用量历史。停止监控会清理绑定及 Codex 自动快照。历史与限流记录按原规则保留。详见[后台监控](monitor.md)。
+Codex 和 Copilot 启用监控后，`monitor/runtimes/<账号 ID>.bin` 由当前用户的 Windows DPAPI 保护。本机程序方式保存程序路径、程序摘要和登录指纹。[Codex OAuth](monitor.md#codex-oauth) 只保存登录目录指纹和用户、工作区的组合指纹，不保存令牌、原始登录文件或响应。停止监控会清理绑定及 Codex 自动快照。用量历史按本地账号保留。
+
+同一台电脑的同一 Windows 用户下，Codex 各别名和连接方式共用服务端的限流等待时间。`monitor/codex-retry-until` 只记录可以重试的 Unix 秒数。`monitor/codex.lock` 用于协调同时发起的请求。关闭监控不会清除尚未到期的限流等待。
 
 ## 离线试用
 

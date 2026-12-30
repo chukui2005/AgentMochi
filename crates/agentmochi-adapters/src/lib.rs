@@ -27,8 +27,8 @@ pub use parse::{
 };
 pub use quota::{
     CLAUDE_FIVE_HOUR_LIMIT_ID, CLAUDE_FIVE_HOUR_MINUTES, CLAUDE_SEVEN_DAY_LIMIT_ID,
-    CLAUDE_SEVEN_DAY_MINUTES, ClaudeLimits, CodexQuotaReport, CreditsState, QuotaCredits,
-    QuotaParseError, parse_claude_limits, parse_codex_rate_limits,
+    CLAUDE_SEVEN_DAY_MINUTES, ClaudeLimits, CodexIdentity, CodexQuotaReport, CreditsState,
+    QuotaCredits, QuotaParseError, parse_claude_limits, parse_codex_rate_limits,
 };
 pub use rust_decimal::Decimal;
 pub use transport::{HttpTransport, Transport, TransportRequest, TransportResponse};

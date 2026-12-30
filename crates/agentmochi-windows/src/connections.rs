@@ -25,6 +25,9 @@ pub enum RuntimeSource {
 pub struct ApprovedRuntime {
     pub source: RuntimeSource,
     pub generation: u64,
+    /// A previous attempt produced no usable reading. Keep showing recovery
+    /// guidance when the connection page is reopened without running a query.
+    pub retrying: bool,
 }
 
 #[derive(Clone)]

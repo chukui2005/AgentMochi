@@ -88,6 +88,23 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// 串行化监控授权文件的读改写；只在用户执行 monitor 命令时创建目录。
 pub fn lock_monitor(root: &Path) -> io::Result<File> {
+    lock_file(root, "monitor.lock")
+}
+
+/// Serialize Codex requests across aliases. Acquire before the account lock.
+/// Standalone program checks without a monitor directory stay read-only.
+pub(crate) fn lock_codex(root: &Path) -> io::Result<File> {
+    lock_file(root, "codex.lock")
+}
+
+pub(crate) fn lock_codex_if_exists(root: &Path) -> io::Result<Option<File>> {
+    monitor_dir(root)
+        .try_exists()?
+        .then(|| lock_codex(root))
+        .transpose()
+}
+
+fn lock_file(root: &Path, name: &str) -> io::Result<File> {
     let dir = monitor_dir(root);
     fs::create_dir_all(&dir)?;
     let file = OpenOptions::new()
@@ -95,7 +112,7 @@ pub fn lock_monitor(root: &Path) -> io::Result<File> {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join("monitor.lock"))?;
+        .open(dir.join(name))?;
     file.lock()?;
     Ok(file)
 }
@@ -176,6 +193,32 @@ pub fn load_schedule(root: &Path, provider: Provider, account_id: u64) -> Option
         return None;
     }
     Some(file.schedule)
+}
+
+// Aliases use the same local Codex session. Keep the service deadline even
+// when the account that hit the limit is removed or its grant is revoked.
+pub(crate) fn codex_retry_until(root: &Path) -> Option<i64> {
+    let bytes = read_bounded(&monitor_dir(root).join("codex-retry-until"))?;
+    serde_json::from_slice::<i64>(&bytes)
+        .ok()
+        .filter(|&deadline| deadline > 0)
+}
+
+pub(crate) fn codex_limited(root: &Path, now: i64) -> bool {
+    codex_retry_until(root).is_some_and(|until| until > now)
+}
+
+pub(crate) fn save_codex_limit(root: &Path, schedule: &AccountSchedule) -> io::Result<()> {
+    let Some(until) = schedule.next_attempt_unix else {
+        return Ok(());
+    };
+    if codex_retry_until(root).is_some_and(|old| old >= until) {
+        return Ok(());
+    }
+    atomic_write(
+        &monitor_dir(root).join("codex-retry-until"),
+        until.to_string().as_bytes(),
+    )
 }
 
 pub fn save_schedule(

@@ -96,9 +96,17 @@ fn connection_message(state: State, provider: Option<Provider>, en: bool) -> &'s
     if en { eng } else { zh }
 }
 
-fn oauth_note(u: &mut Ui, en: bool, form: &Form, monitoring: bool, changed: bool, conflict: bool) {
+fn oauth_note(
+    u: &mut Ui,
+    en: bool,
+    form: &Form,
+    row: &crate::connections::Entry,
+    changed: bool,
+    conflict: bool,
+) {
     let tr = |zh, eng| if en { eng } else { zh };
     let seconds = form.report.interval;
+    let monitoring = row.monitoring;
     if form.confirm.is_some() || monitoring {
         u.horizontal(|u| {
             u.set_height(ROW);
@@ -110,8 +118,15 @@ fn oauth_note(u: &mut Ui, en: bool, form: &Form, monitoring: bool, changed: bool
     }
     let text = if changed {
         tr("监控已暂停。请核对 Codex 的登录账号和工作区，关闭监控后重新授权。", "Monitoring paused. Check the account and workspace in Codex, then stop monitoring and authorize again.").to_owned()
-    } else if conflict {
-        State::RuntimeConflict.label(en).to_owned()
+    } else if conflict && form.confirm.is_none() {
+        tr(
+            "另一个 Codex 账号正在监控。仍可确认当前登录后查询一次。",
+            "Another Codex account is monitored. You can still verify this sign-in and check once.",
+        )
+        .to_owned()
+    } else if monitoring && row.runtime.as_ref().is_some_and(|r| r.retrying) {
+        tr("上次未读到额度，将自动重试。请在 Codex 中检查登录，或关闭监控后改用本机程序。",
+            "No reading. Retrying automatically. Check your sign-in in Codex or stop monitoring and choose Local app.").to_owned()
     } else if monitoring {
         if en {
             format!(
@@ -447,7 +462,7 @@ impl Form {
         if !a.enabled {
             u.label(tr("账号已停用。", "Account disabled."));
         } else if oauth {
-            oauth_note(u, en, self, row.monitoring, changed, conflict);
+            oauth_note(u, en, self, row, changed, conflict);
         } else if changed {
             u.label(State::RuntimeChanged.label(en));
         } else {
@@ -575,11 +590,7 @@ impl Form {
         } else {
             let mut refresh = false;
             u.horizontal(|u| {
-                let ready = if oauth {
-                    !conflict
-                } else {
-                    !self.path.trim().is_empty()
-                };
+                let ready = oauth || !self.path.trim().is_empty();
                 if row.monitoring {
                     if a.enabled && !changed && primary(u, tr("立即刷新", "Refresh now")).clicked()
                     {
@@ -892,6 +903,7 @@ mod tests {
         ApprovedRuntime {
             source: RuntimeSource::Program(path.to_owned()),
             generation: 42,
+            retrying: false,
         }
     }
     fn runtime(provider: Provider) -> Form {
@@ -1095,6 +1107,7 @@ mod tests {
         e.runtime = Some(ApprovedRuntime {
             source: RuntimeSource::CodexOAuth,
             generation: 9,
+            retrying: false,
         });
         f.choose(Some(1));
         assert!(f.oauth && f.path.is_empty());
@@ -1181,6 +1194,7 @@ mod tests {
                 "oauth-test",
                 "oauth-on",
                 "oauth-waiting",
+                "oauth-reopen",
                 "oauth-changed",
                 "oauth-login",
                 "missing",
@@ -1195,12 +1209,13 @@ mod tests {
                     f.report.detected.clear();
                 }
                 let e = &mut f.report.entries[0];
-                e.monitoring = matches!(phase, "on" | "waiting" | "changed");
+                e.monitoring = matches!(phase, "on" | "waiting" | "reopen" | "changed");
                 e.paused = phase == "changed";
                 e.runtime = if oauth && e.monitoring {
                     Some(ApprovedRuntime {
                         source: RuntimeSource::CodexOAuth,
                         generation: 42,
+                        retrying: matches!(phase, "waiting" | "reopen"),
                     })
                 } else {
                     matches!(phase, "on" | "waiting").then(|| approved(&f.path))

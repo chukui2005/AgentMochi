@@ -636,9 +636,17 @@ pub fn run_codex_quota(
     // A standalone read with no prior scheduling state must not create cache
     // directories. Serialize against existing schedules, or acquire the lock
     // before recording the first 429. No quota or executable path is persisted.
-    let guard = load_schedule().map(|_| lock()).transpose()?;
+    let service =
+        coordination::lock_codex_if_exists(root).map_err(|_| CodexError::ScheduleUnavailable)?;
+    let guard = if service.is_some() && load_schedule().is_some() {
+        Some(lock()?)
+    } else {
+        None
+    };
     check_account()?;
-    if load_schedule().is_some_and(|s| s.manual_rate_limit_wait(now()).is_some()) {
+    if coordination::codex_retry_until(root).is_some_and(|until| until > now())
+        || load_schedule().is_some_and(|s| s.manual_rate_limit_wait(now()).is_some())
+    {
         return Err(CodexError::RateLimited.into());
     }
     let mut connection = factory.connect(&exe).map_err(QuotaError::Codex)?;
@@ -647,8 +655,14 @@ pub fn run_codex_quota(
         Duration::from_secs(CODEX_TOTAL_TIMEOUT_SECONDS),
     );
     if matches!(outcome, Err(CodexError::RateLimited)) {
-        let _guard = if guard.is_none() { Some(lock()?) } else { None };
-        check_account()?;
+        let _service = match service {
+            Some(guard) => guard,
+            None => coordination::lock_codex(root).map_err(|_| CodexError::ScheduleUnavailable)?,
+        };
+        let _guard = match guard {
+            Some(guard) => guard,
+            None => lock()?,
+        };
         let time = now();
         let mut schedule = load_schedule()
             .unwrap_or_else(|| AccountSchedule::new(0, config.refresh_seconds, time));
@@ -661,6 +675,9 @@ pub fn run_codex_quota(
                 },
                 0,
             );
+            coordination::save_codex_limit(root, &schedule)
+                .map_err(|_| CodexError::ScheduleUnavailable)?;
+            check_account()?;
             coordination::save_schedule(root, account.provider, account_id, &schedule)
                 .map_err(|_| CodexError::ScheduleUnavailable)?;
         }
@@ -884,13 +901,20 @@ mod tests {
         let store = ConfigStore::new(root);
         store.init().unwrap();
         store
-            .update(|cfg| cfg.accounts.push(account.clone()))
+            .update(|cfg| {
+                cfg.accounts.push(account.clone());
+                cfg.accounts.push(Account {
+                    id: 5,
+                    alias: "other".into(),
+                    ..account.clone()
+                });
+            })
             .unwrap();
         let factory = Limited(std::cell::Cell::new(0));
-        for _ in 0..2 {
+        for id in [4, 4, 5] {
             let result = run_codex_quota(
                 &store,
-                4,
+                id,
                 exe.to_str().unwrap(),
                 &factory,
                 &|_, _| true,
@@ -902,6 +926,7 @@ mod tests {
             ));
         }
         assert_eq!(factory.0.get(), 1);
+        assert!(coordination::load_schedule(root, Provider::Codex, 5).is_none());
         let schedule = coordination::load_schedule(root, Provider::Codex, 4).unwrap();
         assert!(schedule.manual_rate_limit_wait(1_000).is_some());
         assert!(cache::read_snapshot(root, Provider::Codex, 4).is_none());

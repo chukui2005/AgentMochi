@@ -50,7 +50,7 @@ fn samples(r: &Request<'_>) -> usize {
 fn a_test_only_produces_a_session_and_a_separate_grant_survives_restart() {
     with_login(&|| (200, USAGE), |r, home, clock, fake| {
         let id = r.account.id;
-        let once = r.connect_oauth(true).unwrap();
+        let once = r.connect_oauth(Intent::CheckOnce).unwrap();
         assert_eq!(once.status, "ok");
         assert!(coordination::load_authorizations(r.root).is_empty());
         assert!(coordination::load_schedule(r.root, Provider::Codex, id).is_none());
@@ -64,7 +64,7 @@ fn a_test_only_produces_a_session_and_a_separate_grant_survives_restart() {
                 && !session.contains("user-a")
                 && !session.contains("work-a")
         );
-        r.connect_oauth(false).unwrap();
+        r.connect_oauth(Intent::EnableMonitoring).unwrap();
         let auth = authorization(r);
         assert!(matches!(
             inspect_grant(r.root, &auth),
@@ -81,12 +81,18 @@ fn a_test_only_produces_a_session_and_a_separate_grant_survives_restart() {
             account: &r.config.accounts[1],
             ..*r
         };
-        assert_eq!(other.connect_oauth(false), Err(State::RuntimeConflict));
+        assert_eq!(
+            other.connect_oauth(Intent::EnableMonitoring),
+            Err(State::RuntimeConflict)
+        );
         assert_eq!(
             other.enroll("other.exe", |_, _, _| unreachable!()),
             Err(State::RuntimeConflict)
         );
-        assert_eq!(r.connect_oauth(true), Err(State::RuntimeConflict));
+        assert_eq!(
+            r.connect_oauth(Intent::CheckOnce),
+            Err(State::RuntimeConflict)
+        );
         assert_eq!(fake.calls.get(), 2);
         let store = ConfigStore::new(r.root);
         let config = store.load().unwrap();
@@ -115,7 +121,7 @@ fn a_test_only_produces_a_session_and_a_separate_grant_survives_restart() {
         disable(r.root, r.store, id).unwrap();
         assert!(cache::read_snapshot(r.root, Provider::Codex, id).is_none());
         assert!(!binding_path(r.root, id).exists());
-        r.connect_oauth(false).unwrap();
+        r.connect_oauth(Intent::EnableMonitoring).unwrap();
         assert_eq!(refresh_oauth(r, &auth, true), Err(State::Changed));
         assert_eq!(fake.calls.get(), 5);
     });
@@ -124,17 +130,23 @@ fn a_test_only_produces_a_session_and_a_separate_grant_survives_restart() {
 #[test]
 fn expiration_waits_and_new_identity_pauses_without_writing_another_sample() {
     with_login(&|| (200, USAGE), |r, home, clock, fake| {
-        let first = r.connect_oauth(false).unwrap();
+        let first = r.connect_oauth(Intent::EnableMonitoring).unwrap();
         let auth = authorization(r);
         clock.set(1200);
         login(home, "user-a", "work-a", 1200);
         let waiting = refresh_oauth(r, &auth, false).unwrap();
         assert_eq!(waiting.status, "waiting");
         assert_eq!(waiting.metrics, first.metrics);
+        let reopened = crate::connections::inspect(r.root, r.store)
+            .unwrap()
+            .entries
+            .remove(0);
+        assert!(!reopened.paused && reopened.runtime.unwrap().retrying);
         assert_eq!(fake.calls.get(), 1);
         clock.set(1500);
         login(home, "user-a", "work-a", 3100);
         assert_eq!(refresh_oauth(r, &auth, false).unwrap().status, "ok");
+        assert!(!inspect_grant(r.root, &auth).0.unwrap().retrying);
         login(home, "user-a", "work-b", 3100);
         clock.set(1600);
         let stopped = refresh_oauth(r, &auth, true).unwrap();
@@ -158,16 +170,122 @@ fn expiration_waits_and_new_identity_pauses_without_writing_another_sample() {
 }
 
 #[test]
+fn a_different_alias_can_only_test_and_must_share_the_service_wait() {
+    let status = Cell::new(200);
+    with_login(&|| (status.get(), USAGE), |r, _, clock, fake| {
+        let other = Request {
+            account: &r.config.accounts[1],
+            ..*r
+        };
+        r.connect_oauth(Intent::EnableMonitoring).unwrap();
+        let auth = authorization(r);
+        assert_eq!(
+            other.connect_oauth(Intent::EnableMonitoring),
+            Err(State::RuntimeConflict)
+        );
+        assert_eq!(other.connect_oauth(Intent::CheckOnce).unwrap().status, "ok");
+        assert_eq!(samples(&other), 0);
+        assert_eq!(authorization(r), auth);
+        status.set(429);
+        assert_eq!(other.connect_oauth(Intent::CheckOnce), Err(State::Limited));
+        clock.set(1500);
+        assert!(due_accounts_now(r.root, &|| clock.get()).is_empty());
+        let report = list(r.root, r.store, &|| clock.get()).unwrap();
+        let monitored = report.lines().find(|l| l.contains("monitor=on")).unwrap();
+        assert!(monitored.contains("wait_seconds=400") && monitored.contains("next_attempt=1900"));
+        let mut until = None;
+        assert!(due_accounts(r.root, &|| 1500, &mut until).is_empty());
+        assert_eq!(until, Some(1900));
+        assert!(due_accounts(r.root, &|| 1899, &mut until).is_empty());
+        assert_eq!(due_accounts(r.root, &|| 1900, &mut until).len(), 1);
+        assert_eq!(refresh_oauth(r, &auth, true), Err(State::Limited));
+        disable(r.root, r.store, r.account.id).unwrap();
+        assert_eq!(
+            r.connect_oauth(Intent::EnableMonitoring),
+            Err(State::Limited)
+        );
+        assert_eq!(
+            r.enroll("not-a-real-program", |_, _, _| unreachable!()),
+            Err(State::Limited)
+        );
+        status.set(200);
+        assert_eq!(fake.calls.get(), 3);
+        clock.set(1900);
+        assert_eq!(
+            r.connect_oauth(Intent::EnableMonitoring).unwrap().status,
+            "ok"
+        );
+        assert_eq!(fake.calls.get(), 4);
+    });
+}
+
+#[test]
+fn first_test_limit_cannot_be_bypassed_with_a_second_alias() {
+    with_login(&|| (429, USAGE), |r, _, _, fake| {
+        let other = Request {
+            account: &r.config.accounts[1],
+            ..*r
+        };
+        assert_eq!(r.connect_oauth(Intent::CheckOnce), Err(State::Limited));
+        assert_eq!(other.connect_oauth(Intent::CheckOnce), Err(State::Limited));
+        assert_eq!(
+            other.connect_oauth(Intent::EnableMonitoring),
+            Err(State::Limited)
+        );
+        assert_eq!(fake.calls.get(), 1);
+    });
+}
+
+#[test]
+fn switching_workspace_on_a_failed_request_pauses_and_preserves_any_cooldown() {
+    for code in [429, 503] {
+        with_login(&|| (200, USAGE), |r, home, clock, _| {
+            let first = r.connect_oauth(Intent::EnableMonitoring).unwrap();
+            let auth = authorization(r);
+            let switch = || {
+                login(home, "user-a", "work-b", 6000);
+                (code, USAGE)
+            };
+            let fake = Fake::new(&switch);
+            let changed = Request {
+                oauth: codex_oauth::Reader {
+                    transport: &fake,
+                    ..r.oauth
+                },
+                ..*r
+            };
+            clock.set(1200);
+            let stale = refresh_oauth(&changed, &auth, false).unwrap();
+            assert_eq!(stale.status, "needs_auth");
+            assert_eq!(stale.metrics, first.metrics);
+            assert!(inspect_grant(r.root, &auth).1);
+            assert_eq!(samples(r), 1);
+            login(home, "user-a", "work-a", 6000);
+            assert_eq!(refresh_oauth(r, &auth, true), Err(State::RuntimeChanged));
+            disable(r.root, r.store, r.account.id).unwrap();
+            if code == 429 {
+                assert_eq!(r.connect_oauth(Intent::CheckOnce), Err(State::Limited));
+                clock.set(2100);
+            }
+            assert_eq!(r.connect_oauth(Intent::CheckOnce).unwrap().status, "ok");
+        })
+    }
+}
+
+#[test]
 fn retry_after_is_shared_across_test_background_manual_and_reauthorization() {
     let status = Cell::new(429);
     with_login(&|| (status.get(), USAGE), |r, _, clock, fake| {
-        assert_eq!(r.connect_oauth(true), Err(State::Limited));
+        assert_eq!(r.connect_oauth(Intent::CheckOnce), Err(State::Limited));
         clock.set(1899);
-        assert_eq!(r.connect_oauth(false), Err(State::Limited));
+        assert_eq!(
+            r.connect_oauth(Intent::EnableMonitoring),
+            Err(State::Limited)
+        );
         assert_eq!(fake.calls.get(), 1);
         clock.set(1900);
         status.set(200);
-        r.connect_oauth(false).unwrap();
+        r.connect_oauth(Intent::EnableMonitoring).unwrap();
         let auth = authorization(r);
         clock.set(2100);
         status.set(429);
@@ -178,12 +296,15 @@ fn retry_after_is_shared_across_test_background_manual_and_reauthorization() {
         assert_eq!(refresh_oauth(r, &auth, true), Err(State::Limited));
         assert_eq!(refresh_oauth(r, &auth, false), Err(State::Changed));
         disable(r.root, r.store, r.account.id).unwrap();
-        assert_eq!(r.connect_oauth(false), Err(State::Limited));
-        assert_eq!(r.connect_oauth(true), Err(State::Limited));
+        assert_eq!(
+            r.connect_oauth(Intent::EnableMonitoring),
+            Err(State::Limited)
+        );
+        assert_eq!(r.connect_oauth(Intent::CheckOnce), Err(State::Limited));
         assert_eq!(fake.calls.get(), 3);
         clock.set(3000);
         status.set(200);
-        r.connect_oauth(false).unwrap();
+        r.connect_oauth(Intent::EnableMonitoring).unwrap();
         assert_eq!(fake.calls.get(), 4);
     });
 }
@@ -204,8 +325,11 @@ fn oauth_timeout_keeps_the_last_success_and_allows_a_retry() {
             },
             ..*r
         };
-        assert_eq!(offline.connect_oauth(true), Err(State::Timeout));
-        let first = r.connect_oauth(false).unwrap();
+        assert_eq!(
+            offline.connect_oauth(Intent::CheckOnce),
+            Err(State::Timeout)
+        );
+        let first = r.connect_oauth(Intent::EnableMonitoring).unwrap();
         let auth = authorization(r);
         clock.set(1200);
         let stale = refresh_oauth(&offline, &auth, false).unwrap();
@@ -245,7 +369,7 @@ fn service_errors_do_not_look_like_zero_usage_or_discard_the_old_reading() {
                 }
             },
             |r, _, clock, fake| {
-                let first = r.connect_oauth(false).unwrap();
+                let first = r.connect_oauth(Intent::EnableMonitoring).unwrap();
                 let auth = authorization(r);
                 clock.set(1200);
                 fail.set(true);
@@ -283,7 +407,10 @@ fn changes_to_config_before_the_first_read_commits_cancel_enrollment() {
             },
             ..*r
         };
-        assert_eq!(request.connect_oauth(false), Err(State::Changed));
+        assert_eq!(
+            request.connect_oauth(Intent::EnableMonitoring),
+            Err(State::Changed)
+        );
         assert!(coordination::load_authorizations(r.root).is_empty());
         assert!(!binding_path(r.root, r.account.id).exists());
         assert!(!r.root.join("history.sqlite3").exists());
@@ -291,9 +418,41 @@ fn changes_to_config_before_the_first_read_commits_cancel_enrollment() {
 }
 
 #[test]
+fn a_revoked_request_can_only_leave_the_shared_service_deadline() {
+    with_login(&|| (200, USAGE), |r, _, clock, _| {
+        r.connect_oauth(Intent::EnableMonitoring).unwrap();
+        let auth = authorization(r);
+        let revoke = || {
+            disable(r.root, r.store, r.account.id).unwrap();
+            (429, USAGE)
+        };
+        let fake = Fake::new(&revoke);
+        let revoked = Request {
+            oauth: codex_oauth::Reader {
+                transport: &fake,
+                ..r.oauth
+            },
+            ..*r
+        };
+        clock.set(1200);
+        assert_eq!(refresh_oauth(&revoked, &auth, true), Err(State::Changed));
+        assert!(coordination::load_authorizations(r.root).is_empty());
+        assert!(cache::read_snapshot(r.root, Provider::Codex, r.account.id).is_none());
+        assert_eq!(samples(r), 1);
+        let other = Request {
+            account: &r.config.accounts[1],
+            ..*r
+        };
+        assert_eq!(other.connect_oauth(Intent::CheckOnce), Err(State::Limited));
+        clock.set(2100);
+        assert_eq!(other.connect_oauth(Intent::CheckOnce).unwrap().status, "ok");
+    });
+}
+
+#[test]
 fn revocation_in_flight_wins_and_other_providers_cannot_query_oauth() {
     with_login(&|| (200, USAGE), |r, _, clock, _| {
-        r.connect_oauth(false).unwrap();
+        r.connect_oauth(Intent::EnableMonitoring).unwrap();
         let auth = authorization(r);
         let revoke = || {
             disable(r.root, r.store, r.account.id).unwrap();
@@ -316,7 +475,10 @@ fn revocation_in_flight_wins_and_other_providers_cannot_query_oauth() {
         assert_eq!(samples(r), 1);
     });
     fixture(Provider::GithubCopilot, |r, _, _| {
-        assert_eq!(r.connect_oauth(false), Err(State::Unsupported));
-        assert_eq!(r.connect_oauth(true), Err(State::Unsupported));
+        assert_eq!(
+            r.connect_oauth(Intent::EnableMonitoring),
+            Err(State::Unsupported)
+        );
+        assert_eq!(r.connect_oauth(Intent::CheckOnce), Err(State::Unsupported));
     });
 }

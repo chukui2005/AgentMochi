@@ -147,6 +147,36 @@ fn invalid_authority_or_unidentifiable_login_never_reaches_the_service() {
 }
 
 #[test]
+fn position_arrays_cannot_supply_file_login_or_claims() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let fake = Fake::new(&|| (200, USAGE));
+    let reader = Reader {
+        transport: &fake,
+        home: &|| Some(home.into()),
+    };
+    login(home, "user-a", "work-a", 3000);
+    let path = home.join("auth.json");
+    let file: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let tokens = &file["tokens"];
+    let top = serde_json::json!([null, null, tokens]);
+    let nested = serde_json::json!({"tokens":[tokens["access_token"], "work-a"]});
+    let mut inputs = vec![top, nested];
+    for claims in [
+        serde_json::json!([3000,null,"user-a",{"chatgpt_account_id":"work-a"}]),
+        serde_json::json!({"exp":3000,"https://api.openai.com/auth":["work-a","user-a",null,null]}),
+    ] {
+        let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+        inputs.push(serde_json::json!({"tokens":{"access_token":format!("fiction.{payload}.ACCESS_MARKER")}}));
+    }
+    for input in inputs {
+        fs::write(&path, input.to_string()).unwrap();
+        assert_eq!(reader.read(None, &|| 1000).err(), Some(Error::InvalidLogin));
+    }
+    assert_eq!(fake.calls.get(), 0);
+}
+
+#[test]
 fn unusable_files_fail_before_transport_and_do_not_leak_contents() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
