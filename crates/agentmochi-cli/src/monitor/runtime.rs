@@ -378,6 +378,17 @@ pub(super) fn poll(
 }
 
 impl Request<'_> {
+    // Settings can expose a temporary config.json before the last write commits.
+    // Wait for the writer and recheck, then release it before the provider call.
+    fn preflight(&self, generation: Option<u64>) -> Result<(), State> {
+        let _config = self.store.writer().map_err(|_| State::Failed)?;
+        match generation {
+            Some(generation) if !self.active(generation) => Err(State::Changed),
+            Some(_) => Ok(()),
+            None => self.available().map(|_| ()),
+        }
+    }
+
     // Acquire after the external read, in the same order as account removal.
     // The monitor lock alone does not serialize a rename or preference import.
     fn commit_locks(&self) -> Result<(File, ConfigWriter<'_>), State> {
@@ -419,7 +430,7 @@ impl Request<'_> {
             return Err(State::Unsupported);
         }
         let _account_lock = cache::lock_account(root, provider, id).map_err(|_| State::Failed)?;
-        self.available()?;
+        self.preflight(None)?;
         let start = (self.now)();
         let mut schedule = coordination::load_schedule(root, provider, id)
             .unwrap_or_else(|| AccountSchedule::new(0, self.config.refresh_seconds, start));
@@ -545,9 +556,7 @@ impl Request<'_> {
             .and_then(|binding| binding.verify(provider, registered));
         let attempt = match verified {
             Ok(program) => {
-                if !self.active(generation) {
-                    return Err(State::Changed);
-                }
+                self.preflight(Some(generation))?;
                 let binding = program.binding;
                 let (result, identity) =
                     read(Path::new(&binding.path), self, Some(binding.identity));
