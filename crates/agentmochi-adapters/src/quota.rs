@@ -163,13 +163,15 @@ pub struct CodexIdentity<'a> {
 }
 
 // Skip profile fields and unrelated quotas without allocating their JSON trees.
+// Check the owner before interpreting success or quota fields. A field type
+// change must not hide an explicit account or workspace mismatch.
 #[derive(Deserialize)]
 struct UsageReply {
     error: Option<serde::de::IgnoredAny>,
-    success: Option<bool>,
+    success: Option<Value>,
     account_id: Option<Value>,
     user_id: Option<Value>,
-    rate_limit: Option<Map<String, Value>>,
+    rate_limit: Option<Value>,
     credits: Option<Value>,
 }
 
@@ -192,11 +194,15 @@ pub(crate) fn parse_codex_usage(
             return Err(BalanceError::IdentityMismatch);
         }
     }
-    if root.error.is_some() || root.success == Some(false) {
+    if root.success.as_ref().is_some_and(|v| !v.is_boolean()) {
+        return Err(BalanceError::MalformedResponse);
+    }
+    if root.error.is_some() || root.success == Some(Value::Bool(false)) {
         return Err(BalanceError::BusinessFailure { code: None });
     }
     let mut windows = Vec::new();
     if let Some(limits) = root.rate_limit {
+        let limits = limits.as_object().ok_or(BalanceError::MalformedResponse)?;
         for field in ["primary_window", "secondary_window"] {
             let Some(window) = limits.get(field).filter(|v| !v.is_null()) else {
                 continue;
@@ -484,6 +490,11 @@ mod tests {
         assert_eq!(limits.windows[1].remaining_percent(), Some(decimal("12")));
     }
 
+    const CODEX_OWNER: CodexIdentity<'static> = CodexIdentity {
+        account_id: "a",
+        user_id: "u",
+    };
+
     #[test]
     fn codex_oauth_maps_real_window_lengths_and_separate_credits() {
         let input = r#"{
@@ -494,11 +505,7 @@ mod tests {
           },
           "credits":{"balance":"0.00","has_credits":false,"unlimited":false}
         }"#;
-        let owner = CodexIdentity {
-            account_id: "a",
-            user_id: "u",
-        };
-        let report = parse_codex_usage(input, owner).unwrap();
+        let report = parse_codex_usage(input, CODEX_OWNER).unwrap();
         assert_eq!(report.windows.len(), 2);
         assert_eq!(report.windows[0].duration_minutes, Some(300));
         assert_eq!(report.windows[0].used_percent, Some(decimal("12.5")));
@@ -521,9 +528,23 @@ mod tests {
             );
         }
         let single = r#"{"rate_limit":{"primary_window":null,"secondary_window":{"limit_window_seconds":900,"used_percent":100,"reset_at":45}}}"#;
-        let report = parse_codex_usage(single, owner).unwrap();
+        let report = parse_codex_usage(single, CODEX_OWNER).unwrap();
         assert_eq!(report.windows[0].duration_minutes, Some(15));
         assert_eq!(report.credits[0].state, CreditsState::Missing);
+    }
+
+    #[test]
+    fn codex_oauth_owner_mismatch_takes_priority_over_bad_usage_fields() {
+        for input in [
+            r#"{"success":false,"account_id":"other"}"#,
+            r#"{"success":"error","user_id":"other"}"#,
+            r#"{"account_id":"other","rate_limit":"bad","credits":{"balance":42}}"#,
+        ] {
+            assert_eq!(
+                parse_codex_usage(input, CODEX_OWNER),
+                Err(BalanceError::IdentityMismatch)
+            );
+        }
     }
 
     #[test]
@@ -544,14 +565,7 @@ mod tests {
             r#"{"rate_limit":{"primary_window":{"used_percent":2,"limit_window_seconds":61,"reset_at":30}}}"#,
             r#"{"rate_limit":{"primary_window":{"used_percent":3,"limit_window_seconds":60,"reset_at":1700000000000}}}"#,
         ] {
-            let err = parse_codex_usage(
-                input,
-                CodexIdentity {
-                    account_id: "a",
-                    user_id: "u",
-                },
-            )
-            .unwrap_err();
+            let err = parse_codex_usage(input, CODEX_OWNER).unwrap_err();
             assert!(!format!("{err:?}").contains("not public"));
         }
     }
