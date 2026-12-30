@@ -1,6 +1,6 @@
 use super::onboarding::access_note;
 use super::*;
-use crate::connections::{Connector, Job, Report, State};
+use crate::connections::{ApprovedRuntime, Connector, Job, Report, State};
 use agentmochi_core::model::Account;
 use agentmochi_ui::egui::Key;
 use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
@@ -15,6 +15,24 @@ enum Consent {
 enum Destination {
     Account(u64),
     Provider(Provider),
+}
+
+fn program_path(ui: &mut Ui, path: &str) {
+    let font = agentmochi_ui::egui::TextStyle::Body.resolve(ui.style());
+    let line = ui
+        .painter()
+        .layout_no_wrap(path.into(), font, ui.visuals().text_color());
+    // Prefer a directory boundary over a space in "Program Files" or a lone ".exe".
+    if line.size().x > ui.available_width()
+        && let Some((at, _)) = path
+            .match_indices(['\\', '/'])
+            .min_by_key(|(i, _)| i.abs_diff(path.len() / 2))
+    {
+        let (dir, file) = path.split_at(at + 1);
+        ui.add(Label::new(format!("{dir}\n{file}")).wrap());
+    } else {
+        ui.add(Label::new(line));
+    }
 }
 
 fn connection_message(state: State, provider: Option<Provider>, en: bool) -> &'static str {
@@ -41,6 +59,10 @@ fn connection_message(state: State, provider: Option<Provider>, en: bool) -> &'s
         (Some(Provider::GithubCopilot), State::NoReading) => (
             "请检查 Copilot 套餐和运行时版本。",
             "Check the Copilot plan and runtime version.",
+        ),
+        (Some(Provider::Codex | Provider::GithubCopilot), State::Waiting) => (
+            "程序暂不可用，监控会自动重试。",
+            "Program unavailable. Monitoring will retry automatically.",
         ),
         (Some(Provider::ClaudeCode), State::Expired | State::Waiting) => (
             "请检查 Claude Code 状态栏配置，等待新样本。",
@@ -190,7 +212,7 @@ impl Form {
             .and_then(|r| {
                 // Never replace an approved path with a newly detected executable.
                 if r.monitoring {
-                    return r.runtime_path.clone();
+                    return r.runtime.as_ref().map(|runtime| runtime.path.clone());
                 }
                 self.report
                     .detected
@@ -237,7 +259,7 @@ impl Form {
                         let p = row.account.provider;
                         match self.report.state {
                             State::Success if row.account.enabled => sprites.connected(p),
-                            State::Enabled if row.runtime_path.is_some() => sprites.connected(p),
+                            State::Enabled if row.runtime.is_some() => sprites.connected(p),
                             State::Ready | State::Enabled => {}
                             _ => sprites.invalidate(p),
                         }
@@ -251,6 +273,16 @@ impl Form {
             }
         }
     }
+    fn refreshable_runtime(&self, index: usize) -> Option<&ApprovedRuntime> {
+        let row = self.report.entries.get(index)?;
+        if !row.monitoring || self.report.state == State::RuntimeChanged {
+            return None;
+        }
+        row.runtime
+            .as_ref()
+            .filter(|r| r.generation != 0 && !r.path.trim().is_empty())
+    }
+
     fn confirmed_job(&self, index: usize) -> Option<Job> {
         let row = self.report.entries.get(index)?;
         let account = &row.account;
@@ -258,12 +290,12 @@ impl Form {
             return None;
         }
         if row.monitoring {
-            // Refresh only the approved binding, never the editable test path.
-            if self.confirm.is_some() || self.report.state == State::RuntimeChanged {
+            // A Store update changes the executable, but not the grant.
+            if self.confirm.is_some() {
                 return None;
             }
-            let path = row.runtime_path.as_ref().filter(|p| !p.trim().is_empty())?;
-            return Some(Job::RefreshRuntime(account.clone(), path.clone()));
+            let grant = self.refreshable_runtime(index)?;
+            return Some(Job::RefreshRuntime(account.clone(), grant.generation));
         }
         let path = self.path.trim();
         if path.is_empty() {
@@ -300,12 +332,8 @@ impl Form {
             "copilot-runtime.exe"
         };
         let seconds = self.report.interval;
-        let changed = row.monitoring
-            && (row
-                .runtime_path
-                .as_ref()
-                .is_none_or(|p| p.trim().is_empty())
-                || self.report.state == State::RuntimeChanged);
+        let runtime = self.refreshable_runtime(index);
+        let changed = row.monitoring && runtime.is_none();
         let conflict =
             !row.monitoring
                 && self.report.entries.iter().any(|e| {
@@ -327,10 +355,10 @@ impl Form {
                 )
             };
             u.label(RichText::new(name).color(SUB));
-            if row.monitoring {
-                u.add(Label::new(row.runtime_path.as_deref().unwrap_or_default()).wrap());
+            if let Some(grant) = runtime {
+                program_path(u, &grant.path);
             } else if self.confirm.is_some() {
-                u.add(Label::new(self.path.trim()).wrap());
+                program_path(u, self.path.trim());
             } else {
                 u.horizontal(|u| {
                     let width = (u.available_width() - 114.).max(80.);
@@ -387,13 +415,21 @@ impl Form {
                     )
                 }
             } else if self.confirm == Some(Consent::Monitor) {
+                let updates = if codex {
+                    tr(
+                        "Microsoft Store 版升级通过核验后，监控会自动继续。",
+                        " Monitoring continues after verified Microsoft Store updates.",
+                    )
+                } else {
+                    ""
+                };
                 if en {
                     format!(
-                        "Check now, then run {exe} every {seconds}s for this sign-in. Save the path, account binding and usage history on this PC. Stop before switching sign-ins, then authorize again."
+                        "Check now and run {exe} every {seconds}s. This PC stores the path, account link and usage history. Stop before switching accounts.{updates}"
                     )
                 } else {
                     format!(
-                        "立即核对登录和额度，之后每 {seconds} 秒运行 {exe} 查询。本机保存程序路径、账号绑定和用量历史。切换登录前请关闭监控，再重新授权。"
+                        "现在查询额度，之后每 {seconds} 秒运行 {exe} 刷新。本机保存路径、账号绑定和用量历史。切换账号前请关闭监控。{updates}"
                     )
                 }
             } else if en {
@@ -727,6 +763,12 @@ impl Form {
 mod tests {
     use super::*;
     use crate::connections::Entry;
+    fn approved(path: &str) -> ApprovedRuntime {
+        ApprovedRuntime {
+            path: path.to_owned(),
+            generation: 42,
+        }
+    }
     fn runtime(provider: Provider) -> Form {
         let mut form = Form::default();
         form.report.interval = 180;
@@ -747,7 +789,7 @@ mod tests {
             bridge: None,
             monitoring: false,
             paused: false,
-            runtime_path: None,
+            runtime: None,
         });
         form.choose(Some(1));
         form
@@ -840,7 +882,7 @@ mod tests {
         assert_eq!(f.path, manual);
         assert!(f.confirmed_job(0).is_none());
         f.report.entries[0].monitoring = true;
-        f.report.entries[0].runtime_path = Some(r"C:\Approved\codex.exe".into());
+        f.report.entries[0].runtime = Some(approved(r"C:\Approved\codex.exe"));
         f.select_after_inspection();
         assert_eq!(f.path, r"C:\Approved\codex.exe");
     }
@@ -881,13 +923,13 @@ mod tests {
         ] {
             let mut f = runtime(provider);
             f.report.entries[0].monitoring = true;
-            f.report.entries[0].runtime_path = Some(explicit.to_owned());
+            f.report.entries[0].runtime = Some(approved(explicit));
             f.choose(Some(1));
             assert_eq!(f.path, explicit);
             f.path = f.report.detected[0].1.clone();
             assert!(f.confirm.is_none());
             assert!(
-                matches!(f.confirmed_job(0), Some(Job::RefreshRuntime(a, p)) if a.id == 1 && a.provider == provider && p == explicit)
+                matches!(f.confirmed_job(0), Some(Job::RefreshRuntime(a, 42)) if a.id == 1 && a.provider == provider)
             );
             f.confirm = Some(Consent::Test);
             assert!(f.confirmed_job(0).is_none());
@@ -901,7 +943,7 @@ mod tests {
             f.report.entries[0].monitoring = false;
             assert!(f.confirmed_job(0).is_none());
             f.report.entries[0].monitoring = true;
-            f.report.entries[0].runtime_path = None;
+            f.report.entries[0].runtime = None;
             f.choose(Some(1));
             assert!(f.path.is_empty());
             assert!(f.confirmed_job(0).is_none());
@@ -910,24 +952,37 @@ mod tests {
 
     #[test]
     fn runtime_monitoring_screens() {
-        for (service, en) in [(Provider::Codex, false), (Provider::GithubCopilot, true)] {
+        for (service, en, name) in [
+            (Provider::Codex, false, "zh"),
+            (Provider::Codex, true, "codex-en"),
+            (Provider::GithubCopilot, true, "en"),
+        ] {
             let mut draft = Draft::new(
                 SettingsForm::from_parts(&Settings::default(), &Preferences::default(), 180),
                 "",
             );
             draft.page = 5;
             draft.connections = runtime(service);
+            if service == Provider::Codex {
+                draft.connections.report.detected[0].1 =
+                    r"C:\Program Files\WindowsApps\OpenAI.Codex_1.10.0.0_x64__2p2nqsd0c76g0\app\resources\codex.exe".into();
+            }
             draft.form.language = if en { Language::EnUs } else { Language::ZhCn };
             let mut surface = agentmochi_ui::surface::Surface::default();
-            for stage in ["off", "monitor", "test", "on", "changed", "missing"] {
+            for stage in [
+                "off", "monitor", "test", "on", "waiting", "changed", "missing",
+            ] {
                 let f = &mut draft.connections;
                 if stage == "missing" {
                     f.report.detected.clear();
                 }
                 let e = &mut f.report.entries[0];
-                e.monitoring = matches!(stage, "on" | "changed");
-                e.runtime_path = (stage == "on").then(|| f.path.clone());
+                e.monitoring = matches!(stage, "on" | "waiting" | "changed");
+                e.runtime = matches!(stage, "on" | "waiting").then(|| approved(&f.path));
                 f.choose(Some(1));
+                if stage == "waiting" {
+                    f.report.state = State::Waiting;
+                }
                 f.confirm = match stage {
                     "monitor" => Some(Consent::Monitor),
                     "test" => Some(Consent::Test),
@@ -939,8 +994,7 @@ mod tests {
                         assert!(draft.draw(u).is_none());
                     });
                 }
-                let lang = if en { "en" } else { "zh" };
-                save_settings_frame(&surface, &format!("runtime-{lang}-{stage}"), 824, 574);
+                save_settings_frame(&surface, &format!("runtime-{name}-{stage}"), 824, 574);
             }
         }
     }
@@ -1043,7 +1097,7 @@ mod tests {
                     .then(|| "https://api.deepseek.com/user/balance".into()),
                 monitoring: false,
                 paused: false,
-                runtime_path: None,
+                runtime: None,
                 bridge: (p == Provider::ClaudeCode).then(|| "{}".into()),
             });
         }

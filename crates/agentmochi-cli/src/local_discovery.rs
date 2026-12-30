@@ -1,6 +1,7 @@
 //! Bounded local suggestions for Settings. Discovery never launches a binary,
 //! reads a profile or replaces a path the user authorized.
-use super::{Path, PathBuf, Provider, env, local_path};
+use super::{Path, PathBuf, Provider, env};
+use crate::local_program;
 
 const AGENTS: [(Provider, &str); 3] = [
     (Provider::Codex, "codex.exe"),
@@ -11,7 +12,11 @@ const AGENTS: [(Provider, &str); 3] = [
 pub(super) fn inspect() -> Vec<(Provider, String)> {
     let local = env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let programs = env::var_os("ProgramFiles").map(PathBuf::from);
-    let desktop = desktop_dirs(registered_packages(), local.as_deref(), programs.as_deref());
+    let desktop = desktop_dirs(
+        crate::codex_package::registered().ok(),
+        local.as_deref(),
+        programs.as_deref(),
+    );
     let prefixes = [
         env::var_os("npm_config_prefix").map(PathBuf::from),
         env::var_os("APPDATA").map(|p| PathBuf::from(p).join("npm")),
@@ -24,63 +29,15 @@ pub(super) fn inspect() -> Vec<(Provider, String)> {
     )
 }
 
-// Ask Windows for this user's Codex package only. Its version and install
-// drive may change, and listing WindowsApps is usually not permitted.
-#[cfg(windows)]
-fn registered_packages() -> Vec<PathBuf> {
-    use windows_sys::Win32::{
-        Foundation::ERROR_SUCCESS,
-        Storage::Packaging::Appx::{GetPackagePathByFullName, GetPackagesByPackageFamily},
-    };
-    let family = windows_sys::core::w!("OpenAI.Codex_2p2nqsd0c76g0");
-    let mut names = [std::ptr::null_mut(); 16];
-    let mut buffer = [0u16; 4096];
-    let mut count = names.len() as u32;
-    let mut size = buffer.len() as u32;
-    // SAFETY: the name and character arrays have the capacities passed in
-    // count and size. Insufficient space or a missing package falls back to PATH.
-    let status = unsafe {
-        GetPackagesByPackageFamily(
-            family,
-            &mut count,
-            names.as_mut_ptr(),
-            &mut size,
-            buffer.as_mut_ptr(),
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Vec::new();
-    }
-    let mut path = [0u16; 4096];
-    let mut roots = Vec::new();
-    for name in names.into_iter().take(count as usize) {
-        let mut n = path.len() as u32;
-        // SAFETY: name points into the live package-name buffer. On success
-        // n includes the NUL at the end of the returned path.
-        let status = unsafe { GetPackagePathByFullName(name, &mut n, path.as_mut_ptr()) };
-        if status == ERROR_SUCCESS
-            && n > 1
-            && let Ok(dir) = String::from_utf16(&path[..n as usize - 1])
-        {
-            roots.push(PathBuf::from(dir));
-        }
-    }
-    roots
-}
-
-#[cfg(not(windows))]
-fn registered_packages() -> Vec<PathBuf> {
-    Vec::new()
-}
-
 fn desktop_dirs(
-    packages: Vec<PathBuf>,
+    package: Option<PathBuf>,
     local: Option<&Path>,
     programs: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let mut dirs: Vec<_> = packages
+    let mut dirs: Vec<_> = package
+        .as_deref()
         .into_iter()
-        .map(|p| p.join("app").join("resources"))
+        .map(crate::codex_package::resources)
         .collect();
     if let Some(root) = local {
         dirs.push(root.join("Programs").join("Codex").join("resources"));
@@ -116,35 +73,8 @@ fn npm_dirs(prefix: PathBuf) -> impl Iterator<Item = PathBuf> {
     })
 }
 
-// Do not follow junctions to network locations or suggest Windows App
-// Execution Alias placeholders instead of the native app-server binary.
-fn regular(path: &Path) -> Option<std::fs::Metadata> {
-    let meta = path.symlink_metadata().ok()?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return None;
-        }
-    }
-    (!meta.is_symlink()).then_some(meta)
-}
-
-fn local_directory(dir: &Path) -> bool {
-    if !local_path(dir) || dir.components().count() > 64 {
-        return false;
-    }
-    let mut part = PathBuf::new();
-    for component in dir.components() {
-        part.push(component);
-        if matches!(component, std::path::Component::Normal(_))
-            && !regular(&part).is_some_and(|m| m.is_dir())
-        {
-            return false;
-        }
-    }
-    true
+fn searchable(dir: &Path) -> bool {
+    dir.components().count() <= 64 && local_program::directory(dir).is_ok()
 }
 
 fn codex_launcher(dir: &Path) -> bool {
@@ -163,8 +93,7 @@ fn candidate(dir: &Path, file_name: &str) -> Option<String> {
         return None;
     }
     let file = dir.join(file_name);
-    let meta = regular(&file)?;
-    if !meta.is_file() || meta.len() == 0 {
+    if local_program::regular_file(&file).ok()?.len() == 0 {
         return None;
     }
     file.to_str().map(str::to_owned)
@@ -177,16 +106,14 @@ pub(super) fn discover(
 ) -> Vec<(Provider, String)> {
     let mut found = Vec::new();
     let codex = |dir: PathBuf| {
-        if local_directory(&dir) {
-            candidate(&dir, "codex.exe")
-        } else {
-            None
-        }
+        searchable(&dir)
+            .then(|| candidate(&dir, "codex.exe"))
+            .flatten()
     };
     if let Some(raw) = desktop.take(24).find_map(codex) {
         found.push((Provider::Codex, raw));
     }
-    for dir in paths.take(192).filter(|p| local_directory(p)) {
+    for dir in paths.take(192).filter(|p| searchable(p)) {
         for (provider, name) in AGENTS {
             if found.iter().any(|(p, _)| *p == provider) {
                 continue;
@@ -230,7 +157,7 @@ mod tests {
         assert!(discover([root, app.clone()].into_iter(), empty(), empty()).is_empty());
         let expected = fixture(&app.join("resources"));
         fixture(tmp.path());
-        let desktop = desktop_dirs(vec![package], None, None);
+        let desktop = desktop_dirs(Some(package), None, None);
         assert_eq!(
             discover(
                 std::iter::once(tmp.path().to_owned()),
@@ -276,8 +203,8 @@ mod tests {
         fs::write(dir.join("codex.exe"), []).unwrap();
         assert!(discover(std::iter::once(dir.clone()), empty(), empty()).is_empty());
         fixture(&dir);
-        assert!(!local_directory(&dir.join("a/..")));
-        assert!(!local_directory(Path::new(r"\\server\share")));
+        assert!(!searchable(&dir.join("a/..")));
+        assert!(!searchable(Path::new(r"\\server\share")));
         let paths = std::iter::repeat_n(PathBuf::from("."), 192).chain(std::iter::once(dir));
         assert!(discover(paths, empty(), empty()).is_empty());
     }

@@ -26,6 +26,8 @@ python -B packaging/build_release.py --folder $folder --binary $binary --makensi
 
 示例中先将可信 v0.0.31 便携 ZIP 解压到 `target/qa/v0.0.31`。发行目录使用空目录。普通 `cargo build --release` 仍可用于开发。发行脚本读取 [Cargo 构建消息](https://doc.rust-lang.org/cargo/reference/external-tools.html#build-script-output)的 `out_dir`，复制本次 CLI 生成的图标到发行二进制旁，并核对 [Windows 版本资源](https://learn.microsoft.com/windows/win32/menurc/versioninfo-resource)中的预发布标记。发行构建脚本对 `x86_64-pc-windows-msvc` 显式启用 `+crt-static`，构建之后与打包之前均检查架构、应用清单、直接和延迟导入。检查只针对 Rust 主程序。`check_windows_compat.py` 仅用 Python 标准库，遇到未识别的 DLL 应先核实来源。预检不能证明所有系统 API 或运行时加载均可用。
 
+查询 Microsoft Store 安装信息用到 Windows 自带的 `combase.dll`。在 Windows 11 x64 上核对了客户端的导入表和 `windows-core` 的绑定，直接导入的是 [CoIncrementMTAUsage](https://learn.microsoft.com/windows/win32/api/combaseapi/nf-combaseapi-coincrementmtausage)。安装包不附带该 DLL。
+
 v0.0.22 起，公开包采用默认图标。打包前检查九张图标及 `--icon-license` 输出，拒绝 text-marks 纯文字版。不要把用户配置、密钥、授权记录、自定义皮肤或未核准资产放进发布目录。
 
 ## 隔离验收

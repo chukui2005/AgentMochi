@@ -2,7 +2,12 @@
 //! The settings confirmation owns enrollment. Neither PATH discovery nor
 //! a successful one-off test authorizes a later background process.
 use super::*;
-use crate::runtime_reading::{Identity, Reading};
+use crate::{
+    codex_package,
+    local_program::{VerificationError, local_path},
+    runtime_reading::{Identity, Reading, failed},
+};
+use agentmochi_core::config::ConfigWriter;
 use agentmochi_windows::connections::State;
 use ring::digest;
 use serde::{Deserialize, Serialize};
@@ -87,48 +92,84 @@ pub(super) fn forget(root: &Path, id: u64) -> io::Result<()> {
     cache::clear_codex_snapshot(root, id)
 }
 
-// Windows can report a short path for TEMP and installed programs. Expanding
-// 8.3 names is lexical: it does not follow a junction like canonicalize does.
-// Keep the final comparison so redirection cannot change the approved target.
+// Expand just the short prefix, as the previous version directory may be gone.
+// GetLongPathNameW doesn't follow a junction like canonicalize does.
+#[cfg(windows)]
+fn expand_short_path(path: &str) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+    if !path.contains('~') {
+        return None;
+    }
+    let path = Path::new(path);
+    let prefix = path.ancestors().find(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.contains('~'))
+    })?;
+    let source: Vec<_> = prefix.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: source is NUL-terminated, the first call queries the buffer
+    // length in UTF-16 units, and the second call receives that capacity.
+    let size = unsafe { GetLongPathNameW(source.as_ptr(), std::ptr::null_mut(), 0) };
+    if !(1..=32768).contains(&size) {
+        return None;
+    }
+    let mut long = vec![0u16; size as usize];
+    let count = unsafe { GetLongPathNameW(source.as_ptr(), long.as_mut_ptr(), size) };
+    if !(1..size).contains(&count) {
+        return None;
+    }
+    let mut expanded = PathBuf::from(String::from_utf16(&long[..count as usize]).ok()?);
+    let suffix = path.strip_prefix(prefix).ok()?;
+    if !suffix.as_os_str().is_empty() {
+        expanded.push(suffix);
+    }
+    Some(expanded)
+}
+
+#[cfg(not(windows))]
+fn expand_short_path(_: &str) -> Option<PathBuf> {
+    None
+}
+
 fn same_local_path(raw: &str, resolved: &str) -> bool {
     let native = raw.replace('/', "\\");
-    if native.eq_ignore_ascii_case(resolved) {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
-        let source: Vec<u16> = native.encode_utf16().chain([0]).collect();
-        // SAFETY: source is NUL-terminated, the first call queries the buffer
-        // length in UTF-16 units, and the second call receives that capacity.
-        let size = unsafe { GetLongPathNameW(source.as_ptr(), std::ptr::null_mut(), 0) };
-        if !(1..=32768).contains(&size) {
-            return false;
-        }
-        let mut long = vec![0u16; size as usize];
-        let count = unsafe { GetLongPathNameW(source.as_ptr(), long.as_mut_ptr(), size) };
-        count > 0
-            && count < size
-            && String::from_utf16(&long[..count as usize])
-                .is_ok_and(|expanded| expanded.eq_ignore_ascii_case(resolved))
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    native.eq_ignore_ascii_case(resolved)
+        || expand_short_path(&native).is_some_and(|p| {
+            p.as_os_str()
+                .eq_ignore_ascii_case(std::ffi::OsStr::new(resolved))
+        })
+}
+
+struct PinnedExecutable {
+    handle: File,
+    resolved: String,
+    digest: [u8; 32],
+    size: u64,
 }
 
 // Pin the bytes the user approved, not a command name or a search path.
 // Hold a read-only sharing handle through the process launch and query.
-fn inspect_executable(provider: Provider, raw: &str) -> Option<(File, [u8; 32])> {
-    if !crate::connections::local_path(Path::new(raw)) || raw.trim() != raw {
-        return None;
+fn inspect_executable(provider: Provider, raw: &str) -> io::Result<PinnedExecutable> {
+    let invalid = io::ErrorKind::InvalidInput;
+    if !local_path(Path::new(raw)) || raw.trim() != raw {
+        return Err(invalid.into());
     }
     let path = match provider {
-        Provider::Codex => crate::codex::validate_codex_exe(raw).ok()?,
-        Provider::GithubCopilot => crate::copilot::validate_runtime_path(raw).ok()?,
-        _ => return None,
+        Provider::Codex => crate::codex::validate_codex_exe(raw).map_err(|_| invalid)?,
+        Provider::GithubCopilot => {
+            crate::copilot::validate_runtime_path(raw).map_err(|_| invalid)?
+        }
+        _ => return Err(invalid.into()),
     };
+    pin_executable(&path)
+}
+
+// Store candidates already went through registered package and regular-file
+// checks. Open directly so a deployment race preserves the original I/O error.
+fn pin_executable(path: &Path) -> io::Result<PinnedExecutable> {
+    let invalid = io::ErrorKind::InvalidInput;
+    let raw = path.to_str().ok_or(invalid)?;
     let mut options = File::options();
     options.read(true);
     #[cfg(windows)]
@@ -136,26 +177,108 @@ fn inspect_executable(provider: Provider, raw: &str) -> Option<(File, [u8; 32])>
         use std::os::windows::fs::OpenOptionsExt;
         options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
     }
-    let mut file = options.open(&path).ok()?;
-    let resolved = path.canonicalize().ok()?;
-    let resolved = resolved.to_str()?;
-    let local = resolved.strip_prefix(r"\\?\").unwrap_or(resolved);
-    if !crate::connections::local_path(Path::new(local))
-        || !same_local_path(raw, local)
-        || !file.metadata().ok()?.is_file()
-    {
-        return None;
+    let mut file = options.open(path)?;
+    let mut local = path
+        .canonicalize()?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| invalid)?;
+    const VERBATIM: &str = r"\\?\";
+    if local.starts_with(VERBATIM) {
+        local.replace_range(..VERBATIM.len(), "");
+    }
+    let metadata = file.metadata()?;
+    if !local_path(Path::new(&local)) || !same_local_path(raw, &local) || !metadata.is_file() {
+        return Err(invalid.into());
     }
     let mut hash = digest::Context::new(&digest::SHA256);
     let mut block = vec![0u8; 128 * 1024];
     loop {
-        let count = file.read(&mut block).ok()?;
+        let count = file.read(&mut block)?;
         if count == 0 {
             break;
         }
         hash.update(&block[..count]);
     }
-    Some((file, hash.finish().as_ref().try_into().ok()?))
+    Ok(PinnedExecutable {
+        handle: file,
+        resolved: local,
+        digest: hash.finish().as_ref().try_into().map_err(|_| invalid)?,
+        size: metadata.len(),
+    })
+}
+
+struct VerifiedProgram {
+    // Deny writes and deletion while the runtime is in use.
+    _handle: File,
+    binding: Binding,
+    renew_binding: bool,
+}
+
+enum PendingRead {
+    Waiting,
+    Complete(QueryResult),
+    Rebind {
+        result: QueryResult,
+        sealed: Vec<u8>,
+    },
+}
+
+impl Binding {
+    fn new(provider: Provider, path: &str, pinned: PinnedExecutable, identity: Identity) -> Self {
+        // A short alias can disappear with its versioned package directory.
+        let store_alias = provider == Provider::Codex
+            && path.contains('~')
+            && codex_package::is_store_layout(&pinned.resolved);
+        Self {
+            path: if store_alias {
+                pinned.resolved
+            } else {
+                path.into()
+            },
+            executable: pinned.digest,
+            identity,
+        }
+    }
+
+    fn verify(
+        mut self,
+        provider: Provider,
+        registered: impl FnOnce() -> Result<PathBuf, VerificationError>,
+    ) -> Result<VerifiedProgram, VerificationError> {
+        let expanded = expand_short_path(&self.path);
+        let approved = expanded
+            .as_deref()
+            .and_then(Path::to_str)
+            .unwrap_or(&self.path);
+        let package = match provider {
+            Provider::Codex => codex_package::resolve(Path::new(approved), registered)?,
+            _ => None,
+        };
+        let store_alias = package.is_some() && expanded.is_some();
+        let (pinned, upgraded) = match package {
+            Some(program) => (pin_executable(&program.path)?, program.upgraded),
+            None => (inspect_executable(provider, approved)?, false),
+        };
+        if upgraded {
+            if pinned.size == 0 {
+                return Err(VerificationError::Unavailable);
+            }
+            self.executable = pinned.digest;
+        } else if pinned.digest != self.executable {
+            return Err(VerificationError::Untrusted);
+        }
+        // Preserve the verified long name before an upgrade removes a legacy
+        // 8.3 alias. Same-version refreshes still require the original digest.
+        let renew_binding = upgraded || (store_alias && self.path != pinned.resolved);
+        // Launch the exact file we pinned.
+        self.path = pinned.resolved;
+        Ok(VerifiedProgram {
+            _handle: pinned.handle,
+            binding: self,
+            renew_binding,
+        })
+    }
 }
 
 struct Request<'a> {
@@ -207,16 +330,14 @@ pub(crate) fn refresh_now(
     store: &ConfigStore,
     config: &Config,
     account: &Account,
-    path: &str,
+    generation: u64,
     now: &dyn Fn() -> i64,
 ) -> Result<QueryResult, State> {
-    let auth = coordination::load_authorizations(root)
-        .into_iter()
-        .find(|a| a.account_id == account.id && a.provider == account.provider)
-        .ok_or(State::Changed)?;
-    if approved_path(root, &auth).as_deref() != Some(path) {
-        return Err(State::RuntimeChanged);
+    if generation == 0 || !supports(account.provider) {
+        return Err(State::Changed);
     }
+    // The path may have advanced while Settings was open. Re-read the protected
+    // binding under the account lock, never follow a new grant for the same id.
     Request {
         root,
         store,
@@ -224,7 +345,7 @@ pub(crate) fn refresh_now(
         account,
         now,
     }
-    .refresh(auth.generation, true, query)
+    .refresh(generation, true, query)
 }
 
 pub(super) fn poll(
@@ -257,6 +378,25 @@ pub(super) fn poll(
 }
 
 impl Request<'_> {
+    // Settings can expose a temporary config.json before the last write commits.
+    // Wait for the writer before choosing a program, not while holding it open.
+    fn preflight(&self, generation: Option<u64>) -> Result<(), State> {
+        let _config = self.store.writer().map_err(|_| State::Failed)?;
+        match generation {
+            Some(generation) if !self.active(generation) => Err(State::Changed),
+            Some(_) => Ok(()),
+            None => self.available().map(|_| ()),
+        }
+    }
+
+    // Acquire after the external read, in the same order as account removal.
+    // The monitor lock alone does not serialize a rename or preference import.
+    fn commit_locks(&self) -> Result<(File, ConfigWriter<'_>), State> {
+        let monitor = coordination::lock_monitor(self.root).map_err(|_| State::Failed)?;
+        let config = self.store.writer().map_err(|_| State::Failed)?;
+        Ok((monitor, config))
+    }
+
     fn active(&self, generation: u64) -> bool {
         config_matches(self.store, self.config)
             && coordination::generation_for(self.root, self.account.provider, self.account.id)
@@ -290,18 +430,20 @@ impl Request<'_> {
             return Err(State::Unsupported);
         }
         let _account_lock = cache::lock_account(root, provider, id).map_err(|_| State::Failed)?;
-        self.available()?;
+        self.preflight(None)?;
         let start = (self.now)();
         let mut schedule = coordination::load_schedule(root, provider, id)
             .unwrap_or_else(|| AccountSchedule::new(0, self.config.refresh_seconds, start));
         if schedule.manual_rate_limit_wait(start).is_some() {
             return Err(State::Limited);
         }
-        let (_handle, executable) = inspect_executable(provider, path).ok_or(State::InvalidPath)?;
+        let pinned = inspect_executable(provider, path).map_err(|_| State::InvalidPath)?;
+        if pinned.size == 0 {
+            return Err(State::InvalidPath);
+        }
         let (result, identity) = read(Path::new(path), self, None);
         let time = (self.now)();
-        // Never hold the global authorization lock over an external call.
-        let _lock = coordination::lock_monitor(root).map_err(|_| State::Failed)?;
+        let (_monitor, config_guard) = self.commit_locks()?;
         let mut entries = self.available()?;
         if result.status != "ok" {
             return Err(match result.status.as_str() {
@@ -324,11 +466,7 @@ impl Request<'_> {
                 _ => State::Failed,
             });
         }
-        let binding = Binding {
-            path: path.into(),
-            executable,
-            identity: identity.ok_or(State::Auth)?,
-        };
+        let binding = Binding::new(provider, path, pinned, identity.ok_or(State::Auth)?);
         let generation = coordination::now_ns().max(schedule.generation.saturating_add(1));
         let auth = Authorization {
             provider,
@@ -362,6 +500,7 @@ impl Request<'_> {
             }
             return commit;
         }
+        drop(config_guard);
         coordination::remove_marker(root, provider, id);
         records::record_success(
             root,
@@ -380,6 +519,16 @@ impl Request<'_> {
         manual: bool,
         read: impl FnOnce(&Path, &Self, Option<Identity>) -> Reading,
     ) -> Result<QueryResult, State> {
+        self.refresh_with_registry(generation, manual, codex_package::registered, read)
+    }
+
+    fn refresh_with_registry(
+        &self,
+        generation: u64,
+        manual: bool,
+        registered: impl FnOnce() -> Result<PathBuf, VerificationError>,
+        read: impl FnOnce(&Path, &Self, Option<Identity>) -> Reading,
+    ) -> Result<QueryResult, State> {
         let (root, provider, id) = (self.root, self.account.provider, self.account.id);
         let _account_lock = cache::lock_account(root, provider, id).map_err(|_| State::Failed)?;
         let mut schedule = coordination::load_schedule(root, provider, id).ok_or(State::Changed)?;
@@ -391,39 +540,63 @@ impl Request<'_> {
         if manual && schedule.manual_rate_limit_wait(start).is_some() {
             return Err(State::Limited);
         }
-        if schedule.generation != generation
-            || (!manual && !schedule.is_due(start))
-            || !self.active(generation)
-        {
+        if schedule.generation != generation || (!manual && !schedule.is_due(start)) {
             return Err(State::Changed);
         }
+        self.preflight(Some(generation))?;
         let auth = Authorization {
             provider,
             account_id: id,
             generation,
         };
-        let verified = load(root, &auth).and_then(|binding| {
-            let (handle, fingerprint) = inspect_executable(provider, &binding.path)?;
-            (fingerprint == binding.executable).then_some((handle, binding))
-        });
-        let mut result = if let Some((_handle, binding)) = verified {
-            if !self.active(generation) {
-                return Err(State::Changed);
+        let verified = load(root, &auth)
+            .ok_or(VerificationError::Untrusted)
+            .and_then(|binding| binding.verify(provider, registered));
+        let attempt = match verified {
+            Ok(program) => {
+                if !self.active(generation) {
+                    return Err(State::Changed);
+                }
+                let binding = program.binding;
+                let (result, identity) =
+                    read(Path::new(&binding.path), self, Some(binding.identity));
+                match result.status.as_str() {
+                    "ok" if identity != Some(binding.identity) => {
+                        PendingRead::Complete(failed("identity_changed").0)
+                    }
+                    "ok" if program.renew_binding => {
+                        let sealed = seal(&auth, &binding).ok_or(State::Failed)?;
+                        PendingRead::Rebind { result, sealed }
+                    }
+                    _ => PendingRead::Complete(result),
+                }
             }
-            let (result, identity) = read(Path::new(&binding.path), self, Some(binding.identity));
-            if result.status == "ok" && identity != Some(binding.identity) {
-                failure_result(root, self.account, "identity_changed")
-            } else {
-                result
-            }
-        } else {
-            failure_result(root, self.account, "needs_auth")
+            Err(VerificationError::Unavailable) => PendingRead::Waiting,
+            Err(VerificationError::Untrusted) => PendingRead::Complete(failed("needs_auth").0),
         };
-        let _lock = coordination::lock_monitor(root).map_err(|_| State::Failed)?;
+        let time = (self.now)();
+        let (_monitor, config_guard) = self.commit_locks()?;
         if !self.active(generation) {
             return Err(State::Changed);
         }
-        let time = (self.now)();
+        let retry_later = |mut schedule: AccountSchedule| {
+            schedule.record_retry_later(time);
+            coordination::save_schedule(root, provider, id, &schedule)
+                .map_err(|_| State::Failed)?;
+            Ok(failure_result(root, self.account, "waiting"))
+        };
+        let mut result = match attempt {
+            PendingRead::Waiting => return retry_later(schedule),
+            PendingRead::Complete(result) => result,
+            PendingRead::Rebind { result, sealed } => {
+                // Persist the trusted version floor before publishing a successful
+                // refresh. If the binding is locked, keep the last known reading.
+                if coordination::atomic_write(&binding_path(root, id), &sealed).is_err() {
+                    return retry_later(schedule);
+                }
+                result
+            }
+        };
         let outcome = match result.status.as_str() {
             "ok" => AttemptOutcome::Success,
             "identity_changed" | "needs_auth" | "unsupported" => AttemptOutcome::AuthFailure,
@@ -446,6 +619,7 @@ impl Request<'_> {
         }
         schedule.record(time, outcome, jitter_for(id, time));
         self.save(&schedule, &result, time)?;
+        drop(config_guard);
         if outcome == AttemptOutcome::Success {
             records::record_success(
                 root,

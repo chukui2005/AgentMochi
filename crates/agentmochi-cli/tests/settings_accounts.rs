@@ -712,6 +712,55 @@ fn disabling_account_revokes_monitor_and_discards_late_response() {
 }
 
 #[test]
+fn settings_rollback_keeps_temporary_config_out_of_monitor_commits() {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let store = init_store(root, vec![account(1, Provider::Codex, "Work", true)]);
+    let before = store.load().unwrap();
+    let mut form = SettingsForm::from_parts(&Settings::default(), &Preferences::default(), 300);
+    form.privacy = true;
+    assert_ne!(before.refresh_seconds, form.refresh_seconds);
+
+    // Stop the form after config.json was written, before settings.json can commit.
+    let settings = SettingsStore::new(root);
+    let hold = settings.writer().unwrap();
+    let dir = root.to_owned();
+    let save = thread::spawn(move || apply_settings_form(&dir, &form, 1000));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while store.load().unwrap().refresh_seconds != 300 {
+        assert!(
+            Instant::now() < deadline,
+            "settings write did not reach the settings lock"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    // The monitor takes this same writer lock for its final config check.
+    let probe = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(root.join("config.lock"))
+        .unwrap();
+    let guarded = matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock));
+    drop(probe);
+    // Force the last write to fail, then confirm the old config is visible again.
+    fs::create_dir(root.join("privacy.json")).unwrap();
+    drop(hold);
+    assert!(matches!(
+        save.join().unwrap(),
+        Err(settings::SettingsCommandError::Io)
+    ));
+    assert_eq!(store.load().unwrap(), before);
+    assert!(
+        guarded,
+        "monitor could have committed against temporary settings"
+    );
+}
+
+#[test]
 fn settings_form_rejects_inverted_thresholds_without_changing_files() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("AgentMochi");

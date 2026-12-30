@@ -27,7 +27,8 @@ copilot-sdk = { version = "2.0.16-preview.5", default-features = false, features
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_Foundation"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
+windows = { version = "0.62.2", features = ["ApplicationModel", "Management_Deployment", "Win32_System_WinRT"] }
 
 [dev-dependencies]
 png = "0.18"

@@ -7,7 +7,7 @@ use agentmochi_core::{
     credentials::AuthorizedCredential,
     model::{Account, Provider},
 };
-use agentmochi_windows::connections::{Connector, Entry, Job, Report, State};
+use agentmochi_windows::connections::{ApprovedRuntime, Connector, Entry, Job, Report, State};
 use std::{
     env,
     path::{Path, PathBuf},
@@ -16,37 +16,7 @@ use std::{
 
 #[path = "local_discovery.rs"]
 mod local_discovery;
-
-#[cfg(windows)]
-pub(crate) fn local_path(path: &Path) -> bool {
-    use std::{
-        os::windows::ffi::OsStrExt,
-        path::{Component, Prefix},
-    };
-    let mut components = path.components();
-    if !path.is_absolute()
-        || !matches!(components.next(), Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)))
-        || components.any(|c| c == Component::ParentDir)
-    {
-        return false;
-    }
-    let Some(root) = path.ancestors().last() else {
-        return false;
-    };
-    let root: Vec<_> = root.as_os_str().encode_wide().chain([0]).collect();
-    // Fixed or removable only. Ignore mapped drives and UNC paths.
-    matches!(
-        unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) },
-        2 | 3
-    )
-}
-#[cfg(not(windows))]
-pub(crate) fn local_path(path: &Path) -> bool {
-    path.is_absolute()
-        && !path
-            .components()
-            .any(|c| c == std::path::Component::ParentDir)
-}
+use crate::local_program::local_path;
 
 fn bridge(exe: &Path, id: u64) -> Option<String> {
     let path = exe.to_str()?.replace('\\', "/");
@@ -97,7 +67,7 @@ pub fn save_key(
     Ok(())
 }
 
-fn inspect(root: &Path, store: &ConfigStore) -> Result<Report, State> {
+pub(crate) fn inspect(root: &Path, store: &ConfigStore) -> Result<Report, State> {
     let config = refresh::load_config(store)
         .map_err(|_| State::Failed)?
         .unwrap_or_default();
@@ -117,9 +87,14 @@ fn inspect(root: &Path, store: &ConfigStore) -> Result<Report, State> {
         } else {
             None
         };
-        let runtime_path = binding.and_then(|a| monitor::runtime::approved_path(root, a));
+        let runtime = binding.and_then(|auth| {
+            Some(ApprovedRuntime {
+                path: monitor::runtime::approved_path(root, auth)?,
+                generation: auth.generation,
+            })
+        });
         report.entries.push(Entry {
-            runtime_path,
+            runtime,
             account,
             monitoring: binding.is_some(),
             paused: provider.uses_api_key() && binding.is_some_and(|a| paused(root, a)),
@@ -304,9 +279,10 @@ fn run(root: &Path, job: Job) -> Result<Report, State> {
             monitor::runtime::enable(root, &store, &config, account, path.trim(), &now_unix)?;
             State::Enabled
         }
-        Job::RefreshRuntime(_, ref path) => {
-            let result =
-                monitor::runtime::refresh_now(root, &store, &config, account, path, &now_unix)?;
+        Job::RefreshRuntime(_, generation) => {
+            let result = monitor::runtime::refresh_now(
+                root, &store, &config, account, generation, &now_unix,
+            )?;
             if result.status == "needs_auth" {
                 State::RuntimeChanged
             } else {

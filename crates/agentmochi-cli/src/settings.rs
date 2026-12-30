@@ -765,6 +765,9 @@ pub fn apply_settings_form(
     }
     let settings_store = SettingsStore::new(root);
     let config_store = ConfigStore::new(root);
+    // As in apply_import, keep the config writer through the whole transaction.
+    // A monitor commit must never use settings that are about to roll back.
+    let config_writer = config_store.writer()?;
     let current_settings = load_settings_strict(root)?;
     let current_prefs = load_preferences(root);
     let current_config = load_config_or_none(&config_store)?;
@@ -787,15 +790,14 @@ pub fn apply_settings_form(
         crate::summary::read_indicator(root).map_err(|_| SettingsCommandError::Io)?,
     ];
     let result = (|| -> Result<Settings, SettingsCommandError> {
+        let needs_init = current_config.is_none();
         let mut config = current_config.unwrap_or_default();
         config.refresh_seconds = form.refresh_seconds;
         config.validate()?;
-        if config_path.exists() {
-            config_store.update(|c| c.refresh_seconds = form.refresh_seconds)?;
-        } else {
-            config_store.init()?;
-            config_store.update(|c| c.refresh_seconds = form.refresh_seconds)?;
+        if needs_init {
+            config_writer.init()?;
         }
+        config_writer.update(|c| c.refresh_seconds = form.refresh_seconds)?;
         settings_store
             .save(&next_settings)
             .map_err(|_| SettingsCommandError::Io)?;
@@ -805,7 +807,6 @@ pub fn apply_settings_form(
                 .set_privacy(next_settings.privacy)
                 .map_err(|_| SettingsCommandError::Io)?;
         }
-        let _ = cleanup_history(root, now_unix);
         Ok(next_settings.clone())
     })();
     if result.is_err() {
@@ -828,7 +829,10 @@ pub fn apply_settings_form(
                 "写入失败且回滚不完整，请检查本地配置与备份",
             ));
         }
+        return result;
     }
+    drop(config_writer);
+    let _ = cleanup_history(root, now_unix);
     result
 }
 
