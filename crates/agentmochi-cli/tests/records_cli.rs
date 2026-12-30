@@ -370,6 +370,10 @@ fn claude_history_dedups_by_sample_time_and_never_writes_stale_as_success() {
     let mut input = sample4.as_bytes();
     assert!(bridge_sample(&root, &store, 4, &mut input, base));
     let mock = Mock::new([]);
+    let future = refresh(&root, &store, &mock, 2, base - 1);
+    assert!(future.report.accounts[0].stale);
+    assert_eq!(future.report.accounts[0].status, "expired");
+    assert!(!root.join("history.sqlite3").exists());
     let stale = refresh(&root, &store, &mock, 2, base + 1_000);
     let stale_json = stale.report.to_json().unwrap();
     assert!(stale_json.contains("\"stale\": true"));

@@ -9,7 +9,7 @@ use agentmochi_adapters::{
 };
 use agentmochi_core::{
     config::ConfigStore,
-    model::{Provider, QuotaWindow},
+    model::{Account, Provider, QuotaWindow},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -146,10 +146,20 @@ fn bridge_inner(
 
 /// 读取并按白名单校验样本；损坏、越界或不属于该账号的文件视为没有样本。
 pub fn load_claude_sample(root: &Path, account_id: u64) -> Option<ClaudeSample> {
-    let mut file = File::open(sample_path(root, account_id)).ok()?;
-    let bytes = read_bounded(&mut file, MAX_SAMPLE_BYTES)?;
-    let sample: ClaudeSample = serde_json::from_slice(&bytes).ok()?;
-    sanitize_sample(sample, account_id)
+    read_sample(root, account_id).ok().flatten()
+}
+
+// 区分未收到样本与无效样本，避免读完再检查路径时遇到桥接文件替换。
+fn read_sample(root: &Path, account_id: u64) -> io::Result<Option<ClaudeSample>> {
+    let mut file = match File::open(sample_path(root, account_id)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        file => file?,
+    };
+    let sample = read_bounded(&mut file, MAX_SAMPLE_BYTES)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .and_then(|s| sanitize_sample(s, account_id))
+        .ok_or(io::ErrorKind::InvalidData)?;
+    Ok(Some(sample))
 }
 
 fn sanitize_sample(sample: ClaudeSample, account_id: u64) -> Option<ClaudeSample> {
@@ -241,6 +251,13 @@ fn merge_event(
     })
 }
 
+/// 读取中可能发生时钟回拨或恢复，两端都要达到采样时刻。
+pub(crate) fn future_sample(output: &QuotaOutput, started: i64, completed: i64) -> bool {
+    output
+        .observed_at_unix
+        .is_some_and(|observed| observed > started.min(completed))
+}
+
 /// 只重读最近样本；不更新时间戳、不写文件、不发起推理或请求。
 pub fn read_claude_quota(
     root: &Path,
@@ -260,8 +277,35 @@ pub fn read_claude_quota(
     if account.provider != Provider::ClaudeCode {
         return Err(QuotaError::UnsupportedProvider);
     }
-    let sample = load_claude_sample(root, account_id);
-    let refresh_seconds = config.refresh_seconds;
+    Ok(quota_for_sample(
+        account,
+        config.refresh_seconds,
+        now_unix,
+        load_claude_sample(root, account_id),
+    ))
+}
+
+/// 后台调用方已复核账号与授权。缺失样本等待，损坏样本按读取失败处理。
+pub(crate) fn monitor_quota(
+    root: &Path,
+    account: &Account,
+    refresh_seconds: u32,
+    now_unix: i64,
+) -> io::Result<QuotaOutput> {
+    Ok(quota_for_sample(
+        account,
+        refresh_seconds,
+        now_unix,
+        read_sample(root, account.id)?,
+    ))
+}
+
+fn quota_for_sample(
+    account: &Account,
+    refresh_seconds: u32,
+    now_unix: i64,
+    sample: Option<ClaudeSample>,
+) -> QuotaOutput {
     let mut details = Vec::new();
     for (limit_id, duration) in [
         (CLAUDE_FIVE_HOUR_LIMIT_ID, CLAUDE_FIVE_HOUR_MINUTES),
@@ -290,7 +334,7 @@ pub fn read_claude_quota(
         None => ("waiting", false, None, None),
         Some(sample) => {
             let observed = sample.observed_at_unix;
-            let expires = observed.saturating_add(crate::cache::freshness_seconds(refresh_seconds));
+            let expires = crate::cache::fresh_until(observed, refresh_seconds);
             let stale_cycle = crate::cache::is_stale(observed, refresh_seconds, now_unix);
             let reset_passed = details
                 .iter()
@@ -304,7 +348,7 @@ pub fn read_claude_quota(
             )
         }
     };
-    Ok(QuotaOutput::new(
+    QuotaOutput::new(
         Provider::ClaudeCode,
         account.id,
         &account.alias,
@@ -316,5 +360,5 @@ pub fn read_claude_quota(
         expires_at_unix,
         details,
         Vec::new(),
-    ))
+    )
 }

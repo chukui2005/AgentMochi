@@ -404,9 +404,20 @@ fn future_observations_are_stale_in_status_and_summary_until_the_clock_catches_u
             &Default::default(),
         );
         assert_eq!(summary.cells.len(), 2);
-        for cell in summary.cells {
-            assert_eq!(cell.text.ends_with('?'), stale);
-        }
+        let mut texts = summary
+            .cells
+            .iter()
+            .map(|cell| cell.text.as_str())
+            .collect::<Vec<_>>();
+        texts.sort_unstable();
+        assert_eq!(
+            texts,
+            if stale {
+                ["78%?", "¥25?"]
+            } else {
+                ["78%", "¥25"]
+            }
+        );
     }
 }
 

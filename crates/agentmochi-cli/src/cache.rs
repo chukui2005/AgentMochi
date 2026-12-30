@@ -385,8 +385,11 @@ pub(crate) fn freshness_seconds(refresh_seconds: u32) -> i64 {
     i64::from(refresh_seconds) * 2
 }
 
-/// 仅在采样时刻至两个刷新周期后（含边界）视为新鲜；时钟回拨不应让未来样本保持新鲜。
+pub(crate) fn fresh_until(observed: i64, refresh_seconds: u32) -> i64 {
+    observed.saturating_add(freshness_seconds(refresh_seconds))
+}
+
+/// 只在采样时刻至两个刷新周期后（含边界）视为新鲜。
 pub fn is_stale(last_success_unix: i64, refresh_seconds: u32, now_unix: i64) -> bool {
-    !(last_success_unix..=last_success_unix.saturating_add(freshness_seconds(refresh_seconds)))
-        .contains(&now_unix)
+    !(last_success_unix..=fresh_until(last_success_unix, refresh_seconds)).contains(&now_unix)
 }

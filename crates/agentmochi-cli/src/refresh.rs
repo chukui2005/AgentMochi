@@ -366,14 +366,17 @@ fn refresh_claude(
     now: &dyn Fn() -> i64,
 ) -> (AccountReport, bool) {
     let auth_before = coordination::generation_for(root, account.provider, account.id);
-    match read_claude_quota(root, store, account.id, now()) {
-        Ok(output) => {
+    let started = now();
+    match read_claude_quota(root, store, account.id, started) {
+        Ok(mut output) => {
             let metrics = quota_metrics(&output.details);
             let recorded = now();
-            let config_ok = matches!(store.load(), Ok(current) if current == *config);
-            let auth_ok =
-                coordination::generation_for(root, account.provider, account.id) == auth_before;
-            if config_ok && auth_ok {
+            if crate::claude::future_sample(&output, started, recorded) {
+                output.status = "expired";
+                output.stale = true;
+            } else if matches!(store.load(), Ok(current) if current == *config)
+                && coordination::generation_for(root, account.provider, account.id) == auth_before
+            {
                 if output.status == "ok"
                     && !output.stale
                     && let Some(observed) = output.observed_at_unix

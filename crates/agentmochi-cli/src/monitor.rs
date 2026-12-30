@@ -35,7 +35,7 @@ use std::{
 
 use crate::{
     cache::{self, Snapshot, SnapshotStatus, WriteOutcome, provider_segment},
-    claude::read_claude_quota,
+    claude,
     coordination::{self, Authorization, QueryResult},
     query::{
         KeyQueryContext, QueryAuthorization, check_panel_settings, failure_result, jitter_for,
@@ -431,21 +431,13 @@ fn run_claude_background(
     generation: u64,
     now: &dyn Fn() -> i64,
 ) -> QueryResult {
-    let output = match read_claude_quota(root, store, account.id, now()) {
+    let started = now();
+    let output = match claude::monitor_quota(root, account, config.refresh_seconds, started) {
         Ok(output) => output,
         Err(_) => return claude_failure(root, store, config, account, generation, now()),
     };
     let completed_now = now();
-    if output.observed_at_unix.is_none() || output.details.is_empty() {
-        let sample_exists = root
-            .join("quota")
-            .join("claude")
-            .join(format!("{}.json", account.id))
-            .exists();
-        if sample_exists {
-            // 损坏或无效样本按失败退避，避免每秒重试。
-            return claude_failure(root, store, config, account, generation, completed_now);
-        }
+    if output.observed_at_unix.is_none() || claude::future_sample(&output, started, completed_now) {
         if let Ok(_guard) = coordination::lock_monitor(root)
             && coordination::generation_for(root, account.provider, account.id) == Some(generation)
             && config_matches(store, config)
