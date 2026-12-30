@@ -98,6 +98,7 @@ fn asset_errors_do_not_restart_discovery_or_hide_verification_problems() {
         (Issue::Network, FALLBACK_FAILED),
         (Issue::NotFound, FALLBACK_FAILED),
         (Issue::RateLimited(None), LIMIT),
+        (Issue::RateLimited(Some(321)), Issue::RateLimited(Some(321))),
         (
             Issue::RateLimited(Some(9000)),
             Issue::RateLimited(Some(9000)),

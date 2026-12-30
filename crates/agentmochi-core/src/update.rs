@@ -51,11 +51,20 @@ pub enum Issue {
     #[error("Update cancelled")]
     Cancelled,
 }
+fn latest_retry_deadline(now: i64) -> i64 {
+    now.saturating_add(crate::scheduler::MAX_RATE_LIMIT_SECONDS)
+}
+
+/// Only a positive, bounded server delay may defer an update request.
+pub fn valid_retry_deadline(at: i64, now: i64) -> bool {
+    at > now && at <= latest_retry_deadline(now)
+}
+
 impl Issue {
     pub fn retry_at(self, now: i64) -> Option<i64> {
         match self {
             Self::RateLimited(at) | Self::FallbackUnavailable(at) => {
-                at.filter(|t| *t <= now.saturating_add(crate::scheduler::MAX_RATE_LIMIT_SECONDS))
+                at.filter(|&t| t <= latest_retry_deadline(now))
             }
             _ => None,
         }

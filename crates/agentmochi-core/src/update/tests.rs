@@ -158,7 +158,7 @@ fn opt_in_is_explicit_rate_limited_and_can_be_revoked() {
     );
     assert!(!automatic_due(root, now + 86399));
     assert!(automatic_due(root, now + 86400));
-    assert!(load(root).unwrap().failed);
+    assert_eq!(load(root).unwrap().check_error, Some(Issue::Signature));
     assert!(load(root).unwrap().latest.is_none());
     assert!(!set_automatic(root, false).unwrap().automatic);
     assert!(!automatic_due(root, now + 86400));
@@ -172,6 +172,25 @@ fn opt_in_is_explicit_rate_limited_and_can_be_revoked() {
         Err(Issue::Cancelled)
     );
     assert!(!load(root).unwrap().automatic);
+}
+
+#[test]
+fn scheduled_cancellation_keeps_the_daily_interval_but_does_not_report_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let stop = AtomicBool::new(false);
+    let now = 1_800_000_000;
+    set_automatic(root, true).unwrap();
+    let result = check(root, Policy::Scheduled, now, &stop, || {
+        stop.store(true, Ordering::Release);
+        Err(Issue::Cancelled)
+    });
+    assert_eq!(result, Err(Issue::Cancelled));
+    let view = load(root).unwrap();
+    assert!(view.incomplete);
+    assert!(view.check_error.is_none());
+    assert!(!automatic_due(root, now + 86_399));
+    assert!(automatic_due(root, now + 86_400));
 }
 
 #[test]

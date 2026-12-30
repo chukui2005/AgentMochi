@@ -96,6 +96,7 @@ impl Form {
                 }
                 self.info = info;
             }
+            Err(Issue::Cancelled) if matches!(job, Job::Check) => {}
             Err(e) if matches!(job, Job::Check) => self.info.check_error = Some(e),
             Err(e) if matches!(job, Job::Install { .. } | Job::Download { .. }) => {
                 if !matches!(e, Issue::Installer | Issue::Busy | Issue::Cancelled) {
@@ -120,7 +121,7 @@ fn feedback(issue: Issue, en: bool, now: i64) -> String {
         }
         .into();
     }
-    let local = format!("{}:{:02}", agentmochi_ui::time(at), at.rem_euclid(60));
+    let local = agentmochi_ui::time_with_seconds(at);
     match (issue, en) {
         (Issue::FallbackUnavailable(_), true) => format!(
             "GitHub API limited until {local}. Select “Check for updates” to retry via Releases."
@@ -187,7 +188,7 @@ impl Form {
             .and_then(|issue| issue.retry_at(now))
             .filter(|at| *at > now);
         // If only the API is limited, another explicit check can retry Releases.
-        let limited =
+        let retry_blocked =
             wait_until.is_some() && matches!(self.info.check_error, Some(Issue::RateLimited(_)));
         if let Some(at) = wait_until {
             ui.ctx()
@@ -217,10 +218,10 @@ impl Form {
                     }
                 } else if let Some(issue) = self.info.check_error {
                     &feedback(issue, en, now)
-                } else if self.info.failed {
+                } else if self.info.incomplete {
                     t(
                         "自动检查未完成，可手动重试。",
-                        "Last check failed. Retry manually.",
+                        "Automatic check incomplete. You can check manually.",
                     )
                 } else if self.info.newer() {
                     t("发现新版本", "Update available")
@@ -367,7 +368,7 @@ impl Form {
                     self.cancel();
                 }
             } else if u
-                .add_enabled_ui(!busy && !limited, |u| {
+                .add_enabled_ui(!busy && !retry_blocked, |u| {
                     let label = t("检查更新", "Check for updates");
                     if ready {
                         u.button(label)
@@ -561,6 +562,14 @@ mod tests {
             assert_eq!(matches!(rx.try_recv(), Ok(Job::Check)), enabled, "{name}");
             assert!(rx.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn cancelling_a_manual_check_does_not_replace_the_last_result_with_an_error() {
+        let mut page = Form::default();
+        let previous = page.info.clone();
+        page.complete(Job::Check, Err(Issue::Cancelled));
+        assert_eq!(page.info, previous);
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! GitHub's public feed is a hint. Only the embedded project key authenticates a release.
-use agentmochi_core::scheduler::{Clock, MAX_RATE_LIMIT_SECONDS, SystemClock};
+use agentmochi_core::scheduler::{Clock, SystemClock};
 use agentmochi_core::update::{
     Artifact, CURRENT, Issue, MANIFEST_LIMIT, Release, Result, Signed, cancelled,
-    query_release_tag, version,
+    query_release_tag, valid_retry_deadline, version,
 };
 use reqwest::{
     Url,
@@ -57,7 +57,10 @@ struct Reply<T> {
 
 // GitHub also uses 403 for ordinary permission failures. A reset header
 // alone is present even when there is quota left.
-fn rate_limit(status: u16, headers: &reqwest::header::HeaderMap, now: i64) -> Option<Issue> {
+fn access_error(status: u16, headers: &reqwest::header::HeaderMap, now: i64) -> Option<Issue> {
+    if status == 401 {
+        return Some(Issue::Forbidden);
+    }
     if !matches!(status, 403 | 429) {
         return None;
     }
@@ -69,7 +72,7 @@ fn rate_limit(status: u16, headers: &reqwest::header::HeaderMap, now: i64) -> Op
     };
     let exhausted = number("x-ratelimit-remaining") == Some(0);
     let delay = number("retry-after");
-    let valid = |&at: &i64| at > now && at <= now.saturating_add(MAX_RATE_LIMIT_SECONDS);
+    let valid = |&at: &i64| valid_retry_deadline(at, now);
     let at = delay
         .and_then(|n| now.checked_add(n))
         .filter(valid)
@@ -137,7 +140,7 @@ fn fetch(c: &Client, url: &Url, timeout: Duration) -> Result<Reply<Response>> {
         .send()
         .map_err(|_| Issue::Network)?;
     let status = body.status().as_u16();
-    if let Some(issue) = rate_limit(status, body.headers(), SystemClock.now_unix()) {
+    if let Some(issue) = access_error(status, body.headers(), SystemClock.now_unix()) {
         return Err(issue);
     }
     Ok(Reply {
@@ -312,9 +315,11 @@ pub fn discover(root: &Path, cancel: &AtomicBool) -> Result<(String, Signed)> {
     cancelled(cancel)?;
     let c = client()?;
     let send = |url: &Url, left| fetch(&c, url, left);
-    let feed = query_release_tag(root, SystemClock.now_unix(), || {
-        latest(&small(FEED, MAX_FEED, cancel, send)?)
-    });
+    let feed = query_release_tag(
+        root,
+        || SystemClock.now_unix(),
+        || latest(&small(FEED, MAX_FEED, cancel, send)?),
+    );
     resolve(feed, cancel, send)
 }
 
@@ -357,7 +362,9 @@ fn resolve<R: Read>(
             .and_then(|tag| signed_pair(tag, cancel, send))
             .map_err(|err| match err {
                 Issue::Network | Issue::NotFound => Issue::FallbackUnavailable(first),
-                Issue::RateLimited(other) => Issue::RateLimited(first.max(other)),
+                // Only the release service blocks this path. The API's own
+                // deadline remains in its separate hint across restarts.
+                Issue::RateLimited(other) => Issue::RateLimited(other.or(first)),
                 _ => err,
             }),
         Err(err) => Err(err),
@@ -417,36 +424,37 @@ mod tests {
         let mut headers = HeaderMap::new();
         let now = 1_800_000_000;
         assert_eq!(
-            rate_limit(429, &headers, now),
+            access_error(429, &headers, now),
             Some(Issue::RateLimited(None))
         );
         headers.insert("x-ratelimit-reset", "1800000041".parse().unwrap());
-        assert_eq!(rate_limit(403, &headers, now), Some(Issue::Forbidden));
+        assert_eq!(access_error(403, &headers, now), Some(Issue::Forbidden));
         headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
         assert_eq!(
-            rate_limit(403, &headers, now),
+            access_error(403, &headers, now),
             Some(Issue::RateLimited(Some(now + 41)))
         );
         headers.insert("retry-after", "67".parse().unwrap());
+        assert_eq!(access_error(401, &headers, now), Some(Issue::Forbidden));
         assert_eq!(
-            rate_limit(429, &headers, now),
+            access_error(429, &headers, now),
             Some(Issue::RateLimited(Some(now + 67)))
         );
         headers.remove("x-ratelimit-remaining");
         assert_eq!(
-            rate_limit(403, &headers, now),
+            access_error(403, &headers, now),
             Some(Issue::RateLimited(Some(now + 67)))
         );
         for bad in ["-6", "9999999999999999999999999", "n/a", "0", "86401"] {
             headers.insert("retry-after", bad.parse().unwrap());
-            assert_eq!(rate_limit(403, &headers, now), Some(Issue::Forbidden));
+            assert_eq!(access_error(403, &headers, now), Some(Issue::Forbidden));
             assert_eq!(
-                rate_limit(429, &headers, now),
+                access_error(429, &headers, now),
                 Some(Issue::RateLimited(None))
             );
         }
-        assert_eq!(rate_limit(200, &headers, now), None);
-        assert_eq!(rate_limit(502, &headers, now), None);
+        assert_eq!(access_error(200, &headers, now), None);
+        assert_eq!(access_error(502, &headers, now), None);
     }
 
     fn empty(status: u16, target: Option<&str>, size: Option<u64>) -> Result<Reply<()>> {

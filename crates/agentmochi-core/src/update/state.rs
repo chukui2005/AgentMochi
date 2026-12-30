@@ -35,7 +35,9 @@ pub enum Job {
 pub struct Info {
     pub automatic: bool,
     pub checked: Option<i64>,
-    pub failed: bool,
+    // Scheduling reserves a daily slot before fetching. Only a matching
+    // diagnostic establishes failure, as the attempt might be cancelled.
+    pub incomplete: bool,
     pub check_error: Option<Issue>,
     pub latest: Option<String>,
     pub installer_bytes: u64,
@@ -97,7 +99,7 @@ fn view(s: &State, release: Option<&Release>) -> Result<Info> {
     let mut current = Info {
         automatic: s.automatic,
         checked: s.checked,
-        failed: s.attempted.is_some() && s.attempted > s.checked,
+        incomplete: s.attempted > s.checked,
         ..Default::default()
     };
     if let Some(r) = release
@@ -186,21 +188,19 @@ pub fn automatic_due(root: &Path, now: i64) -> bool {
 /// This hint can only defer the feed, never select or authorize a release.
 pub fn query_release_tag(
     root: &Path,
-    now: i64,
+    now: impl Fn() -> i64,
     query: impl FnOnce() -> Result<String>,
 ) -> Result<String> {
     let path = root.join(API_RETRY);
-    let valid =
-        |at: i64| at > now && at <= now.saturating_add(crate::scheduler::MAX_RATE_LIMIT_SECONDS);
     if let Ok(bytes) = read_small(&path, 20)
         && let Ok(at) = serde_json::from_slice::<i64>(&bytes)
-        && valid(at)
+        && valid_retry_deadline(at, now())
     {
         return Err(Issue::RateLimited(Some(at)));
     }
     let result = query();
     if let Err(Issue::RateLimited(Some(at))) = result
-        && valid(at)
+        && valid_retry_deadline(at, now())
     {
         let _ = crate::config::atomic_write(&path, at.to_string().as_bytes());
     }
@@ -286,19 +286,43 @@ fn api_wait_survives_reopening_and_expires_without_changing_the_update_cache() {
     let limit = Issue::RateLimited(Some(until));
     set_automatic(root, false).unwrap();
     let old_prefs = fs::read(root.join(PREFS)).unwrap();
-    assert_eq!(query_release_tag(root, now, || Err(limit)), Err(limit));
+    assert_eq!(query_release_tag(root, || now, || Err(limit)), Err(limit));
     assert_eq!(
         fs::read_to_string(root.join(API_RETRY)).unwrap(),
         until.to_string()
     );
-    assert_eq!(query_release_tag(root, until - 1, || panic!()), Err(limit));
+    assert_eq!(
+        query_release_tag(root, || until - 1, || panic!()),
+        Err(limit)
+    );
     assert_eq!(load(root).unwrap(), Info::default());
     assert_eq!(fs::read(root.join(PREFS)).unwrap(), old_prefs);
     assert!(!automatic_due(root, until));
     assert_eq!(
-        query_release_tag(root, until, || Ok(CURRENT.into())).unwrap(),
+        query_release_tag(root, || until, || Ok(CURRENT.into())).unwrap(),
         CURRENT
     );
+}
+
+#[test]
+fn the_longest_valid_wait_starts_at_response_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let clock = std::cell::Cell::new(100);
+    // Exercise both the read and write bounds across a slow request.
+    fs::write(root.join(API_RETRY), b"99").unwrap();
+    let until = 104 + crate::scheduler::MAX_RATE_LIMIT_SECONDS;
+    let limit = Issue::RateLimited(Some(until));
+    let result = query_release_tag(
+        root,
+        || clock.get(),
+        || {
+            clock.set(104);
+            Err(limit)
+        },
+    );
+    assert_eq!(result, Err(limit));
+    assert_eq!(query_release_tag(root, || 105, || panic!()), Err(limit));
 }
 
 #[test]
@@ -317,7 +341,7 @@ fn bad_or_unwritable_retry_hints_do_not_prevent_discovery() {
     ] {
         fs::write(&file, input).unwrap();
         assert_eq!(
-            query_release_tag(root, 100, || Ok(CURRENT.into())).unwrap(),
+            query_release_tag(root, || 100, || Ok(CURRENT.into())).unwrap(),
             CURRENT
         );
     }
@@ -328,12 +352,15 @@ fn bad_or_unwritable_retry_hints_do_not_prevent_discovery() {
         Issue::RateLimited(None),
         Issue::RateLimited(Some(86501)),
     ] {
-        assert_eq!(query_release_tag(root, 100, || Err(failure)), Err(failure));
+        assert_eq!(
+            query_release_tag(root, || 100, || Err(failure)),
+            Err(failure)
+        );
         assert!(!file.exists());
     }
     fs::create_dir(&file).unwrap();
     let issue = Issue::RateLimited(Some(120));
-    assert_eq!(query_release_tag(root, 100, || Err(issue)), Err(issue));
+    assert_eq!(query_release_tag(root, || 100, || Err(issue)), Err(issue));
 }
 
 #[test]
