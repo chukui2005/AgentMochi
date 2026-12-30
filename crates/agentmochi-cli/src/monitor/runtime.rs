@@ -211,7 +211,16 @@ struct VerifiedProgram {
     // Deny writes and deletion while the runtime is in use.
     _handle: File,
     binding: Binding,
-    upgraded: bool,
+    renew_binding: bool,
+}
+
+enum PendingRead {
+    Waiting,
+    Complete(QueryResult),
+    Rebind {
+        result: QueryResult,
+        sealed: Vec<u8>,
+    },
 }
 
 impl Binding {
@@ -245,6 +254,7 @@ impl Binding {
             Provider::Codex => codex_package::resolve(Path::new(approved), registered)?,
             _ => None,
         };
+        let store_alias = package.is_some() && expanded.is_some();
         let (pinned, upgraded) = match package {
             Some(program) => (pin_executable(&program.path)?, program.upgraded),
             None => (inspect_executable(provider, approved)?, false),
@@ -257,12 +267,15 @@ impl Binding {
         } else if pinned.digest != self.executable {
             return Err(VerificationError::Untrusted);
         }
-        // Launch the exact file we pinned. Only a Store upgrade persists a change.
+        // Preserve the verified long name before an upgrade removes a legacy
+        // 8.3 alias. Same-version refreshes still require the original digest.
+        let renew_binding = upgraded || (store_alias && self.path != pinned.resolved);
+        // Launch the exact file we pinned.
         self.path = pinned.resolved;
         Ok(VerifiedProgram {
             _handle: pinned.handle,
             binding: self,
-            upgraded,
+            renew_binding,
         })
     }
 }
@@ -529,30 +542,42 @@ impl Request<'_> {
                 let binding = program.binding;
                 let (result, identity) =
                     read(Path::new(&binding.path), self, Some(binding.identity));
-                Some(match result.status.as_str() {
+                match result.status.as_str() {
                     "ok" if identity != Some(binding.identity) => {
-                        (failed("identity_changed").0, None)
+                        PendingRead::Complete(failed("identity_changed").0)
                     }
-                    "ok" if program.upgraded => {
+                    "ok" if program.renew_binding => {
                         let sealed = seal(&auth, &binding).ok_or(State::Failed)?;
-                        (result, Some(sealed))
+                        PendingRead::Rebind { result, sealed }
                     }
-                    _ => (result, None),
-                })
+                    _ => PendingRead::Complete(result),
+                }
             }
-            Err(VerificationError::Unavailable) => None,
-            Err(VerificationError::Untrusted) => Some((failed("needs_auth").0, None)),
+            Err(VerificationError::Unavailable) => PendingRead::Waiting,
+            Err(VerificationError::Untrusted) => PendingRead::Complete(failed("needs_auth").0),
         };
         let _lock = coordination::lock_monitor(root).map_err(|_| State::Failed)?;
         if !self.active(generation) {
             return Err(State::Changed);
         }
         let time = (self.now)();
-        let Some((mut result, renewal)) = attempt else {
+        let retry_later = |mut schedule: AccountSchedule| {
             schedule.record_retry_later(time);
             coordination::save_schedule(root, provider, id, &schedule)
                 .map_err(|_| State::Failed)?;
-            return Ok(failure_result(root, self.account, "waiting"));
+            Ok(failure_result(root, self.account, "waiting"))
+        };
+        let mut result = match attempt {
+            PendingRead::Waiting => return retry_later(schedule),
+            PendingRead::Complete(result) => result,
+            PendingRead::Rebind { result, sealed } => {
+                // Persist the trusted version floor before publishing a successful
+                // refresh. If the binding is locked, keep the last known reading.
+                if coordination::atomic_write(&binding_path(root, id), &sealed).is_err() {
+                    return retry_later(schedule);
+                }
+                result
+            }
         };
         let outcome = match result.status.as_str() {
             "ok" => AttemptOutcome::Success,
@@ -577,10 +602,6 @@ impl Request<'_> {
         schedule.record(time, outcome, jitter_for(id, time));
         self.save(&schedule, &result, time)?;
         if outcome == AttemptOutcome::Success {
-            if let Some(sealed) = renewal {
-                coordination::atomic_write(&binding_path(root, id), &sealed)
-                    .map_err(|_| State::Failed)?;
-            }
             records::record_success(
                 root,
                 provider,

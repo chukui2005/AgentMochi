@@ -179,25 +179,26 @@ fn codex_registration_gap_and_locked_update_retry_without_pausing() {
             .share_mode(0)
             .open(&next)
             .unwrap();
-        let g = auth.generation;
+        let generation = auth.generation;
         let interval = i64::from(r.config.refresh_seconds);
         for registration in [Err(VerificationError::Unavailable), package_root(&next)] {
             clock.set(clock.get() + interval);
             let state = r
-                .refresh_with_registry(g, false, || registration, |_, _, _| unreachable!())
+                .refresh_with_registry(generation, false, || registration, |_, _, _| unreachable!())
                 .unwrap();
             assert_eq!(state.status, "waiting");
             assert_eq!(state.last_success_unix, Some(1000));
             assert_eq!(approved_path(r.root, &auth).as_deref(), old.to_str());
-            let s = coordination::load_schedule(r.root, auth.provider, auth.account_id).unwrap();
-            assert_eq!(s.failures, 0);
-            assert_eq!(s.next_attempt_unix, Some(clock.get() + interval));
+            let schedule =
+                coordination::load_schedule(r.root, auth.provider, auth.account_id).unwrap();
+            assert_eq!(schedule.failures, 0);
+            assert_eq!(schedule.next_attempt_unix, Some(clock.get() + interval));
         }
         drop(lock);
         clock.set(clock.get() + interval);
         let state = r
             .refresh_with_registry(
-                g,
+                generation,
                 false,
                 || package_root(&next),
                 |_, _, _| reading(Provider::Codex, clock.get(), 40),
@@ -246,6 +247,58 @@ fn incomplete_store_upgrade_retries_but_same_version_replacement_pauses() {
 }
 
 #[test]
+fn locked_binding_does_not_publish_a_success_before_the_upgrade_is_durable() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    fixture(Provider::Codex, |r, _, clock| {
+        let (auth, old, next) = prepare_codex_upgrade(r);
+        let file = binding_path(r.root, auth.account_id);
+        let original = fs::read(&file).unwrap();
+        let lock = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&file)
+            .unwrap();
+        let snapshot = || cache::read_snapshot(r.root, auth.provider, auth.account_id).unwrap();
+        let interval = i64::from(r.config.refresh_seconds);
+        let refresh = || {
+            r.refresh_with_registry(
+                auth.generation,
+                false,
+                || package_root(&next),
+                |exe, _, _| {
+                    assert_eq!(exe, next);
+                    reading(Provider::Codex, clock.get(), 50)
+                },
+            )
+        };
+        clock.set(2000);
+        let result = refresh();
+        let schedule = coordination::load_schedule(r.root, auth.provider, auth.account_id).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), original);
+        assert_eq!(snapshot().last_success_unix, Some(1000));
+        assert_eq!(schedule.last_success_unix, Some(1000));
+        assert_eq!(schedule.next_attempt_unix, Some(2000 + interval));
+        assert_eq!(result.unwrap().status, "waiting");
+        drop(lock);
+        clock.set(2000 + interval);
+        assert_eq!(refresh().unwrap().status, "ok");
+        assert_eq!(approved_path(r.root, &auth).as_deref(), next.to_str());
+        assert_eq!(snapshot().last_success_unix, Some(clock.get()));
+        clock.set(clock.get() + interval);
+        let downgrade = r
+            .refresh_with_registry(
+                auth.generation,
+                false,
+                || package_root(&old),
+                |_, _, _| unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(downgrade.status, "needs_auth");
+    });
+}
+
+#[test]
 fn untrusted_package_registration_pauses_without_trying_the_old_program() {
     fixture(Provider::Codex, |r, _, clock| {
         let (auth, _, _) = prepare_codex_upgrade(r);
@@ -270,24 +323,34 @@ fn codex_upgrade_never_commits_after_a_failed_read_or_login_change() {
         let (auth, _, next) = prepare_codex_upgrade(r);
         let file = binding_path(r.root, auth.account_id);
         let original = fs::read(&file).unwrap();
-        let g = auth.generation;
+        let generation = auth.generation;
         clock.set(2000);
         for status in ["timeout", "rate_limited"] {
             let result = r
-                .refresh_with_registry(g, true, || package_root(&next), |_, _, _| failed(status))
+                .refresh_with_registry(
+                    generation,
+                    true,
+                    || package_root(&next),
+                    |_, _, _| failed(status),
+                )
                 .unwrap();
             assert_eq!(result.status, status);
             assert_eq!(result.last_success_unix, Some(1000));
             assert_eq!(fs::read(&file).unwrap(), original);
         }
         assert_eq!(
-            r.refresh_with_registry(g, true, || unreachable!(), |_, _, _| unreachable!()),
+            r.refresh_with_registry(
+                generation,
+                true,
+                || unreachable!(),
+                |_, _, _| unreachable!()
+            ),
             Err(State::Limited)
         );
         clock.set(5000);
         let changed = r
             .refresh_with_registry(
-                g,
+                generation,
                 false,
                 || package_root(&next),
                 |_, _, _| (reading(Provider::Codex, clock.get(), 99).0, Some([8; 32])),
@@ -638,6 +701,46 @@ fn short_name(dir: &Path) -> PathBuf {
     let count = unsafe { GetShortPathNameW(source.as_ptr(), dest.as_mut_ptr(), dest.len() as u32) };
     assert!((1..dest.len() as u32).contains(&count));
     PathBuf::from(String::from_utf16(&dest[..count as usize]).unwrap())
+}
+
+#[test]
+fn successful_same_version_refresh_preserves_a_legacy_package_alias_before_removal() {
+    fixture(Provider::Codex, |r, _, clock| {
+        let old = packaged_codex(r.root, "1.0.0.0");
+        let auth = grant(r, old.to_str().unwrap());
+        let mut binding = load(r.root, &auth).unwrap();
+        let alias = short_name(old.parent().unwrap()).join("codex.exe");
+        binding.path = alias.to_str().unwrap().to_owned();
+        let file = binding_path(r.root, auth.account_id);
+        fs::write(&file, seal(&auth, &binding).unwrap()).unwrap();
+        let refresh = |path: &Path| {
+            r.refresh_with_registry(
+                auth.generation,
+                true,
+                || package_root(path),
+                |exe, _, _| {
+                    assert_eq!(exe, path);
+                    reading(Provider::Codex, clock.get(), 50)
+                },
+            )
+            .unwrap()
+        };
+        clock.set(2000);
+        assert_eq!(refresh(&old).status, "ok");
+        let current = load(r.root, &auth).unwrap();
+        assert_eq!(Path::new(&current.path), old);
+        assert_eq!(current.executable, binding.executable);
+        assert_eq!(current.identity, binding.identity);
+        let bytes = fs::read(&file).unwrap();
+        assert_eq!(refresh(&old).status, "ok");
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        // Remove the old version from the registration path without relying on alias reuse.
+        fs::rename(package_root(&old).unwrap(), r.root.join("retired")).unwrap();
+        let next = packaged_codex(r.root, "2.0.0.0");
+        clock.set(3000);
+        assert_eq!(refresh(&next).status, "ok");
+        assert_eq!(approved_path(r.root, &auth).as_deref(), next.to_str());
+    });
 }
 
 #[test]

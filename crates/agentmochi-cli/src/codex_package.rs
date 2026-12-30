@@ -3,6 +3,8 @@
 use crate::local_program::{self, VerificationError};
 use std::path::{Path, PathBuf};
 
+const CODEX_FAMILY: &str = "OpenAI.Codex_2p2nqsd0c76g0";
+
 #[cfg(windows)]
 impl From<windows::core::Error> for VerificationError {
     fn from(_: windows::core::Error) -> Self {
@@ -29,7 +31,7 @@ pub(crate) fn registered() -> Result<PathBuf, VerificationError> {
     // SAFETY: called on the blocking discovery/monitor worker, never the UI thread.
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
     let _apartment = Apartment;
-    let family = HSTRING::from("OpenAI.Codex_2p2nqsd0c76g0");
+    let family = HSTRING::from(CODEX_FAMILY);
     // An empty SID restricts the query to the current user. Exclude resource
     // and framework packages. Never choose the first of multiple main packages.
     let packages = PackageManager::new()?
@@ -95,8 +97,9 @@ impl<'a> Install<'a> {
         let architecture = ["x64", "arm64", "x86"]
             .into_iter()
             .find(|value| value.eq_ignore_ascii_case(architecture))?;
-        if !name.eq_ignore_ascii_case("OpenAI.Codex")
-            || !publisher.eq_ignore_ascii_case("2p2nqsd0c76g0")
+        let (expected_name, expected_publisher) = CODEX_FAMILY.split_once('_')?;
+        if !name.eq_ignore_ascii_case(expected_name)
+            || !publisher.eq_ignore_ascii_case(expected_publisher)
         {
             return None;
         }
