@@ -1,12 +1,12 @@
 """Exercise the link checker against a disposable index, independent of the worktree."""
 from importlib.util import module_from_spec, spec_from_file_location
-import os
 from pathlib import Path
 import subprocess as sp
 import sys
-import tempfile
 import unittest
 from unittest.mock import patch
+
+from git_fixture import isolated_git_repo
 
 
 class StagedDocsTests(unittest.TestCase):
@@ -14,11 +14,8 @@ class StagedDocsTests(unittest.TestCase):
         spec = spec_from_file_location('links', Path(__file__).with_name('check-doc-links.py'))
         checker = module_from_spec(spec)
         spec.loader.exec_module(checker)
-        isolated = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
-        isolated.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, isolated, clear=True):
-            root = checker.ROOT = Path(tmp)
-            checker.git('init', '--quiet')
+        with isolated_git_repo() as root:
+            checker.ROOT = root
             for i in range(4):
                 (root / f'{i}.md').write_text(f'[next]({(i + 1) % 4}.md)\n', encoding='utf8')
             doc = root / '中文 name.md'

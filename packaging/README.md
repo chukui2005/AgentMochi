@@ -8,10 +8,8 @@
 
 ```powershell
 python -m pip install -r packaging/requirements.txt
-cargo fmt --all -- --check
-cargo test --locked --workspace
-cargo clippy --locked --workspace --all-targets -- -D warnings
-python -B -m unittest discover -s packaging -p 'test_*.py'
+python -B scripts/check.py --all --staged-docs
+if ($LASTEXITCODE) { throw 'Preflight checks failed' }
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
 pwsh -NoProfile -File packaging/Build-WindowsRelease.ps1 -TargetDir $target
 if ($LASTEXITCODE) { throw 'Windows release build failed' }
@@ -79,7 +77,7 @@ v0.1.0 起正式版共八项。新增 `stable.json` 和 `stable.sig`，签名清
 
 ## 持续集成与正式版交付
 
-[Windows 工作流](../.github/workflows/windows.yml) 在推送、拉取请求和手动运行时并行进行测试和独立的 Windows 打包验证，两项都需通过。只在主分支手动运行时保存短期候选包，保留七天。公开下载页仍指向最近一次已发布版本。远端验证需先将工作流合入默认分支，参见 [GitHub 手动运行说明](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)。
+[Windows 工作流](../.github/workflows/windows.yml) 在主分支或标签推送、拉取请求和手动运行时并行进行测试和独立的 Windows 打包验证，两项都需通过。普通贡献分支由 PR 触发一轮全量及覆盖率。上方全量命令供独立发布预检使用，日常开发用[快速检查](../docs/testing.md)。只在主分支手动运行时保存短期候选包，保留七天。公开下载页仍指向最近一次已发布版本。参见 [GitHub 手动运行说明](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)。
 
 ### 离线检查
 

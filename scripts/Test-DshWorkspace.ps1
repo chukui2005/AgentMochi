@@ -1,7 +1,12 @@
 # Run inside DSH's workspace-write shell. Do not redirect native streams:
 # PowerShell's capture pipes may be unavailable at low integrity.
 [CmdletBinding()]
-param([switch]$Release)
+param(
+    [switch]$Release,
+    [switch]$All,
+    [string]$Base,
+    [string[]]$Extra
+)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -23,14 +28,14 @@ try {
     Get-Location
     git branch --show-current
     if ($LASTEXITCODE) { throw 'Git check failed' }
-    cargo fmt --all -- --check
-    if ($LASTEXITCODE) { throw 'Formatting check failed' }
-    cargo clippy --workspace --all-targets --locked --offline --quiet -- -D warnings
-    if ($LASTEXITCODE) { throw 'Clippy failed' }
-    cargo test --workspace --locked --offline --quiet
-    if ($LASTEXITCODE) { throw 'Tests failed' }
+    $checks = @('-B', 'scripts/check.py', '--offline')
+    if ($All) { $checks += '--all' }
+    if ($Base) { $checks += @('--base', $Base) }
+    foreach ($test in $Extra) { $checks += @('--extra', $test) }
+    & python @checks
+    if ($LASTEXITCODE) { throw "Workspace checks failed (exit $LASTEXITCODE)" }
     if ($Release) {
-        cargo build --workspace --release --locked --offline --quiet
+        cargo +stable build --workspace --release --locked --offline --quiet
         if ($LASTEXITCODE) { throw 'Release build failed' }
         & (Join-Path $env:CARGO_TARGET_DIR 'release/agentmochi.exe') --version
         if ($LASTEXITCODE) { throw 'Release smoke test failed' }

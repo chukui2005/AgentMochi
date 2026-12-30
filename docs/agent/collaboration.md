@@ -20,9 +20,9 @@ DSH 在 Windows 的 workspace-write 会话里直接运行下列脚本。日常�
 & .\scripts\Test-DshWorkspace.ps1 -Release
 ```
 
-脚本使用仓库根目录下独立的 .dsh-target，执行格式检查、Clippy、工作区测试及可选的发布构建。保留脚本运行前的环境变量。DSH 若过滤所有编号 Git 配置键，脚本在运行期间移除失去对应键的计数。测试使用离线锁定依赖，新依赖由 Codex 检查后预取并同步锁文件。修改源码用 DSH 文件工具，现有文件可能无法从沙箱 PowerShell 直接覆写。
+脚本使用仓库根目录下独立的 .dsh-target，离线执行[按改动选测](../testing.md)及可选的发布构建。用 `-Extra 'core:lib:update::','cli:cli'` 补测，需独立全量诊断时才传 `-All`。保留脚本运行前的环境变量。DSH 若过滤所有编号 Git 配置键，脚本在运行期间移除失去对应键的计数。测试使用离线锁定依赖，新依赖由 Codex 检查后预取并同步锁文件。修改源码用 DSH 文件工具，现有文件可能无法从沙箱 PowerShell 直接覆写。
 
-Codex 用标准 target 独立重建，不直接采用 DSH 生成的可执行文件。按[效率记录](efficiency.md)统计有据可查的用量和耗时。
+Codex 用标准 target 独立重建关键路径，核对用例清单和退出码，避免重复执行相同全量。PR 的完整验证由 CI 负责。不直接采用 DSH 生成的可执行文件。按[效率记录](efficiency.md)统计有据可查的用量和耗时。
 
 ### Windows 环境排查
 

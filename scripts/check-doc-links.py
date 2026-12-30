@@ -1,6 +1,7 @@
 """Check repository-relative Markdown targets with the case and paths stored in Git."""
 import argparse
 import html
+from io import BytesIO
 import posixpath
 from pathlib import Path
 import re
@@ -10,8 +11,32 @@ from urllib.parse import unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def git(*args):
-    return sp.check_output(['git', *args], cwd=ROOT)
+def git(*args, **kwargs):
+    return sp.check_output(['git', *args], cwd=ROOT, **kwargs)
+
+
+def staged_files():
+    # Read the index once. Object IDs keep spaces, tabs and non-ASCII names out
+    # of the batch protocol and pin the exact staged version of each document.
+    files, blobs = [], {}
+    for item in git('ls-files', '--stage', '-z').split(b'\0')[:-1]:
+        header, path = item.split(b'\t', 1)
+        _, oid, stage = header.split()
+        name = path.decode('utf8')
+        if stage != b'0':
+            raise SystemExit(f'Unmerged index entry: {name}')
+        files.append(name)
+        if name.lower().endswith('.md'):
+            blobs[name] = oid
+    stream = BytesIO(git('cat-file', '--batch', input=b''.join(oid + b'\n' for oid in blobs.values())))
+    docs = {}
+    for name, oid in blobs.items():
+        actual, kind, size = stream.readline().split()
+        data = stream.read(int(size))
+        if actual != oid or kind != b'blob' or len(data) != int(size) or stream.read(1) != b'\n':
+            raise SystemExit(f'Invalid staged document: {name}')
+        docs[name] = data.decode('utf-8-sig')
+    return files, docs
 
 
 def markdown(text):
@@ -85,11 +110,13 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--staged', action='store_true', help='Check the Git index, excluding other local edits')
     args = p.parse_args()
-    files = git('ls-files', '-z').decode('utf8').split('\0')[:-1]
-    if not args.staged:
+    if args.staged:
+        files, docs = staged_files()
+    else:
+        files = git('ls-files', '-z').decode('utf8').split('\0')[:-1]
         files = [f for f in files if (ROOT / f).is_file()]
-    docs = {f: (git('show', ':' + f) if args.staged else (ROOT / f).read_bytes()).decode('utf-8-sig')
-            for f in files if f.lower().endswith('.md')}
+        docs = {f: (ROOT / f).read_text(encoding='utf-8-sig')
+                for f in files if f.lower().endswith('.md')}
     if not docs:
         raise SystemExit('No tracked Markdown files')
     if not args.staged:

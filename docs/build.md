@@ -21,12 +21,15 @@ v0.0.22 起，公开包内置九家服务图标，使用 `agentmochi.exe --icon-
 
 使用 Windows 10/11 x64，安装 Visual Studio Build Tools 的“使用 C++ 的桌面开发”和 Windows SDK。通过 rustup 安装 stable-x86_64-pc-windows-msvc 及 rustfmt、clippy。
 
-在仓库根目录打开 PowerShell。第一次下载依赖需要联网，无需提供服务账号。
+在仓库根目录打开 PowerShell，准备 Python 3.11+。首次下载依赖需要联网，无需提供服务账号。日常使用第一组命令，手工验收发行构建时再执行第二组。
 
 ```powershell
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+python -B scripts/check.py
+```
+
+可先用 `--plan` 查看范围。补测、依赖和全量报告见[测试说明](testing.md)。
+
+```powershell
 cargo build --release --workspace --locked
 .\target\release\agentmochi.exe --version
 ```
