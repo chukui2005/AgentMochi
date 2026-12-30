@@ -1,8 +1,8 @@
 # AgentMochi 文档 · Documentation
 
-[中文首页](../README.zh-CN.md) · [English home](../README.md) · [Quick start in English](getting-started.md) · [Windows x64 downloads](https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.2)
+[中文首页](../README.zh-CN.md) · [English home](../README.md) · [Quick start in English](getting-started.md) · [Windows x64 downloads](https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.3)
 
-**v0.1.2 正式版 · Stable**
+**v0.1.3 正式版 · Stable**
 
 第一次使用请看[图文上手指南](getting-started.zh-CN.md)。这里把当前操作说明、提供商核验、版本记录和早期设计分开，便于按问题查找。
 
@@ -21,7 +21,7 @@
 
 [九家服务核验表](providers.md)区分已实现的查询路径、真实账号对账和仍无可信来源的服务。中转站与导入的用量报告单独统计。以下为技术说明，图形界面操作请先看[连接服务](getting-started.zh-CN.md#连接服务)。
 
-- [Claude Code 状态栏桥接和 Codex](quota.md) · [GitHub Copilot](copilot.md)
+- [Claude Code 状态栏桥接和 Codex](quota.md) · [Codex OAuth](getting-started.zh-CN.md#codex-oauth) · [GitHub Copilot](copilot.md)
 - [DeepSeek、Kimi、OpenRouter](balance.md) · [智谱 GLM 与 CLI](cli.md)
 - [New API、One API、Sub2API 和自定义站点](releases/v0.0.17.md) · [接口调研记录](provider-research.md)
 
@@ -29,6 +29,7 @@
 
 | 版本 | 变化 | 验收范围 |
 | --- | --- | --- |
+| [v0.1.3](releases/v0.1.3.md) | Codex OAuth、提醒位置、消耗速度、安装并重启 · Codex OAuth, alert placement and updates | [OAuth](reviews/codex-oauth.md) · [发行验证](reviews/v0.1.3.md) |
 | [v0.1.2](releases/v0.1.2.md) | 隐藏图标悬停与仪表盘切页修复 · Taskbar and dashboard fixes | [任务栏](../openspec/changes/isolate-taskbar-popup-measurement/verification.md) · [仪表盘](../openspec/changes/stabilize-dashboard-switching/verification.md) |
 | [v0.1.1](releases/v0.1.1.md) | 多厂商任务栏与精灵预警去重 · Taskbar layouts and sprite alerts | [多厂商](reviews/taskbar-provider-layouts.md) · [精灵提醒](../openspec/changes/prefer-sprite-alerts/verification.md) |
 | [v0.1.0](releases/v0.1.0.md) | 正式版、Beta 迁移与稳定更新 · Stable release | [契约、安装和升级](reviews/v0.1.0.md) |

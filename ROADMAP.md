@@ -1,6 +1,6 @@
 # AgentMochi 版本路线图
 
-[v0.1.2 正式版](https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.2) 支持 Windows x64。可在任务栏同时显示多家用量，或每 10 秒轮换一家。八套高清精灵可按需安装。使用方法见[上手指南](docs/getting-started.zh-CN.md)。
+[v0.1.3 正式版](https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.3) 支持 Windows x64。可在任务栏同时显示多家用量，或每 10 秒轮换一家。八套高清精灵可按需安装。使用方法见[上手指南](docs/getting-started.zh-CN.md)。
 
 下表按交付顺序列出各版本。完成状态见 [OpenSpec 任务表](openspec/changes/add-agentmochi-windows-mvp/tasks.md)、[服务核验表](docs/providers.md)和[联合验收记录](docs/acceptance.md)。任务编号按功能分组。早期设计保留在[产品评审稿](docs/product-review.md)。
 
@@ -40,6 +40,7 @@
 | [v0.1.0 正式版](docs/releases/v0.1.0.md) | Windows x64、稳定更新、配置与 CLI JSON 契约、Beta 迁移和回退 | [交付进度](openspec/changes/release-windows-stable/tasks.md) · [实测记录](docs/reviews/v0.1.0.md) |
 | [v0.1.1 正式版](docs/releases/v0.1.1.md) | 多厂商并排与轮换、任务栏收展、设置页头、精灵提醒去重 | [多厂商展示](openspec/changes/add-taskbar-provider-layouts/tasks.md) · [精灵优先](openspec/changes/prefer-sprite-alerts/tasks.md) |
 | [v0.1.2 正式版](docs/releases/v0.1.2.md) | 修复任务栏箭头悬停时用量环消失、仪表盘切换账号时闪回 | [任务栏](openspec/changes/isolate-taskbar-popup-measurement/verification.md) · [仪表盘](openspec/changes/stabilize-dashboard-switching/verification.md) |
+| [v0.1.3 正式版](docs/releases/v0.1.3.md) | [Codex OAuth 与商店升级](docs/monitor.md#codex-oauth)、消耗速度、提醒位置、安装并重启 | [OAuth](docs/reviews/codex-oauth.md) · [商店升级](docs/reviews/codex-package-upgrade.md) · [发布验证](docs/reviews/v0.1.3.md) |
 
 ## 近期安排
 
@@ -47,13 +48,9 @@ v0.0.25–v0.0.31 为本地里程碑，累计改动合入 v0.1.0。v0.0.27 已�
 
 v0.0.29 复核九家接入。Codex 与 DeepSeek 沿用 v0.0.24 实测结果，五家仅有离线验证，两家来源受阻。实测累计 2/9，维持原门槛。v0.0.30 在 Windows 11 单屏完成同机驻留对照、隐私与资源回收复审。v0.0.31 完成本地 CI 与签名预发布演练，归档 11 个已验收变更。v0.1.0 直接进入正式版。后续由有条件的参与者按服务补充对账记录，跨屏与干净系统继续独立跟踪。
 
-## 未发布修复
-
-- [x] [Codex 升级后延续后台监控](openspec/changes/follow-codex-package-upgrades/proposal.md)。同一 Microsoft Store 安装通过程序与登录核验后继续刷新。已暂停的授权和其他程序变更仍按[监控说明](docs/monitor.md)处理。见[升级验收记录](docs/reviews/codex-package-upgrade.md)。
-
 ## 验收边界
 
-v0.0.16–24 为 [Windows x64 开发预发布](https://github.com/chukui2005/AgentMochi/releases)。[分发验证](docs/releases/distribution.md)中，隔离升级与回退记录来自 v0.0.20。v0.0.21 仅执行自动化测试和公开附件元数据核对。干净系统验收还未完成。WinGet 清单只做本地验证。
+v0.0.16–24 为 [Windows x64 开发预发布](https://github.com/chukui2005/AgentMochi/releases)。[分发验证](docs/releases/distribution.md)中，保留 v0.0.20 的隔离测试记录。v0.1.3 的升级与回退见[发行验收](docs/reviews/v0.1.3.md)。v0.0.21 仅执行自动化测试和公开附件元数据核对。干净系统验收还未完成。WinGet 清单只做本地验证。
 
 v0.0.6 从通知区域进入，右键提供本地操作和退出。首次启动不联网，自启需主动开启。重复启动和 Explorer 恢复后均只应有一个入口。托盘和任务栏额度摘要分别验收。
 
