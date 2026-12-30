@@ -205,6 +205,18 @@ fn cancelling_the_next_daily_check_keeps_the_last_completed_check_result() {
         Err(last)
     );
     set_automatic(root, true).unwrap();
+    let path = root.join("updates-error.json");
+    let before = fs::read(&path).unwrap();
+    // A concurrent reader may allow reads but deny replacing the file.
+    #[cfg(windows)]
+    let reader = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap()
+    };
     assert_eq!(
         check(root, Policy::Scheduled, now + 1, &stop, || Err(
             Issue::Cancelled
@@ -212,6 +224,9 @@ fn cancelling_the_next_daily_check_keeps_the_last_completed_check_result() {
         Err(Issue::Cancelled)
     );
     assert_eq!(load(root).unwrap().check_error, Some(last));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    #[cfg(windows)]
+    drop(reader);
     assert!(!automatic_due(root, now + 2));
     assert_eq!(
         check(root, Policy::Manual, now + 3, &stop, || Err(

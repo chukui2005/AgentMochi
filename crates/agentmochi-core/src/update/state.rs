@@ -143,19 +143,24 @@ fn with_error(root: &Path, state: &State, mut view: Info) -> Info {
     // Keep diagnostics separate from the strictly versioned, signed update cache.
     // Older clients can still read the cache after a rollback. Never trust this
     // optional file to choose a release, authorize a request or change consent.
+    // A scheduled attempt reserves its slot before it has a result. Retain the
+    // last diagnostic since the same successful check, even if a later attempt
+    // was cancelled. Never carry a diagnostic across a successful check.
     if let Ok(bytes) = read_small(&root.join(FAILURE), 256)
         && let Ok((checked, attempted, error)) =
             serde_json::from_slice::<(Option<i64>, Option<i64>, Issue)>(&bytes)
         && checked == state.checked
-        && attempted == state.attempted
+        && attempted.is_none_or(|t| t >= 0)
+        && (attempted == state.attempted || (checked..state.attempted).contains(&attempted))
     {
         view.check_error = Some(error);
     }
     view
 }
-fn save_error(root: &Path, state: &State, issue: Issue) -> bool {
-    serde_json::to_vec(&(state.checked, state.attempted, issue))
-        .is_ok_and(|bytes| crate::config::atomic_write(&root.join(FAILURE), &bytes).is_ok())
+fn save_error(root: &Path, state: &State, issue: Issue) {
+    if let Ok(bytes) = serde_json::to_vec(&(state.checked, state.attempted, issue)) {
+        let _ = crate::config::atomic_write(&root.join(FAILURE), &bytes);
+    }
 }
 pub fn selected(root: &Path, expected: &str) -> Result<(Release, Info)> {
     let state = read(root)?;
@@ -228,19 +233,17 @@ pub fn check(
     let _checking = lock(root, "updates-check.lock")?;
     let base = read(root)?;
     let previous = match info(&base) {
-        Ok(view) if policy == Policy::Scheduled => with_error(root, &base, view),
         // A fresh manual verification can repair a broken cache. It still
         // requires the pinned key and at least the installed version.
         Err(Issue::Signature | Issue::Manifest) if policy == Policy::Manual => Info::default(),
         other => other?,
     };
     if policy == Policy::Scheduled && !due(&base, now) {
-        return Ok(previous);
+        return Ok(with_error(root, &base, previous));
     }
     if now < 0 {
         return Err(Issue::Storage);
     }
-    let mut recorded = None;
     let attempt = if policy == Policy::Scheduled {
         let (reserved, _) = edit(root, |s| {
             if !due(s, now) {
@@ -249,13 +252,6 @@ pub fn check(
             s.attempted = Some(now);
             Ok(())
         })?;
-        // Reserving a slot changes the diagnostic's attempt key. Carry the
-        // last completed result forward until this check has one of its own.
-        if let Some(issue) = previous.check_error
-            && save_error(root, &reserved, issue)
-        {
-            recorded = Some(issue);
-        }
         reserved
     } else {
         base
@@ -268,7 +264,7 @@ pub fn check(
         Ok(raw)
     });
     let raw = verified.inspect_err(|&issue| {
-        if issue != Issue::Cancelled && Some(issue) != recorded && cancelled(cancel).is_ok() {
+        if issue != Issue::Cancelled && cancelled(cancel).is_ok() {
             save_error(root, &attempt, issue);
         }
     })?;
@@ -284,6 +280,31 @@ pub fn check(
     })?;
     let _ = fs::remove_file(root.join(FAILURE));
     Ok(view)
+}
+
+#[test]
+fn only_diagnostics_from_the_current_check_history_are_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let state = State {
+        checked: Some(100),
+        attempted: Some(200),
+        ..Default::default()
+    };
+    for (checked, attempted, visible) in [
+        (100, 100, true),
+        (100, 150, true),
+        (100, 200, true),
+        (100, 201, false),
+        (100, 99, false),
+        (99, 100, false),
+        (99, 200, false),
+    ] {
+        let data = serde_json::to_vec(&(checked, attempted, Issue::Forbidden)).unwrap();
+        fs::write(root.join(FAILURE), data).unwrap();
+        let view = with_error(root, &state, Info::default());
+        assert_eq!(view.check_error, visible.then_some(Issue::Forbidden));
+    }
 }
 
 #[test]
