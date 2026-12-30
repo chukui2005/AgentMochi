@@ -82,6 +82,11 @@ class WindowsCompatTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unlisted.dll"):
             self.check(fixture(b"Unlisted.dll"))
 
+    def test_windows_package_manager_uses_inbox_com(self):
+        self.assertEqual(self.check(fixture(b"COMBASE.dll"))["imports"], ["combase.dll"])
+        with self.assertRaisesRegex(ValueError, "combase-extra.dll"):
+            self.check(fixture(delay=b"combase-extra.dll"))
+
     def test_machine_format_and_subsystem(self):
         for position, value in [(PE + 4, 0x14C), (PE + 22, 0x2002), (OPTIONAL, 0x10B),
                                 (OPTIONAL + 68, 2)]:

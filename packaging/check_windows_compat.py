@@ -14,7 +14,7 @@ import xml.etree.ElementTree as ET
 # Reviewed Windows components. New dependencies require a packaging decision,
 # even when a developer's workstation happens to have the DLL installed.
 WINDOWS_DLLS = frozenset(name + ".dll" for name in """
-    advapi32 bcrypt bcryptprimitives comdlg32 crypt32 d2d1 d3d11 dcomp dwmapi
+    advapi32 bcrypt bcryptprimitives combase comdlg32 crypt32 d2d1 d3d11 dcomp dwmapi
     dwrite dxgi gdi32 imm32 kernel32 kernelbase ntdll ole32 oleaut32 rpcrt4
     secur32 shell32 shlwapi ucrtbase user32 userenv version winhttp ws2_32
 """.split())

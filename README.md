@@ -67,7 +67,7 @@ Codex and DeepSeek have been checked with live accounts. The other services in t
 
 Verify the full program path and signed-in account, then choose **Enable monitoring** and confirm. After the first successful reading, AgentMochi refreshes every three minutes by default. Choose **Refresh now** for an immediate reading. If you only want to try it, choose **Check once** instead of enabling monitoring.
 
-You can monitor one sign-in per service. Stop monitoring before switching accounts or workspaces, then authorize the new sign-in. If the executable changes, stop monitoring and approve the new file.
+You can monitor one sign-in per service. Stop monitoring before switching accounts or workspaces, then authorize the new sign-in. If monitoring pauses after an update, [check the program and sign-in](docs/getting-started.md#if-something-looks-wrong) before enabling it again.
 
 [Connection instructions for each service and relay](docs/getting-started.md#connect-a-service)
 

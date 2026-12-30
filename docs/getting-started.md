@@ -65,7 +65,9 @@ In **Add account**, choose a service, give the account a name and save. Codex an
 
 A one-time check cannot enable or resume monitoring. **Start when I sign in** controls tray startup separately. Quitting the app pauses checks until you open it again.
 
-Codex and Copilot each support one monitored sign-in. A changed executable or a detected sign-in change pauses checks. Stop monitoring before switching accounts or workspaces, then approve the intended account. Older Codex versions may omit the workspace name. Workspaces with the same name and email may be indistinguishable. Use separate local accounts for separate histories.
+Codex and Copilot each support one monitored sign-in. Stop monitoring before switching accounts or workspaces, then approve the intended account. Older Codex versions may omit the workspace name. Workspaces with the same name and email may be indistinguishable. Use separate local accounts for separate histories.
+
+**Codex from the Microsoft Store** can keep monitoring after an in-place update. At the next check, AgentMochi verifies the registered package and your sign-in. If the program is temporarily unavailable, it retries automatically. Approve the program again if monitoring has already paused or you replaced a standalone Codex, npm or Copilot executable.
 
 Windows DPAPI protects the approved path and login fingerprint. Usage history stays on this PC. Stopping monitoring removes the binding and leaves history subject to normal retention.
 
