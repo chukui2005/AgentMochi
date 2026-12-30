@@ -394,6 +394,12 @@ fn future_observations_are_stale_in_status_and_summary_until_the_clock_catches_u
         for account in &report.accounts {
             assert_eq!(account.stale, stale);
             assert_eq!(account.last_success_unix, Some(1_000));
+            let values = serde_json::to_value(&account.metrics).unwrap();
+            match account.provider {
+                Provider::ClaudeCode => assert_eq!(values[0]["remaining_percent"], "78"),
+                Provider::Deepseek => assert_eq!(values[0]["available"], "25"),
+                _ => unreachable!(),
+            }
             let expired = account.provider == Provider::ClaudeCode && stale;
             assert_eq!(account.status, if expired { "expired" } else { "ok" });
         }

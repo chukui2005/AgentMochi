@@ -373,6 +373,20 @@ fn claude_history_dedups_by_sample_time_and_never_writes_stale_as_success() {
     let future = refresh(&root, &store, &mock, 2, base - 1);
     assert!(future.report.accounts[0].stale);
     assert_eq!(future.report.accounts[0].status, "expired");
+    let time = std::cell::Cell::new(base);
+    let during = run_refresh(
+        &root,
+        &store,
+        Some(2),
+        None,
+        &mock,
+        &|_| true,
+        &|_, _| false,
+        &NoopFactory,
+        &|| time.replace(base - 1),
+    )
+    .unwrap();
+    assert_eq!(during.report.accounts, future.report.accounts);
     assert!(!root.join("history.sqlite3").exists());
     let stale = refresh(&root, &store, &mock, 2, base + 1_000);
     let stale_json = stale.report.to_json().unwrap();

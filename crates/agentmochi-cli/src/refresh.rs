@@ -15,7 +15,7 @@ use std::path::Path;
 
 use crate::{
     cache::provider_segment,
-    claude::read_claude_quota,
+    claude,
     codex::{CodexConnectionFactory, run_codex_quota},
     coordination,
     copilot::{CopilotRuntimeFactory, SdkCopilotRuntime},
@@ -366,15 +366,15 @@ fn refresh_claude(
     now: &dyn Fn() -> i64,
 ) -> (AccountReport, bool) {
     let auth_before = coordination::generation_for(root, account.provider, account.id);
-    let started = now();
-    match read_claude_quota(root, store, account.id, started) {
-        Ok(mut output) => {
+    match claude::refresh_quota(root, store, account.id, now) {
+        Ok(claude::ClaudeRead {
+            output,
+            completed: recorded,
+            future,
+        }) => {
             let metrics = quota_metrics(&output.details);
-            let recorded = now();
-            if crate::claude::future_sample(&output, started, recorded) {
-                output.status = "expired";
-                output.stale = true;
-            } else if matches!(store.load(), Ok(current) if current == *config)
+            if !future
+                && matches!(store.load(), Ok(current) if current == *config)
                 && coordination::generation_for(root, account.provider, account.id) == auth_before
             {
                 if output.status == "ok"

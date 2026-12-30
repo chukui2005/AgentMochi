@@ -570,21 +570,27 @@ fn clock_change_during_claude_read_preserves_the_existing_snapshot() {
     bridge_claude(&root, &store, 1_000);
     assert_eq!(tick(&mock, &root, &|| 1_000), vec![(3, "ok".to_owned())]);
     let snapshot = root.join("snapshots/claude_code/3.json");
-    let before = std::fs::read(&snapshot).unwrap();
     let generation = coordination::generation_for(&root, claude.provider, claude.id).unwrap();
-    for (start, end) in [(2_000, 1_999), (2_999, 3_000)] {
-        bridge_claude(&root, &store, start.max(end));
+    // An actual expiry during a read is still a failure. A subsequent clock
+    // rollback must neither clear nor increment this existing failure count.
+    let run = |start, end| {
         let time = std::sync::atomic::AtomicI64::new(start);
-        let result = run_account_once(
+        run_account_once(
             &root,
             &claude,
             generation,
             &|| time.swap(end, Ordering::SeqCst),
             &mock,
-        );
-        assert_eq!(result.status, "waiting");
+        )
+        .status
+    };
+    assert_eq!(run(1_360, 1_361), "error");
+    let before = std::fs::read(&snapshot).unwrap();
+    for (start, end) in [(2_000, 1_999), (2_999, 3_000)] {
+        bridge_claude(&root, &store, start.max(end));
+        assert_eq!(run(start, end), "waiting");
         let schedule = coordination::load_schedule(&root, claude.provider, claude.id).unwrap();
-        assert_eq!(schedule.failures, 0);
+        assert_eq!(schedule.failures, 1);
         assert_eq!(schedule.last_success_unix, Some(1_000));
         assert_eq!(std::fs::read(&snapshot).unwrap(), before);
     }

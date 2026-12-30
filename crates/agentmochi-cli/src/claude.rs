@@ -251,11 +251,10 @@ fn merge_event(
     })
 }
 
-/// 读取中可能发生时钟回拨或恢复，两端都要达到采样时刻。
-pub(crate) fn future_sample(output: &QuotaOutput, started: i64, completed: i64) -> bool {
-    output
-        .observed_at_unix
-        .is_some_and(|observed| observed > started.min(completed))
+pub(crate) struct ClaudeRead {
+    pub output: QuotaOutput,
+    pub completed: i64,
+    pub future: bool,
 }
 
 /// 只重读最近样本；不更新时间戳、不写文件、不发起推理或请求。
@@ -265,6 +264,16 @@ pub fn read_claude_quota(
     account_id: u64,
     now_unix: i64,
 ) -> Result<QuotaOutput, QuotaError> {
+    Ok(refresh_quota(root, store, account_id, &|| now_unix)?.output)
+}
+
+pub(crate) fn refresh_quota(
+    root: &Path,
+    store: &ConfigStore,
+    account_id: u64,
+    now: &dyn Fn() -> i64,
+) -> Result<ClaudeRead, QuotaError> {
+    let started = now();
     let config = store.load()?;
     let account = config
         .accounts
@@ -280,8 +289,9 @@ pub fn read_claude_quota(
     Ok(quota_for_sample(
         account,
         config.refresh_seconds,
-        now_unix,
         load_claude_sample(root, account_id),
+        started,
+        now(),
     ))
 }
 
@@ -290,22 +300,30 @@ pub(crate) fn monitor_quota(
     root: &Path,
     account: &Account,
     refresh_seconds: u32,
-    now_unix: i64,
-) -> io::Result<QuotaOutput> {
+    now: &dyn Fn() -> i64,
+) -> io::Result<ClaudeRead> {
+    let started = now();
     Ok(quota_for_sample(
         account,
         refresh_seconds,
-        now_unix,
         read_sample(root, account.id)?,
+        started,
+        now(),
     ))
 }
 
 fn quota_for_sample(
     account: &Account,
     refresh_seconds: u32,
-    now_unix: i64,
     sample: Option<ClaudeSample>,
-) -> QuotaOutput {
+    started: i64,
+    completed: i64,
+) -> ClaudeRead {
+    // 两端都要达到采样时刻，且任一端都不能越过有效期或窗口重置时间。
+    let future = sample
+        .as_ref()
+        .is_some_and(|s| s.observed_at_unix > started.min(completed));
+    let now_unix = started.max(completed);
     let mut details = Vec::new();
     for (limit_id, duration) in [
         (CLAUDE_FIVE_HOUR_LIMIT_ID, CLAUDE_FIVE_HOUR_MINUTES),
@@ -339,7 +357,7 @@ fn quota_for_sample(
             let reset_passed = details
                 .iter()
                 .any(|detail| detail.window.used_percent.is_some() && detail.expired == Some(true));
-            let expired = stale_cycle || reset_passed;
+            let expired = future || stale_cycle || reset_passed;
             (
                 if expired { "expired" } else { "ok" },
                 expired,
@@ -348,7 +366,7 @@ fn quota_for_sample(
             )
         }
     };
-    QuotaOutput::new(
+    let output = QuotaOutput::new(
         Provider::ClaudeCode,
         account.id,
         &account.alias,
@@ -360,5 +378,10 @@ fn quota_for_sample(
         expires_at_unix,
         details,
         Vec::new(),
-    )
+    );
+    ClaudeRead {
+        output,
+        completed,
+        future,
+    }
 }

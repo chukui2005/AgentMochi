@@ -431,13 +431,15 @@ fn run_claude_background(
     generation: u64,
     now: &dyn Fn() -> i64,
 ) -> QueryResult {
-    let started = now();
-    let output = match claude::monitor_quota(root, account, config.refresh_seconds, started) {
-        Ok(output) => output,
+    let claude::ClaudeRead {
+        output,
+        completed: completed_now,
+        future,
+    } = match claude::monitor_quota(root, account, config.refresh_seconds, now) {
+        Ok(read) => read,
         Err(_) => return claude_failure(root, store, config, account, generation, now()),
     };
-    let completed_now = now();
-    if output.observed_at_unix.is_none() || claude::future_sample(&output, started, completed_now) {
+    if output.observed_at_unix.is_none() || future {
         if let Ok(_guard) = coordination::lock_monitor(root)
             && coordination::generation_for(root, account.provider, account.id) == Some(generation)
             && config_matches(store, config)
