@@ -10,9 +10,16 @@ pub enum Job {
     SaveKey(Account, zeroize::Zeroizing<String>),
     Enable(Account, u32),
     EnableRuntime(Account, u32, String),
-    RefreshRuntime(Account, String),
+    /// Refresh the existing grant, never launch a path supplied by the UI.
+    RefreshRuntime(Account, u64),
     Disable(Account),
 }
+#[derive(Clone)]
+pub struct ApprovedRuntime {
+    pub path: String,
+    pub generation: u64,
+}
+
 #[derive(Clone)]
 pub struct Entry {
     pub account: Account,
@@ -20,7 +27,7 @@ pub struct Entry {
     /// A matching authorization still exists but authentication failed.
     pub paused: bool,
     /// The approved executable for this account, never a PATH suggestion.
-    pub runtime_path: Option<String>,
+    pub runtime: Option<ApprovedRuntime>,
     pub target: Option<String>,
     pub bridge: Option<String>,
 }

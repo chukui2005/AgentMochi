@@ -12,7 +12,9 @@ Task 2.10 接入官方 GitHub Copilot SDK 的 `account.getQuota`。离线测试�
 
 官方 `copilot-sdk` Rust 包（本项目锁定 `2.0.16-preview.5`，MIT，Rust 1.94+）默认在构建时下载并内嵌原生 Copilot Runtime。为避免构建期网络下载、不可审计的二进制膨胀和离线构建失败，本项目只启用 SDK 的 `runtime` 特性并在 `.cargo/config.toml` 设置 `COPILOT_SKIP_CLI_DOWNLOAD=1`。运行时需要用户显式提供来自官方 [Copilot CLI releases](https://github.com/github/copilot-cli/releases) 发布包中、与 SDK 版本兼容的 `copilot-runtime.exe`（Windows 平台 prebuild），在连接页核对完整路径。使用 CLI 时通过参数传入绝对路径。
 
-SDK 使用当前本机 GitHub Copilot CLI/Runtime 已登录的账号（或用户在 SDK 外部配置的环境变量/OAuth/BYOK），AgentMochi 不读取、不保存 GitHub 凭据、OAuth 令牌、会话正文或 Runtime 日志，也不保存 `copilot-runtime.exe` 路径。
+SDK 使用当前本机 GitHub Copilot CLI/Runtime 已登录的账号（或用户在 SDK 外部配置的环境变量/OAuth/BYOK），AgentMochi 不读取、不保存 GitHub 凭据、OAuth 令牌、会话正文或 Runtime 日志。
+
+单次查询不保存程序路径。开启监控后，Windows 会加密保存用户确认的路径、文件摘要和登录指纹。文件暂时被占用时，应用会稍后重试。独立的 `copilot-runtime.exe` 移动或被新版本替换后，请核对来源和登录并重新授权。
 
 ## 未绑定自动监控时的单次查询
 

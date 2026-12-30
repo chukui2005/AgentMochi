@@ -8,7 +8,7 @@
 
 | 服务与来源 | 本版本能读什么 | 授权与失败处理 | 证据 |
 | --- | --- | --- | --- |
-| [Codex](https://developers.openai.com/codex/app-server/) | 本机 app-server 的 `account/rateLimits/read`，窗口与积分分列 | 用 ChatGPT 登录，核对 codex.exe 与账号。登录或程序变化先停止监控再授权，只有过期窗口时等待新读数 | 实测，限当时返回的单窗口与积分 |
+| [Codex](https://developers.openai.com/codex/app-server/) | 本机 app-server 的 `account/rateLimits/read`，窗口与积分分列 | 用 ChatGPT 登录，核对 codex.exe 与账号。同一 Store 安装[核验升级后继续监控](monitor.md#codex-与-github-copilot)。换账号或换程序须重新授权，窗口过期则等待新读数 | 实测，限当时返回的单窗口与积分 |
 | [DeepSeek](https://api-docs.deepseek.com/zh-cn/api/get-user-balance/) | `/user/balance` 按币种取总额，单列 API 可用性 | 保存 API Key。若缺总额请重试，赠金、充值金不再累加。不能从单一币种推断全部耗尽 | 实测，限当时返回的单一币种 |
 | [Claude Code](https://code.claude.com/docs/en/statusline) | 用户主动转发状态栏的 5 小时、7 天样本，已用比例换算剩余 | 按账号合并桥接配置。无样本或样本过期时检查状态栏，等待下一次事件，重复读取不延长有效期 | 离线验证 |
 | [GitHub Copilot](https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/usage-and-billing) | SDK `account.getQuota` 返回的请求数、比例或无限量 | 登录后核对 copilot-runtime.exe。空快照检查套餐和运行时版本，不把缺失当成零次 | 离线验证 |

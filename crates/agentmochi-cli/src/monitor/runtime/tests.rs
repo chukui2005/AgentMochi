@@ -74,6 +74,200 @@ fn grant(r: &Request<'_>, path: &str) -> Authorization {
     coordination::load_authorizations(r.root).pop().unwrap()
 }
 
+fn packaged_codex(root: &Path, version: &str) -> PathBuf {
+    let path = root
+        .join("WindowsApps")
+        .join(format!("OpenAI.Codex_{version}_x64__2p2nqsd0c76g0"))
+        .join(r"app\resources\codex.exe");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, version).unwrap();
+    path
+}
+
+fn package_root(exe: &Path) -> Result<PathBuf, VerificationError> {
+    Ok(exe.ancestors().nth(3).unwrap().to_owned())
+}
+
+fn prepare_codex_upgrade(r: &Request<'_>) -> (Authorization, PathBuf, PathBuf) {
+    let old = packaged_codex(r.root, "1.0.0.0");
+    let auth = grant(r, old.to_str().unwrap());
+    let next = packaged_codex(r.root, "2.0.0.0");
+    (auth, old, next)
+}
+
+#[test]
+fn codex_desktop_upgrade_keeps_the_login_and_schedule() {
+    fixture(Provider::Codex, |r, _, clock| {
+        let old = packaged_codex(r.root, "1.9.0.0");
+        let auth = grant(r, old.to_str().unwrap());
+        let row = crate::connections::inspect(r.root, r.store)
+            .unwrap()
+            .entries
+            .remove(0);
+        let seen = row.runtime.unwrap();
+        assert_eq!(Path::new(&seen.path), old);
+        fs::remove_file(old).unwrap();
+        // The second upgrade deliberately leaves the previous file in place.
+        for version in ["1.10.0.0", "2.0.0.0"] {
+            let next = packaged_codex(r.root, version);
+            let store = ConfigStore::new(r.root);
+            let config = store.load().unwrap();
+            let restarted = Request {
+                store: &store,
+                config: &config,
+                ..*r
+            };
+            let due = clock.get() + i64::from(config.refresh_seconds);
+            clock.set(due);
+            let result = restarted
+                .refresh_with_registry(
+                    auth.generation,
+                    false,
+                    || package_root(&next),
+                    |exe, _, identity| {
+                        assert_eq!(exe, next);
+                        assert_eq!(identity, Some([7; 32]));
+                        reading(Provider::Codex, clock.get(), 20)
+                    },
+                )
+                .unwrap();
+            assert_eq!(result.status, "ok");
+            assert_eq!(approved_path(r.root, &auth).as_deref(), next.to_str());
+            let binding = load(r.root, &auth).unwrap();
+            assert_eq!(
+                binding.executable,
+                inspect_executable(Provider::Codex, &binding.path)
+                    .unwrap()
+                    .1
+            );
+            assert!(due_accounts_now(r.root, &|| due).is_empty());
+            let manual = restarted
+                .refresh_with_registry(
+                    seen.generation,
+                    true,
+                    || package_root(&next),
+                    |exe, _, _| {
+                        assert_eq!(exe, next);
+                        reading(Provider::Codex, clock.get(), 30)
+                    },
+                )
+                .unwrap();
+            assert_eq!(manual.status, "ok");
+        }
+        let latest = PathBuf::from(approved_path(r.root, &auth).unwrap());
+        fs::write(&latest, b"same name, different file").unwrap();
+        let denied = r
+            .refresh_with_registry(
+                auth.generation,
+                true,
+                || package_root(&latest),
+                |_, _, _| unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(denied.status, "needs_auth");
+    });
+}
+
+#[test]
+fn codex_registration_gap_and_locked_update_retry_without_pausing() {
+    use std::os::windows::fs::OpenOptionsExt;
+    fixture(Provider::Codex, |r, _, clock| {
+        let (auth, old, next) = prepare_codex_upgrade(r);
+        fs::remove_file(&old).unwrap();
+        let lock = File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&next)
+            .unwrap();
+        let g = auth.generation;
+        let interval = i64::from(r.config.refresh_seconds);
+        for registration in [Err(VerificationError::Unavailable), package_root(&next)] {
+            clock.set(clock.get() + interval);
+            let state = r
+                .refresh_with_registry(g, false, || registration, |_, _, _| unreachable!())
+                .unwrap();
+            assert_eq!(state.status, "waiting");
+            assert_eq!(state.last_success_unix, Some(1000));
+            assert_eq!(approved_path(r.root, &auth).as_deref(), old.to_str());
+            let s = coordination::load_schedule(r.root, auth.provider, auth.account_id).unwrap();
+            assert_eq!(s.failures, 0);
+            assert_eq!(s.next_attempt_unix, Some(clock.get() + interval));
+        }
+        drop(lock);
+        clock.set(clock.get() + interval);
+        let state = r
+            .refresh_with_registry(
+                g,
+                false,
+                || package_root(&next),
+                |_, _, _| reading(Provider::Codex, clock.get(), 40),
+            )
+            .unwrap();
+        assert_eq!(state.status, "ok");
+    });
+}
+
+#[test]
+fn codex_upgrade_never_commits_after_a_failed_read_or_login_change() {
+    fixture(Provider::Codex, |r, _, clock| {
+        let (auth, _, next) = prepare_codex_upgrade(r);
+        let file = binding_path(r.root, auth.account_id);
+        let original = fs::read(&file).unwrap();
+        let g = auth.generation;
+        clock.set(2000);
+        for status in ["timeout", "rate_limited"] {
+            let result = r
+                .refresh_with_registry(g, true, || package_root(&next), |_, _, _| failed(status))
+                .unwrap();
+            assert_eq!(result.status, status);
+            assert_eq!(result.last_success_unix, Some(1000));
+            assert_eq!(fs::read(&file).unwrap(), original);
+        }
+        assert_eq!(
+            r.refresh_with_registry(g, true, || unreachable!(), |_, _, _| unreachable!()),
+            Err(State::Limited)
+        );
+        clock.set(5000);
+        let changed = r
+            .refresh_with_registry(
+                g,
+                false,
+                || package_root(&next),
+                |_, _, _| (reading(Provider::Codex, clock.get(), 99).0, Some([8; 32])),
+            )
+            .unwrap();
+        assert_eq!(changed.status, "needs_auth");
+        assert_eq!(
+            changed.metrics,
+            reading(Provider::Codex, 1000, 10).0.metrics
+        );
+        assert_eq!(fs::read(&file).unwrap(), original);
+        assert!(approved_path(r.root, &auth).is_none());
+        assert!(due_accounts_now(r.root, &|| 50000).is_empty());
+    });
+}
+
+#[test]
+fn codex_renewal_does_not_restore_a_revoked_grant() {
+    fixture(Provider::Codex, |r, _, clock| {
+        let (auth, _, next) = prepare_codex_upgrade(r);
+        clock.set(2000);
+        let result = r.refresh_with_registry(
+            auth.generation,
+            false,
+            || package_root(&next),
+            |_, _, _| {
+                disable(r.root, r.store, auth.account_id).unwrap();
+                reading(Provider::Codex, clock.get(), 90)
+            },
+        );
+        assert_eq!(result, Err(State::Changed));
+        assert!(coordination::load_authorizations(r.root).is_empty());
+        assert!(!binding_path(r.root, auth.account_id).exists());
+        assert!(cache::read_snapshot(r.root, auth.provider, auth.account_id).is_none());
+    });
+}
+
 #[test]
 fn grants_survive_restart_and_refresh_only_when_due() {
     for p in [Provider::Codex, Provider::GithubCopilot] {
@@ -142,8 +336,8 @@ fn grants_survive_restart_and_refresh_only_when_due() {
             );
             assert!(due_accounts_now(root, &|| clock.get()).is_empty());
             assert_eq!(
-                refresh_now(root, &store, &config, r.account, "other.exe", r.now),
-                Err(State::RuntimeChanged)
+                refresh_now(root, &store, &config, r.account, g + 1, r.now),
+                Err(State::Changed)
             );
             let stale = r
                 .refresh(g, true, |_, _, _| {
@@ -167,28 +361,63 @@ fn grants_survive_restart_and_refresh_only_when_due() {
             }
             let next = grant(r, path);
             assert!(next.generation > g);
-            assert!(r.refresh(g, true, |_, _, _| unreachable!()).is_err());
+            let service = crate::connections::service(root.to_owned());
+            assert!(matches!(
+                service(Job::RefreshRuntime(r.account.clone(), g)),
+                Err(State::Changed)
+            ));
         });
     }
 }
 
 #[test]
-fn changed_executable_and_corrupted_grants_cannot_launch() {
-    for corrupted in [false, true] {
-        fixture(Provider::Codex, |r, path, clock| {
+fn unregistered_runtimes_never_follow_moved_files_or_replacements() {
+    for provider in [Provider::Codex, Provider::GithubCopilot] {
+        for change in ["moved", "replaced", "corrupt"] {
+            fixture(provider, |r, path, clock| {
+                let auth = grant(r, path);
+                match change {
+                    "moved" => fs::rename(path, r.root.join("next.exe")).unwrap(),
+                    "replaced" => fs::write(path, b"replacement").unwrap(),
+                    _ => fs::write(binding_path(r.root, auth.account_id), b"invalid").unwrap(),
+                }
+                clock.set(2500);
+                let result = r
+                    .refresh_with_registry(
+                        auth.generation,
+                        false,
+                        || unreachable!("ordinary files must not search for packages"),
+                        |_, _, _| unreachable!(),
+                    )
+                    .unwrap();
+                assert_eq!(result.status, "needs_auth");
+                assert!(approved_path(r.root, &auth).is_none());
+                assert!(due_accounts_now(r.root, &|| 50000).is_empty());
+            });
+        }
+    }
+}
+
+#[test]
+fn pinned_runtime_in_use_waits_but_still_checks_its_digest_after_unlock() {
+    use std::os::windows::fs::OpenOptionsExt;
+    for provider in [Provider::Codex, Provider::GithubCopilot] {
+        fixture(provider, |r, path, clock| {
             let auth = grant(r, path);
-            if corrupted {
-                fs::write(binding_path(r.root, auth.account_id), b"invalid").unwrap();
-            } else {
-                fs::write(path, b"replacement").unwrap();
-            }
-            clock.set(2500);
-            let result = r
+            let lock = File::options().read(true).share_mode(0).open(path).unwrap();
+            clock.set(2000);
+            let busy = r
                 .refresh(auth.generation, false, |_, _, _| unreachable!())
                 .unwrap();
-            assert_eq!(result.status, "needs_auth");
-            assert!(approved_path(r.root, &auth).is_none());
-            assert!(due_accounts_now(r.root, &|| 50000).is_empty());
+            assert_eq!(busy.status, "waiting");
+            assert_eq!(approved_path(r.root, &auth).as_deref(), Some(path));
+            drop(lock);
+            fs::write(path, b"replacement").unwrap();
+            clock.set(3000);
+            let denied = r
+                .refresh(auth.generation, false, |_, _, _| unreachable!())
+                .unwrap();
+            assert_eq!(denied.status, "needs_auth");
         });
     }
 }
@@ -230,7 +459,7 @@ fn paused_login_cannot_be_reactivated_by_a_test_or_manual_refresh() {
                 Err(State::RuntimeConflict)
             ));
             assert!(matches!(
-                service(Job::RefreshRuntime(r.account.clone(), path.into())),
+                service(Job::RefreshRuntime(r.account.clone(), auth.generation)),
                 Err(State::RuntimeChanged)
             ));
             let schedule = coordination::load_schedule(r.root, p, r.account.id).unwrap();
@@ -360,7 +589,7 @@ fn windows_short_folder_names_match_only_the_same_program() {
     let short =
         PathBuf::from(String::from_utf16(&dest[..count as usize]).unwrap()).join("codex.exe");
     let raw = short.to_str().unwrap();
-    assert!(inspect_executable(Provider::Codex, raw).is_some());
+    assert!(inspect_executable(Provider::Codex, raw).is_ok());
     assert!(!same_local_path(
         raw,
         dir.join("other.exe").to_str().unwrap()

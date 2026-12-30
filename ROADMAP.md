@@ -47,6 +47,10 @@ v0.0.25–v0.0.31 为本地里程碑，累计改动合入 v0.1.0。v0.0.27 已�
 
 v0.0.29 复核九家接入。Codex 与 DeepSeek 沿用 v0.0.24 实测结果，五家仅有离线验证，两家来源受阻。实测累计 2/9，维持原门槛。v0.0.30 在 Windows 11 单屏完成同机驻留对照、隐私与资源回收复审。v0.0.31 完成本地 CI 与签名预发布演练，归档 11 个已验收变更。v0.1.0 直接进入正式版。后续由有条件的参与者按服务补充对账记录，跨屏与干净系统继续独立跟踪。
 
+## 未发布修复
+
+- [x] [Codex 升级后延续后台监控](openspec/changes/follow-codex-package-upgrades/proposal.md)。同一 Microsoft Store 安装通过程序与登录核验后继续刷新。已暂停的授权和其他程序变更仍按[监控说明](docs/monitor.md)处理。
+
 ## 验收边界
 
 v0.0.16–24 为 [Windows x64 开发预发布](https://github.com/chukui2005/AgentMochi/releases)。[分发验证](docs/releases/distribution.md)中，隔离升级与回退记录来自 v0.0.20。v0.0.21 仅执行自动化测试和公开附件元数据核对。干净系统验收还未完成。WinGet 清单只做本地验证。
