@@ -7,6 +7,7 @@ pub mod balance;
 pub mod cache;
 pub mod claude;
 pub mod codex;
+mod codex_oauth;
 mod codex_package;
 pub mod connections;
 pub mod coordination;

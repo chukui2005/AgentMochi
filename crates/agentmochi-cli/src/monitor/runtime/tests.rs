@@ -5,6 +5,31 @@ use agentmochi_adapters::{CopilotMetricKind, CopilotQuotaLimit, CreditsState};
 use agentmochi_windows::connections::Job;
 use std::cell::Cell;
 
+mod oauth;
+
+// Encode the pre-OAuth shape independently of the current grant writer.
+fn seal_legacy(auth: &Authorization, binding: &Binding) -> Vec<u8> {
+    agentmochi_core::credentials::seal_runtime(
+        &serde_json::to_vec(auth).unwrap(),
+        &serde_json::to_vec(binding).unwrap(),
+    )
+    .unwrap()
+}
+
+fn approved_path(root: &Path, auth: &Authorization) -> Option<String> {
+    match inspect_grant(root, auth).0?.source {
+        RuntimeSource::Program(path) => Some(path),
+        RuntimeSource::CodexOAuth => None,
+    }
+}
+
+fn program_binding(root: &Path, auth: &Authorization) -> Binding {
+    let Grant::Program(binding) = load(root, auth).unwrap() else {
+        panic!("expected a program grant");
+    };
+    binding
+}
+
 fn reading(p: Provider, at: i64, used: i32) -> Reading {
     let metric = match p {
         Provider::Codex => SafeMetric::Cli(CliMetric::Quota {
@@ -61,6 +86,10 @@ fn fixture(p: Provider, test: impl FnOnce(&Request<'_>, &str, &Cell<i64>)) {
             config: &config,
             account: &account,
             now: &|| clock.get(),
+            oauth: codex_oauth::Reader {
+                home: &|| panic!("unexpected OAuth read"),
+                transport: &LazyHttp::default(),
+            },
         },
         exe.to_str().unwrap(),
         &clock,
@@ -108,7 +137,7 @@ fn codex_desktop_upgrade_keeps_the_login_and_schedule() {
             .entries
             .remove(0);
         let seen = row.runtime.unwrap();
-        assert_eq!(Path::new(&seen.path), old);
+        assert!(matches!(seen.source, RuntimeSource::Program(ref path) if Path::new(path) == old));
         fs::remove_file(old).unwrap();
         // The second upgrade deliberately leaves the previous file in place.
         for version in ["1.10.0.0", "2.0.0.0"] {
@@ -136,7 +165,7 @@ fn codex_desktop_upgrade_keeps_the_login_and_schedule() {
                 .unwrap();
             assert_eq!(result.status, "ok");
             assert_eq!(approved_path(r.root, &auth).as_deref(), next.to_str());
-            let binding = load(r.root, &auth).unwrap();
+            let binding = program_binding(r.root, &auth);
             assert_eq!(
                 binding.executable,
                 inspect_executable(Provider::Codex, &binding.path)
@@ -796,7 +825,7 @@ fn same_version_refresh_replaces_legacy_alias_with_long_path() {
     fixture(Provider::Codex, |r, _, clock| {
         let old = packaged_codex(r.root, "1.0.0.0");
         let auth = grant(r, old.to_str().unwrap());
-        let mut binding = load(r.root, &auth).unwrap();
+        let mut binding = program_binding(r.root, &auth);
         let alias = short_name(old.parent().unwrap()).join("codex.exe");
         let short_dir = package_root(&alias).unwrap();
         if short_dir
@@ -809,7 +838,7 @@ fn same_version_refresh_replaces_legacy_alias_with_long_path() {
         }
         binding.path = alias.to_str().unwrap().to_owned();
         let file = binding_path(r.root, auth.account_id);
-        fs::write(&file, seal(&auth, &binding).unwrap()).unwrap();
+        fs::write(&file, seal_legacy(&auth, &binding)).unwrap();
         let refresh = |path: &Path| {
             r.refresh_with_registry(
                 auth.generation,
@@ -824,7 +853,7 @@ fn same_version_refresh_replaces_legacy_alias_with_long_path() {
         };
         clock.set(2000);
         assert_eq!(refresh(&old).status, "ok");
-        let current = load(r.root, &auth).unwrap();
+        let current = program_binding(r.root, &auth);
         assert_eq!(Path::new(&current.path), old);
         assert_eq!(current.executable, binding.executable);
         assert_eq!(current.identity, binding.identity);
@@ -847,13 +876,13 @@ fn previous_short_parent_still_identifies_the_same_store_installation() {
         let old = packaged_codex(&parent, "1.0.0.0");
         let short = short_name(&parent).join(old.strip_prefix(&parent).unwrap());
         let auth = grant(r, short.to_str().unwrap());
-        let mut original = load(r.root, &auth).unwrap();
+        let mut original = program_binding(r.root, &auth);
         assert_eq!(Path::new(&original.path), old);
         // Reproduce a pre-upgrade grant that persisted the literal short name.
         original.path = short.to_str().unwrap().to_owned();
         fs::write(
             binding_path(r.root, auth.account_id),
-            seal(&auth, &original).unwrap(),
+            seal_legacy(&auth, &original),
         )
         .unwrap();
         fs::remove_file(&old).unwrap();

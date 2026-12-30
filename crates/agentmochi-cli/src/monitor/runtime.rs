@@ -3,12 +3,12 @@
 //! a successful one-off test authorizes a later background process.
 use super::*;
 use crate::{
-    codex_package,
+    codex_oauth, codex_package,
     local_program::{VerificationError, local_path},
     runtime_reading::{Identity, Reading, failed},
 };
 use agentmochi_core::config::ConfigWriter;
-use agentmochi_windows::connections::State;
+use agentmochi_windows::connections::{ApprovedRuntime, RuntimeSource, State};
 use ring::digest;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -28,6 +28,15 @@ struct Binding {
     identity: Identity,
 }
 
+// Existing protected program records have no tag. The two exact, disjoint
+// shapes prevent an executable path from ever authorizing an OAuth read.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Grant {
+    Program(Binding),
+    CodexOAuth(codex_oauth::Binding),
+}
+
 fn binding_path(root: &Path, id: u64) -> PathBuf {
     root.join("monitor")
         .join("runtimes")
@@ -37,7 +46,7 @@ fn binding_path(root: &Path, id: u64) -> PathBuf {
 const MAX_BINDING: u64 = 32 * 1024;
 
 #[cfg(windows)]
-fn seal(auth: &Authorization, binding: &Binding) -> Option<Vec<u8>> {
+fn seal(auth: &Authorization, binding: &Grant) -> Option<Vec<u8>> {
     agentmochi_core::credentials::seal_runtime(
         &serde_json::to_vec(auth).ok()?,
         &serde_json::to_vec(binding).ok()?,
@@ -47,7 +56,7 @@ fn seal(auth: &Authorization, binding: &Binding) -> Option<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn load(root: &Path, auth: &Authorization) -> Option<Binding> {
+fn load(root: &Path, auth: &Authorization) -> Option<Grant> {
     let mut bytes = Vec::new();
     File::open(binding_path(root, auth.account_id))
         .ok()?
@@ -64,23 +73,38 @@ fn load(root: &Path, auth: &Authorization) -> Option<Binding> {
 }
 
 #[cfg(not(windows))]
-fn seal(_: &Authorization, _: &Binding) -> Option<Vec<u8>> {
+fn seal(_: &Authorization, _: &Grant) -> Option<Vec<u8>> {
     None
 }
 #[cfg(not(windows))]
-fn load(_: &Path, _: &Authorization) -> Option<Binding> {
+fn load(_: &Path, _: &Authorization) -> Option<Grant> {
     None
 }
 
-pub(crate) fn approved_path(root: &Path, auth: &Authorization) -> Option<String> {
-    if !supports(auth.provider) {
-        return None;
+/// Use one schedule snapshot for both the displayed source and its authorization state.
+pub(crate) fn inspect_grant(root: &Path, auth: &Authorization) -> (Option<ApprovedRuntime>, bool) {
+    let Some(schedule) = coordination::load_schedule(root, auth.provider, auth.account_id)
+        .filter(|s| s.generation == auth.generation)
+    else {
+        return (None, false);
+    };
+    let paused = schedule.paused_until_reauth;
+    let codex = auth.provider == Provider::Codex;
+    if !codex && paused {
+        return (None, false);
     }
-    let schedule = coordination::load_schedule(root, auth.provider, auth.account_id)?;
-    if schedule.generation != auth.generation || schedule.paused_until_reauth {
-        return None;
-    }
-    Some(load(root, auth)?.path)
+    let source = match load(root, auth) {
+        Some(Grant::Program(b)) if !paused => RuntimeSource::Program(b.path),
+        Some(Grant::CodexOAuth(_)) if codex => RuntimeSource::CodexOAuth,
+        _ => return (None, paused),
+    };
+    (
+        Some(ApprovedRuntime {
+            source,
+            generation: auth.generation,
+        }),
+        paused,
+    )
 }
 
 pub(super) fn forget(root: &Path, id: u64) -> io::Result<()> {
@@ -224,6 +248,30 @@ enum PendingRead {
     },
 }
 
+struct RuntimeRead {
+    result: QueryResult,
+    grant: Option<Grant>,
+    retry_after_seconds: Option<u64>,
+}
+
+fn oauth_failure(error: codex_oauth::Error) -> (&'static str, Option<u64>) {
+    use agentmochi_adapters::{BalanceError as B, TransportError as T};
+    use codex_oauth::Error::*;
+    let status = match error {
+        Unavailable | Expired => "waiting",
+        Changed => "identity_changed",
+        InvalidLogin | Service(B::Unauthorized | B::Forbidden) => "needs_auth",
+        NoReading | Service(B::NoUsableData) => "no_reading",
+        Service(B::RateLimited {
+            retry_after_seconds,
+        }) => return ("rate_limited", retry_after_seconds),
+        Service(B::Transport(T::Timeout)) => "timeout",
+        Service(B::Transport(T::Network)) => "network_error",
+        Service(_) => "error",
+    };
+    (status, None)
+}
+
 impl Binding {
     fn new(provider: Provider, path: &str, pinned: PinnedExecutable, identity: Identity) -> Self {
         // A short alias can disappear with its versioned package directory.
@@ -287,6 +335,7 @@ struct Request<'a> {
     config: &'a Config,
     account: &'a Account,
     now: &'a dyn Fn() -> i64,
+    oauth: codex_oauth::Reader<'a>,
 }
 
 fn query(exe: &Path, request: &Request<'_>, expected: Option<Identity>) -> Reading {
@@ -309,20 +358,45 @@ pub(crate) fn enable(
     store: &ConfigStore,
     config: &Config,
     account: &Account,
-    path: &str,
+    source: &RuntimeSource,
     now: &dyn Fn() -> i64,
 ) -> Result<(), State> {
+    let http = LazyHttp::default();
+    let request = Request {
+        root,
+        store,
+        config,
+        account,
+        now,
+        oauth: codex_oauth::Reader::new(&http),
+    };
+    match source {
+        RuntimeSource::Program(path) => request.enroll(path.trim(), query)?,
+        RuntimeSource::CodexOAuth => {
+            request.connect_oauth(false)?;
+        }
+    }
+    // Set the initial alert baseline without popping a notification on setup.
+    let _ = crate::risk::process_account_alert_at(root, account, now(), false, false, false);
+    Ok(())
+}
+
+pub(crate) fn test_oauth(
+    root: &Path,
+    store: &ConfigStore,
+    config: &Config,
+    account: &Account,
+    now: &dyn Fn() -> i64,
+) -> Result<QueryResult, State> {
     Request {
         root,
         store,
         config,
         account,
         now,
+        oauth: codex_oauth::Reader::new(&LazyHttp::default()),
     }
-    .enroll(path, query)?;
-    // Set the initial alert baseline without popping a notification on setup.
-    let _ = crate::risk::process_account_alert_at(root, account, now(), false, false, false);
-    Ok(())
+    .connect_oauth(true)
 }
 
 pub(crate) fn refresh_now(
@@ -344,6 +418,7 @@ pub(crate) fn refresh_now(
         config,
         account,
         now,
+        oauth: codex_oauth::Reader::new(&LazyHttp::default()),
     }
     .refresh(generation, true, query)
 }
@@ -355,6 +430,7 @@ pub(super) fn poll(
     account: &Account,
     generation: u64,
     now: &dyn Fn() -> i64,
+    transport: &dyn Transport,
 ) -> QueryResult {
     Request {
         root,
@@ -362,6 +438,7 @@ pub(super) fn poll(
         config,
         account,
         now,
+        oauth: codex_oauth::Reader::new(transport),
     }
     .refresh(generation, false, query)
     .unwrap_or_else(|state| {
@@ -425,6 +502,53 @@ impl Request<'_> {
         path: &str,
         read: impl FnOnce(&Path, &Self, Option<Identity>) -> Reading,
     ) -> Result<(), State> {
+        self.connect(false, || {
+            let provider = self.account.provider;
+            let pinned = inspect_executable(provider, path).map_err(|_| State::InvalidPath)?;
+            if pinned.size == 0 {
+                return Err(State::InvalidPath);
+            }
+            let (result, identity) = read(Path::new(path), self, None);
+            let grant = identity.map(|id| Grant::Program(Binding::new(provider, path, pinned, id)));
+            Ok(RuntimeRead {
+                result,
+                grant,
+                retry_after_seconds: None,
+            })
+        })
+        .map(|_| ())
+    }
+
+    fn connect_oauth(&self, once: bool) -> Result<QueryResult, State> {
+        if self.account.provider != Provider::Codex {
+            return Err(State::Unsupported);
+        }
+        self.connect(once, || Ok(self.read_oauth(None)))
+    }
+
+    fn read_oauth(&self, expected: Option<codex_oauth::Binding>) -> RuntimeRead {
+        match self.oauth.read(expected, self.now) {
+            Ok((result, binding)) => RuntimeRead {
+                result,
+                grant: Some(Grant::CodexOAuth(binding)),
+                retry_after_seconds: None,
+            },
+            Err(error) => {
+                let (status, retry_after_seconds) = oauth_failure(error);
+                RuntimeRead {
+                    result: failed(status).0,
+                    grant: None,
+                    retry_after_seconds,
+                }
+            }
+        }
+    }
+
+    fn connect(
+        &self,
+        once: bool,
+        read: impl FnOnce() -> Result<RuntimeRead, State>,
+    ) -> Result<QueryResult, State> {
         let (root, provider, id) = (self.root, self.account.provider, self.account.id);
         if !supports(provider) {
             return Err(State::Unsupported);
@@ -437,25 +561,22 @@ impl Request<'_> {
         if schedule.manual_rate_limit_wait(start).is_some() {
             return Err(State::Limited);
         }
-        let pinned = inspect_executable(provider, path).map_err(|_| State::InvalidPath)?;
-        if pinned.size == 0 {
-            return Err(State::InvalidPath);
-        }
-        let (result, identity) = read(Path::new(path), self, None);
+        let RuntimeRead {
+            result,
+            grant,
+            retry_after_seconds,
+        } = read()?;
         let time = (self.now)();
         let (_monitor, config_guard) = self.commit_locks()?;
         let mut entries = self.available()?;
         if result.status != "ok" {
             return Err(match result.status.as_str() {
-                "identity_changed" | "needs_auth" => State::Auth,
-                "unsupported" => State::Unsupported,
-                "timeout" => State::Timeout,
-                "no_reading" => State::NoReading,
+                "identity_changed" | "waiting" => State::Auth,
                 "rate_limited" => {
                     schedule.record(
                         time,
                         AttemptOutcome::RateLimited {
-                            retry_after_seconds: None,
+                            retry_after_seconds,
                         },
                         0,
                     );
@@ -463,10 +584,13 @@ impl Request<'_> {
                         .map_err(|_| State::Failed)?;
                     State::Limited
                 }
-                _ => State::Failed,
+                status => crate::connections::classify(status),
             });
         }
-        let binding = Binding::new(provider, path, pinned, identity.ok_or(State::Auth)?);
+        let binding = grant.ok_or(State::Auth)?;
+        if once {
+            return Ok(result);
+        }
         let generation = coordination::now_ns().max(schedule.generation.saturating_add(1));
         let auth = Authorization {
             provider,
@@ -493,12 +617,12 @@ impl Request<'_> {
             }
             coordination::save_authorizations(root, &entries).map_err(|_| State::Failed)
         })();
-        if commit.is_err() {
+        if let Err(error) = commit {
             let _ = forget(root, id);
             if let Some(restore) = rollback {
                 restore().map_err(|_| State::Failed)?;
             }
-            return commit;
+            return Err(error);
         }
         drop(config_guard);
         coordination::remove_marker(root, provider, id);
@@ -510,7 +634,7 @@ impl Request<'_> {
             time,
             &result.metrics,
         );
-        Ok(())
+        Ok(result)
     }
 
     fn refresh(
@@ -549,30 +673,44 @@ impl Request<'_> {
             account_id: id,
             generation,
         };
-        let verified = load(root, &auth)
-            .ok_or(VerificationError::Untrusted)
-            .and_then(|binding| binding.verify(provider, registered));
-        let attempt = match verified {
-            Ok(program) => {
+        let mut retry_after_seconds = None;
+        let attempt = match load(root, &auth) {
+            Some(Grant::CodexOAuth(binding)) if provider == Provider::Codex => {
                 if !self.active(generation) {
                     return Err(State::Changed);
                 }
-                let binding = program.binding;
-                let (result, identity) =
-                    read(Path::new(&binding.path), self, Some(binding.identity));
-                match result.status.as_str() {
-                    "ok" if identity != Some(binding.identity) => {
-                        PendingRead::Complete(failed("identity_changed").0)
-                    }
-                    "ok" if program.renew_binding => {
-                        let sealed = seal(&auth, &binding).ok_or(State::Failed)?;
-                        PendingRead::Rebind { result, sealed }
-                    }
-                    _ => PendingRead::Complete(result),
+                let read = self.read_oauth(Some(binding));
+                retry_after_seconds = read.retry_after_seconds;
+                if read.result.status == "waiting" {
+                    PendingRead::Waiting
+                } else {
+                    PendingRead::Complete(read.result)
                 }
             }
-            Err(VerificationError::Unavailable) => PendingRead::Waiting,
-            Err(VerificationError::Untrusted) => PendingRead::Complete(failed("needs_auth").0),
+            Some(Grant::Program(binding)) => match binding.verify(provider, registered) {
+                Ok(program) => {
+                    if !self.active(generation) {
+                        return Err(State::Changed);
+                    }
+                    let binding = program.binding;
+                    let (result, identity) =
+                        read(Path::new(&binding.path), self, Some(binding.identity));
+                    match result.status.as_str() {
+                        "ok" if identity != Some(binding.identity) => {
+                            PendingRead::Complete(failed("identity_changed").0)
+                        }
+                        "ok" if program.renew_binding => {
+                            let sealed =
+                                seal(&auth, &Grant::Program(binding)).ok_or(State::Failed)?;
+                            PendingRead::Rebind { result, sealed }
+                        }
+                        _ => PendingRead::Complete(result),
+                    }
+                }
+                Err(VerificationError::Unavailable) => PendingRead::Waiting,
+                Err(VerificationError::Untrusted) => PendingRead::Complete(failed("needs_auth").0),
+            },
+            _ => PendingRead::Complete(failed("needs_auth").0),
         };
         let time = (self.now)();
         let (_monitor, config_guard) = self.commit_locks()?;
@@ -601,7 +739,7 @@ impl Request<'_> {
             "ok" => AttemptOutcome::Success,
             "identity_changed" | "needs_auth" | "unsupported" => AttemptOutcome::AuthFailure,
             "rate_limited" => AttemptOutcome::RateLimited {
-                retry_after_seconds: None,
+                retry_after_seconds,
             },
             "timeout" | "network_error" => AttemptOutcome::NetworkFailure,
             _ => AttemptOutcome::OtherFailure,

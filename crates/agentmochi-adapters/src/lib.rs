@@ -19,7 +19,7 @@ pub use copilot::{
 };
 pub use endpoint::{BalanceTarget, Scope};
 pub use error::{BalanceError, TransportError};
-pub use fetch::{fetch_balance, fetch_glm_quota};
+pub use fetch::{fetch_balance, fetch_codex_usage, fetch_glm_quota};
 pub use glm::{GlmKind, GlmLimit, GlmQuotaReport, parse_glm};
 pub use parse::{
     BalanceAmount, BalanceMetric, BalanceReport, CreditsInfo, Currency, KeyLimitInfo,

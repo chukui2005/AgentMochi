@@ -7,7 +7,7 @@ use agentmochi_core::{
     credentials::AuthorizedCredential,
     model::{Account, Provider},
 };
-use agentmochi_windows::connections::{ApprovedRuntime, Connector, Entry, Job, Report, State};
+use agentmochi_windows::connections::{Connector, Entry, Job, Report, State};
 use std::{
     env,
     path::{Path, PathBuf},
@@ -87,17 +87,18 @@ pub(crate) fn inspect(root: &Path, store: &ConfigStore) -> Result<Report, State>
         } else {
             None
         };
-        let runtime = binding.and_then(|auth| {
-            Some(ApprovedRuntime {
-                path: monitor::runtime::approved_path(root, auth)?,
-                generation: auth.generation,
-            })
-        });
+        let (runtime, paused) = match binding {
+            Some(auth) if monitor::runtime::supports(provider) => {
+                monitor::runtime::inspect_grant(root, auth)
+            }
+            Some(auth) if provider.uses_api_key() => (None, paused(root, auth)),
+            _ => (None, false),
+        };
         report.entries.push(Entry {
             runtime,
             account,
             monitoring: binding.is_some(),
-            paused: provider.uses_api_key() && binding.is_some_and(|a| paused(root, a)),
+            paused,
             target,
             bridge,
         });
@@ -105,7 +106,7 @@ pub(crate) fn inspect(root: &Path, store: &ConfigStore) -> Result<Report, State>
     Ok(report)
 }
 
-fn classify(status: &str) -> State {
+pub(crate) fn classify(status: &str) -> State {
     match status {
         "ok" => State::Success,
         "needs_auth" => State::Auth,
@@ -256,6 +257,7 @@ fn run(root: &Path, job: Job) -> Result<Report, State> {
     let config = store.load().map_err(|_| State::Changed)?;
     let account = match &job {
         Job::Test(a, _)
+        | Job::TestCodexOAuth(a)
         | Job::SaveKey(a, _)
         | Job::RefreshRuntime(a, _)
         | Job::Enable(a, _)
@@ -272,11 +274,11 @@ fn run(root: &Path, job: Job) -> Result<Report, State> {
             save_key(root, &store, a, key)?;
             State::KeySaved
         }
-        Job::EnableRuntime(_, interval, ref path) => {
+        Job::EnableRuntime(_, interval, ref source) => {
             if config.refresh_seconds != interval {
                 return Err(State::Changed);
             }
-            monitor::runtime::enable(root, &store, &config, account, path.trim(), &now_unix)?;
+            monitor::runtime::enable(root, &store, &config, account, source, &now_unix)?;
             State::Enabled
         }
         Job::RefreshRuntime(_, generation) => {
@@ -288,6 +290,20 @@ fn run(root: &Path, job: Job) -> Result<Report, State> {
             } else {
                 classify(&result.status)
             }
+        }
+        Job::TestCodexOAuth(_) => {
+            let result = monitor::runtime::test_oauth(root, &store, &config, account, &now_unix)?;
+            let observed = result.last_success_unix.ok_or(State::NoReading)?;
+            session = Some(
+                summary::encode_session_metrics(
+                    account,
+                    observed,
+                    crate::cache::fresh_until(observed, config.refresh_seconds),
+                    result.metrics,
+                )
+                .ok_or(State::Failed)?,
+            );
+            State::Success
         }
         Job::Test(_, ref path) => {
             if monitor::runtime::supports(account.provider)
@@ -599,7 +615,15 @@ mod tests {
                 Some(State::InvalidPath)
             );
             assert_eq!(
-                run(root, Job::EnableRuntime(a.clone(), 180, "cmd.exe".into())).err(),
+                run(
+                    root,
+                    Job::EnableRuntime(
+                        a.clone(),
+                        180,
+                        agentmochi_windows::connections::RuntimeSource::Program("cmd.exe".into())
+                    )
+                )
+                .err(),
                 Some(State::InvalidPath)
             );
             assert_eq!(

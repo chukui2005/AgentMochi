@@ -40,6 +40,7 @@ dependencies = [
  "agentmochi-core",
  "agentmochi-ui",
  "agentmochi-windows",
+ "base64 0.22.1",
  "copilot-sdk",
  "crc32fast",
  "image",

@@ -5,6 +5,7 @@ use crate::{
     error::BalanceError,
     glm::{GlmQuotaReport, parse_glm},
     parse::{BalanceReport, parse},
+    quota::{CodexQuotaReport, parse_codex_usage},
     transport::{Transport, TransportRequest},
 };
 
@@ -37,6 +38,19 @@ pub fn fetch_glm_quota(
     let response = transport.get(&request)?;
     check_status(response.status, response.retry_after_seconds)?;
     parse_glm(&response.body)
+}
+
+/// 只能使用令牌所属工作区查询 Codex，不复用通用密钥接口。
+pub fn fetch_codex_usage(
+    transport: &dyn Transport,
+    token: &[u8],
+    account_id: &str,
+    user_id: &str,
+) -> Result<CodexQuotaReport, BalanceError> {
+    let request = TransportRequest::codex_usage(token, account_id)?;
+    let response = transport.get(&request)?;
+    check_status(response.status, response.retry_after_seconds)?;
+    parse_codex_usage(&response.body, account_id, user_id)
 }
 
 /// 只接受 200；其余状态按类别转换，不读取或转发响应正文。

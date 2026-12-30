@@ -541,10 +541,24 @@ pub(crate) fn encode_session(
     }
     let mut metrics = crate::report::quota_metrics(&result.details);
     metrics.extend(crate::report::codex_credits_metrics(&result.credits));
+    encode_session_metrics(
+        account,
+        result.observed_at_unix?,
+        result.expires_at_unix?,
+        metrics,
+    )
+}
+
+pub(crate) fn encode_session_metrics(
+    account: &Account,
+    observed: i64,
+    expires: i64,
+    metrics: Vec<SafeMetric>,
+) -> Option<String> {
     let reading = SessionReading {
         account: account.clone(),
-        observed: result.observed_at_unix?,
-        expires: result.expires_at_unix?,
+        observed,
+        expires,
         metrics,
     };
     serde_json::to_string(&reading)

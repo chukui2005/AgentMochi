@@ -37,8 +37,8 @@ pub(super) fn access_note(provider: Provider, en: bool) -> &'static str {
             "Set up the Claude Code status line to read its local 5-hour and 7-day samples.",
         ),
         Provider::Codex => (
-            "请先用 ChatGPT 登录 Codex，再选择本机 codex.exe 查询额度和积分。",
-            "Sign in to Codex with ChatGPT, then choose codex.exe to check limits and credits.",
+            "先用 ChatGPT 登录 Codex，再选本机程序或 OAuth 查询额度和积分。",
+            "Sign in to Codex with ChatGPT. Choose the local app or OAuth to check limits and credits.",
         ),
         Provider::GithubCopilot => (
             "请先登录 GitHub Copilot，再选择本机 copilot-runtime.exe 查询高级请求额度。",

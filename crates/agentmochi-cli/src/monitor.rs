@@ -669,7 +669,7 @@ pub fn run_account_once<T: Transport + Sync>(
         };
     }
     let result = if runtime::supports(account.provider) {
-        runtime::poll(root, &store, &config, account, generation, now)
+        runtime::poll(root, &store, &config, account, generation, now, transport)
     } else if account.provider == Provider::ClaudeCode {
         run_claude_background(root, &store, &config, account, generation, now)
     } else {

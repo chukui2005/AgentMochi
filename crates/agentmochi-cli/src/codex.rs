@@ -567,12 +567,7 @@ fn monitor_session(
     );
     connection.shutdown();
     match result {
-        Ok(CodexQuotaOutcome::Limits(report)) => {
-            let details: Vec<_> = report.windows.into_iter().map(QuotaDetail::new).collect();
-            let mut metrics = quota_metrics(&details);
-            metrics.extend(codex_credits_metrics(&report.credits));
-            login.finish(metrics, now())
-        }
+        Ok(CodexQuotaOutcome::Limits(report)) => verified_reading(login, report, now()),
         Err(CodexError::IdentityChanged) => failed("identity_changed"),
         Ok(CodexQuotaOutcome::NeedsAuth) | Err(CodexError::AuthRequired) => failed("needs_auth"),
         Ok(CodexQuotaOutcome::Unsupported) => failed("unsupported"),
@@ -581,6 +576,17 @@ fn monitor_session(
         Err(CodexError::RateLimited) => failed("rate_limited"),
         Err(_) => failed("error"),
     }
+}
+
+pub(crate) fn verified_reading(
+    login: LoginCheck,
+    report: CodexQuotaReport,
+    observed: i64,
+) -> Reading {
+    let details: Vec<_> = report.windows.into_iter().map(QuotaDetail::new).collect();
+    let mut metrics = quota_metrics(&details);
+    metrics.extend(codex_credits_metrics(&report.credits));
+    login.finish(metrics, observed)
 }
 
 /// 单次 Codex 额度查询。禁用、路径不合法或用户取消时不会启动任何进程。

@@ -35,7 +35,7 @@
 
 ## 连接服务
 
-Codex 和 DeepSeek 已用真实账号核对。Claude Code、GitHub Copilot、Kimi、智谱 GLM 和 OpenRouter 只做过离线验证。
+Codex 的本机程序方式和 DeepSeek 已用真实账号核对。Codex OAuth、Claude Code、GitHub Copilot、Kimi、智谱 GLM 和 OpenRouter 只做过离线验证。
 
 在「添加账号」中选择服务、填写本地名称并保存。Codex 和 DeepSeek 会自动打开对应账号的「连接与授权」。其他服务可从「设置 → 连接与授权」选择账号。保存账号不会自动查询用量。
 
@@ -48,11 +48,21 @@ Codex 和 DeepSeek 已用真实账号核对。Claude Code、GitHub Copilot、Kim
 | **DeepSeek** | 添加账号时填写 API Key，核对 `https://api.deepseek.com/user/balance`，点「授权查询一次」。需要自动刷新时点「授权并开启」。 |
 | **Kimi、智谱 GLM、OpenRouter** | 添加账号时填写 API Key。在连接页核对请求地址，再点击「授权查询一次」。Kimi 使用国内站密钥查询可用余额，GLM 查询中国站个人版 Coding Plan 用量。OpenRouter 默认查询单个 Key 的限额，有权限时可[单独查询账号点数](balance.md)。 |
 | **Claude Code** | 点击「复制桥接配置」，合并到 Claude Code 的 `settings.json`。已有 `statusLine` 时，请用[包装脚本](quota.md)保留原状态栏。桥接本身没有文字输出。等 Claude Code 传入额度样本后，点击「读取本地样本」。 |
-| **OpenAI Codex** | 在 Codex 中用 ChatGPT 登录。AgentMochi 会查找桌面版、PATH 和常见 npm 安装位置。核对 `codex.exe` 的完整路径，必要时点「浏览…」。可开启监控，或选择「手动查询」只查一次。手动读数临时保存在内存中，最多保留两个刷新周期，退出后清除。 |
+| **OpenAI Codex** | 先在 Codex 中用 ChatGPT 登录。默认核对 `codex.exe`，也可选择 [OAuth](#codex-oauth)。手动查询仅在内存中保留读数，最多两个刷新周期，退出后清除。 |
 | **GitHub Copilot** | 安装并登录兼容的 `copilot-runtime.exe`，核对路径后开启监控，或选择「手动查询」。两种方式都会在本机保存用量快照。 |
 | **Cursor、硅基流动中国站** | 可在本机整理账号，暂时没有可用的实时额度来源。 |
 
 **使用中转站**时，打开「设置 → 中转站 → 添加站点」，填写 HTTPS 地址和该站专用密钥。核对目标并预览单位，再保存。支持 New API、One API、Sub2API 和[自定义 JSON 映射](releases/v0.0.17.md)。再次查询可从「管理站点」手动刷新。请勿把密钥放进网址。
+
+### Codex OAuth
+
+如果 Codex 已将登录保存在本机 `auth.json`，可在 Codex 关闭时查看额度。使用系统凭据库的账号请保留「本机程序」，核对自动检测的路径或点「浏览…」选择 `codex.exe`。
+
+1. 打开「设置 → 连接与授权」并选中 Codex 账号。已有监控时，先点「关闭监控」。切换方式不会清除历史记录。
+2. 选择「OAuth」。点「手动查询 → 确认并查询一次」即可查看本次额度。需要自动刷新时，另选「开启后台监控 → 确认并开启监控」。
+3. 仅在确认后，AgentMochi 才读取本机登录，用访问令牌和工作区 ID 向 `chatgpt.com` 查询。登录和续期由 Codex 管理。无需粘贴令牌，请勿分享登录文件。
+
+若登录过期，打开 Codex 恢复同一账号的登录，再点「立即刷新」。若监控已暂停，请核对工作区，关闭监控后重新授权。[查看授权界面](reviews/codex-oauth/confirm.png) · [了解登录位置与隐私](monitor.md#codex-oauth)
 
 ### 自动刷新
 
@@ -60,7 +70,7 @@ Codex 和 DeepSeek 已用真实账号核对。Claude Code、GitHub Copilot、Kim
   <img src="releases/runtime-zh.png" width="720" alt="已授权的 Codex 示例，每 180 秒刷新一次，可立即刷新、关闭监控或查看详情。" />
 </p>
 
-- **Codex 和 GitHub Copilot**。在「连接与授权」选中账号，确认程序来源可信、当前登录与账号相符。点击「开启后台监控 → 确认并开启监控」。第一次读数成功后，托盘运行期间默认每 3 分钟查询一次。随时可以「立即刷新」或「关闭监控」。
+- **Codex 和 GitHub Copilot**。在「连接与授权」核对所选来源与当前登录，点击「开启后台监控 → 确认并开启监控」。第一次读数成功后，托盘运行期间默认每 3 分钟查询一次。随时可以「立即刷新」或「关闭监控」。
 - **密钥服务和 Claude Code**。在同一页点「授权并开启」。停止时点「撤销授权」。Claude Code 需要状态栏持续传入新样本。
 
 单次查询不会开启或恢复监控。「设置 → 通用 → 登录 Windows 时启动」只控制托盘自启。关闭托盘后暂停查询，下次启动时继续。
