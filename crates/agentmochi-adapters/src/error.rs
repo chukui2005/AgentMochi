@@ -26,6 +26,8 @@ pub enum BalanceError {
     InvalidSecret,
     #[error("服务拒绝授权，请检查或重新输入密钥")]
     Unauthorized,
+    #[error("用量归属与当前登录不一致")]
+    IdentityMismatch,
     #[error("当前密钥权限不足，无法读取该范围")]
     Forbidden,
     #[error("请求被重定向，已阻止且未继续携带凭据")]
@@ -54,6 +56,7 @@ mod tests {
             BalanceError::Unsupported,
             BalanceError::InvalidSecret,
             BalanceError::Unauthorized,
+            BalanceError::IdentityMismatch,
             BalanceError::Forbidden,
             BalanceError::RedirectBlocked,
             BalanceError::RateLimited {

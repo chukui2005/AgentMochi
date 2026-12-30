@@ -236,20 +236,37 @@ fn a_different_alias_can_only_test_and_must_share_the_service_wait() {
     });
 }
 
+fn limited_schedule(seconds: u64) -> AccountSchedule {
+    let mut schedule = AccountSchedule::new(0, 180, 1000);
+    schedule.record(
+        1000,
+        AttemptOutcome::RateLimited {
+            retry_after_seconds: Some(seconds),
+        },
+        0,
+    );
+    schedule
+}
+
 #[test]
-fn legacy_alias_cooldown_is_honored_before_the_first_shared_deadline() {
+fn later_legacy_alias_cooldown_wins_even_after_a_rollback() {
     with_login(&|| (200, USAGE), |r, _, clock, fake| {
         let other = second_alias(r);
-        let mut old = AccountSchedule::new(0, 180, 1000);
-        old.record(
-            1000,
-            AttemptOutcome::RateLimited {
-                retry_after_seconds: Some(900),
-            },
-            0,
-        );
+        let old = limited_schedule(900);
         coordination::save_schedule(r.root, Provider::Codex, r.account.id, &old).unwrap();
         clock.set(1899);
+        assert_alias_limited(&other);
+        coordination::save_codex_limit(r.root, &limited_schedule(600)).unwrap();
+        let waits = || {
+            coordination::codex_deadlines_excluding_account(
+                r.root,
+                r.config,
+                other.account.id,
+                || 1500,
+            )
+        };
+        assert_eq!(waits().next(), Some(1600));
+        assert_eq!(waits().max(), Some(1900));
         assert_alias_limited(&other);
         assert_eq!(fake.calls.get(), 0);
         clock.set(1900);
@@ -259,27 +276,62 @@ fn legacy_alias_cooldown_is_honored_before_the_first_shared_deadline() {
 }
 
 #[test]
-fn rejected_old_token_during_same_login_renewal_does_not_pause_the_new_one() {
-    with_login(&|| (200, USAGE), |r, home, clock, _| {
-        r.connect_oauth(Intent::EnableMonitoring).unwrap();
-        let auth = authorization(r);
-        let renew = || {
-            login(home, "user-a", "work-a", 6000);
-            (401, USAGE)
+fn deleting_the_only_rate_limited_legacy_alias_keeps_the_service_wait() {
+    with_login(&|| (200, USAGE), |r, _, clock, fake| {
+        let id = r.account.id;
+        coordination::save_schedule(r.root, Provider::Codex, id, &limited_schedule(900)).unwrap();
+        clock.set(1899);
+        crate::accounts::delete(r.root, r.store, id, &|_, _| true, clock.get()).unwrap();
+        assert!(coordination::load_schedule(r.root, Provider::Codex, id).is_none());
+        let config = r.store.load().unwrap();
+        let remaining = Request {
+            config: &config,
+            account: &config.accounts[0],
+            ..*r
         };
-        let fake = Fake::new(&renew);
-        let rotated = with_transport(r, &fake);
-        clock.set(1200);
-        let stale = refresh_oauth(&rotated, &auth, false).unwrap();
-        assert_eq!(stale.status, "waiting");
-        assert_eq!(stale.last_success_unix, Some(1000));
+        assert_alias_limited(&remaining);
+        assert_eq!(fake.calls.get(), 0);
+        clock.set(1900);
+        assert!(remaining.connect_oauth(Intent::CheckOnce).is_ok());
         assert_eq!(fake.calls.get(), 1);
-        assert!(!inspect_grant(r.root, &auth).1);
-        assert_eq!(samples(r), 1);
-        clock.set(1500);
-        assert_eq!(refresh_oauth(r, &auth, false).unwrap().status, "ok");
-        assert_eq!(samples(r), 2);
     });
+}
+
+#[test]
+fn same_login_renewal_can_displace_a_401_but_never_a_foreign_usage_reply() {
+    let foreign = r#"{"account_id":"work-b","credits":{"balance":"42"}}"#;
+    for reply in [(401, USAGE), (200, foreign)] {
+        with_login(&|| (200, USAGE), |r, home, clock, _| {
+            let first = r.connect_oauth(Intent::EnableMonitoring).unwrap();
+            let auth = authorization(r);
+            let renew = || {
+                login(home, "user-a", "work-a", 6000);
+                reply
+            };
+            let fake = Fake::new(&renew);
+            let rotated = with_transport(r, &fake);
+            clock.set(1200);
+            let stale = refresh_oauth(&rotated, &auth, false).unwrap();
+            assert!(stale.stale && stale.last_success_unix == Some(1000));
+            assert_eq!(stale.metrics, first.metrics);
+            assert_eq!(samples(r), 1);
+            if reply.0 == 401 {
+                assert_eq!(stale.status, "waiting");
+                assert!(!inspect_grant(r.root, &auth).1);
+                clock.set(1500);
+                assert_eq!(refresh_oauth(r, &auth, false).unwrap().status, "ok");
+                assert_eq!(samples(r), 2);
+            } else {
+                assert_eq!(stale.status, "needs_auth");
+                assert!(inspect_grant(r.root, &auth).1);
+                assert_eq!(
+                    refresh_oauth(&rotated, &auth, true),
+                    Err(State::RuntimeChanged)
+                );
+            }
+            assert_eq!(fake.calls.get(), 1);
+        });
+    }
 }
 
 #[test]

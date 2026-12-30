@@ -204,29 +204,49 @@ fn saved_codex_deadline(root: &Path) -> Option<i64> {
         .filter(|&deadline| deadline > 0)
 }
 
-pub(crate) fn codex_retry_until(
+pub(crate) fn codex_deadlines_excluding_account(
     root: &Path,
     config: &Config,
-    current: u64,
+    excluded_account_id: u64,
     now: impl FnOnce() -> i64,
-) -> Option<i64> {
+) -> impl Iterator<Item = i64> {
     // Upgrades can still have a wait stored only under another alias.
     // Do not reread the schedule the caller is already checking.
     let legacy = config
         .accounts
         .iter()
-        .filter(|a| a.provider == Provider::Codex && a.id != current)
-        .filter_map(|a| load_schedule(root, Provider::Codex, a.id)?.rate_limit_deadline());
-    codex_deadline(root, legacy, now)
+        .filter(move |a| a.provider == Provider::Codex && a.id != excluded_account_id)
+        .filter_map(move |a| load_schedule(root, Provider::Codex, a.id)?.rate_limit_deadline());
+    active_codex_deadlines(root, legacy, now)
 }
 
-pub(crate) fn codex_deadline(
+pub(crate) fn active_codex_deadlines(
     root: &Path,
     legacy: impl Iterator<Item = i64>,
     now: impl FnOnce() -> i64,
-) -> Option<i64> {
-    let deadline = saved_codex_deadline(root).or_else(|| legacy.max())?;
-    (deadline > now()).then_some(deadline)
+) -> impl Iterator<Item = i64> {
+    // A rollback can leave a newer deadline in an older client's per-alias file.
+    // Queries can stop at the first wait. Scheduling and display need the latest.
+    let now = std::cell::LazyCell::new(now);
+    saved_codex_deadline(root)
+        .into_iter()
+        .chain(legacy)
+        .filter(move |&until| until > *now)
+}
+
+// Call before taking the monitor lock, in the same order as a refresh.
+pub(crate) fn preserve_codex_limit_before_delete(
+    root: &Path,
+    account_id: u64,
+    now: i64,
+) -> io::Result<()> {
+    if let Some(schedule) = load_schedule(root, Provider::Codex, account_id)
+        && schedule.manual_rate_limit_wait(now).is_some()
+    {
+        let _service = lock_codex(root)?;
+        save_codex_limit(root, &schedule)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn save_codex_limit(root: &Path, schedule: &AccountSchedule) -> io::Result<()> {

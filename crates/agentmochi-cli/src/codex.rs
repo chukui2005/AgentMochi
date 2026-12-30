@@ -644,7 +644,9 @@ pub fn run_codex_quota(
         None
     };
     check_account()?;
-    if coordination::codex_retry_until(root, &config, account_id, now).is_some()
+    if coordination::codex_deadlines_excluding_account(root, &config, account_id, now)
+        .next()
+        .is_some()
         || load_schedule().is_some_and(|s| s.manual_rate_limit_wait(now()).is_some())
     {
         return Err(CodexError::RateLimited.into());

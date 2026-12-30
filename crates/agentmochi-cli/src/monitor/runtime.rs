@@ -266,7 +266,7 @@ fn oauth_failure(error: codex_oauth::Error) -> (&'static str, Option<AttemptOutc
     use codex_oauth::Error::*;
     let status = match error {
         Unavailable | Expired => "waiting",
-        Changed => "identity_changed",
+        Changed | Service(B::IdentityMismatch) => "identity_changed",
         ChangedWhileLimited(retry_after_seconds) => {
             return (
                 "identity_changed",
@@ -482,8 +482,14 @@ impl<'a> Request<'a> {
 
     fn service_limited(&self, now: i64) -> bool {
         self.account.provider == Provider::Codex
-            && coordination::codex_retry_until(self.root, self.config, self.account.id, || now)
-                .is_some()
+            && coordination::codex_deadlines_excluding_account(
+                self.root,
+                self.config,
+                self.account.id,
+                || now,
+            )
+            .next()
+            .is_some()
     }
 
     // Settings can expose a temporary config.json before the last write commits.

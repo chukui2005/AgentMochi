@@ -321,7 +321,7 @@ pub fn list(
             .values()
             .flatten()
             .filter_map(AccountSchedule::rate_limit_deadline);
-        coordination::codex_deadline(root, legacy, || now_unix)
+        coordination::active_codex_deadlines(root, legacy, || now_unix).max()
     });
     let schedule_for = |provider, id| {
         if provider != Provider::Codex {
@@ -588,8 +588,13 @@ fn due_accounts(
             // A one-off query on another alias may extend the service delay.
             // Avoid polling its file every second. Dispatch rechecks under lock.
             if account.provider == Provider::Codex {
-                *codex_until =
-                    coordination::codex_retry_until(root, &config, account.id, || now_unix);
+                *codex_until = coordination::codex_deadlines_excluding_account(
+                    root,
+                    &config,
+                    account.id,
+                    || now_unix,
+                )
+                .max();
                 apply_service_wait(&mut schedule, *codex_until);
                 if !schedule.is_due(now_unix) {
                     continue;

@@ -75,7 +75,7 @@ impl<'a> Reader<'a> {
             return Err(Error::Changed);
         }
         let mut login = LoginCheck::new(Provider::Codex, expected.map(|old| old.identity));
-        let (report, rejected) = {
+        let (report, rejected_token_digest) = {
             let session = Session::inspect(&home, now(), &mut login, Session::capture)?;
             let report = fetch_codex_usage(
                 self.transport,
@@ -85,9 +85,9 @@ impl<'a> Reader<'a> {
                     user_id: &session.user,
                 },
             );
-            let rejected = matches!(report, Err(BalanceError::Unauthorized))
+            let rejected_token_digest = matches!(report, Err(BalanceError::Unauthorized))
                 .then(|| digest::digest(&digest::SHA256, session.token.as_bytes()));
-            (report, rejected)
+            (report, rejected_token_digest)
         };
 
         // Codex can atomically replace auth.json during a network request. A
@@ -95,7 +95,7 @@ impl<'a> Reader<'a> {
         let observed = now();
         let check = if (self.home)().as_deref() == Some(&home) {
             Session::inspect(&home, observed, &mut login, |token, _| {
-                rejected.is_some_and(|old| {
+                rejected_token_digest.is_some_and(|old| {
                     old.as_ref() != digest::digest(&digest::SHA256, token.as_bytes()).as_ref()
                 })
             })
@@ -114,7 +114,8 @@ impl<'a> Reader<'a> {
         }
         // Only a validated token for the same user and workspace can displace
         // a 401. Wait for the next check instead of retrying without consent.
-        if matches!(check, Ok(true)) {
+        let rotated_after_401 = matches!(check, Ok(true));
+        if rotated_after_401 {
             return Err(Error::Expired);
         }
         let report = report.map_err(Error::Service)?;

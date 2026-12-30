@@ -268,7 +268,7 @@ pub fn delete(
     store: &ConfigStore,
     id: u64,
     confirm: &dyn Fn(&Account, &str) -> bool,
-    _now_unix: i64,
+    now_unix: i64,
 ) -> Result<DeleteReport, AccountCommandError> {
     let config = store.load()?;
     let account = ensure_account(&config, id)?;
@@ -278,6 +278,10 @@ pub fn delete(
     }
     if store.load()? != config {
         return Err(AccountCommandError::ConfigChanged);
+    }
+    if account.provider == Provider::Codex {
+        coordination::preserve_codex_limit_before_delete(root, id, now_unix)
+            .map_err(|_| AccountCommandError::Io)?;
     }
     let monitor_revoked = match monitor::disable(root, store, id) {
         Ok(message) => message.contains("已撤销"),

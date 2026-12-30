@@ -184,16 +184,16 @@ pub(crate) fn parse_codex_usage(
     }
     let root: UsageReply =
         serde_json::from_str(input).map_err(|_| BalanceError::MalformedResponse)?;
-    if root.error.is_some() || root.success == Some(false) {
-        return Err(BalanceError::BusinessFailure { code: None });
-    }
     for (value, expected) in [
         (root.account_id, owner.account_id),
         (root.user_id, owner.user_id),
     ] {
         if value.is_some_and(|id| id.as_str() != Some(expected)) {
-            return Err(BalanceError::Unauthorized);
+            return Err(BalanceError::IdentityMismatch);
         }
+    }
+    if root.error.is_some() || root.success == Some(false) {
+        return Err(BalanceError::BusinessFailure { code: None });
     }
     let mut windows = Vec::new();
     if let Some(limits) = root.rate_limit {
@@ -517,7 +517,7 @@ mod tests {
                         user_id: user
                     }
                 ),
-                Err(BalanceError::Unauthorized)
+                Err(BalanceError::IdentityMismatch)
             );
         }
         let single = r#"{"rate_limit":{"primary_window":null,"secondary_window":{"limit_window_seconds":900,"used_percent":100,"reset_at":45}}}"#;
