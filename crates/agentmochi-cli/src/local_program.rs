@@ -83,10 +83,10 @@ pub(crate) fn directory(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn executable(file: &Path) -> io::Result<()> {
+pub(crate) fn regular_file(file: &Path) -> io::Result<std::fs::Metadata> {
     let meta = regular(file)?;
-    if !meta.is_file() || meta.len() == 0 {
+    if !meta.is_file() {
         return Err(ErrorKind::InvalidInput.into());
     }
-    Ok(())
+    Ok(meta)
 }

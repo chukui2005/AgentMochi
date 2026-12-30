@@ -138,7 +138,7 @@ fn codex_desktop_upgrade_keeps_the_login_and_schedule() {
                 binding.executable,
                 inspect_executable(Provider::Codex, &binding.path)
                     .unwrap()
-                    .1
+                    .digest
             );
             assert!(due_accounts_now(r.root, &|| due).is_empty());
             let manual = restarted
@@ -204,6 +204,63 @@ fn codex_registration_gap_and_locked_update_retry_without_pausing() {
             )
             .unwrap();
         assert_eq!(state.status, "ok");
+    });
+}
+
+#[test]
+fn incomplete_store_upgrade_retries_but_same_version_replacement_pauses() {
+    fixture(Provider::Codex, |r, _, clock| {
+        let (auth, old, next) = prepare_codex_upgrade(r);
+        fs::remove_file(&old).unwrap();
+        let interval = i64::from(r.config.refresh_seconds);
+        for (file, expected) in [
+            (None, "waiting"),
+            (Some(""), "waiting"),
+            (Some("installed"), "ok"),
+            (Some(""), "needs_auth"),
+        ] {
+            match file {
+                None => fs::remove_file(&next).unwrap(),
+                Some(bytes) => fs::write(&next, bytes).unwrap(),
+            }
+            clock.set(clock.get() + interval);
+            let result = r
+                .refresh_with_registry(
+                    auth.generation,
+                    false,
+                    || package_root(&next),
+                    |_, _, _| {
+                        assert_eq!(expected, "ok");
+                        reading(Provider::Codex, clock.get(), 60)
+                    },
+                )
+                .unwrap();
+            assert_eq!(result.status, expected);
+            if expected == "waiting" {
+                assert_eq!(result.last_success_unix, Some(1000));
+                assert_eq!(approved_path(r.root, &auth).as_deref(), old.to_str());
+            }
+        }
+        assert!(approved_path(r.root, &auth).is_none());
+    });
+}
+
+#[test]
+fn untrusted_package_registration_pauses_without_trying_the_old_program() {
+    fixture(Provider::Codex, |r, _, clock| {
+        let (auth, _, _) = prepare_codex_upgrade(r);
+        clock.set(2000);
+        let result = r
+            .refresh_with_registry(
+                auth.generation,
+                false,
+                || Err(VerificationError::Untrusted),
+                |_, _, _| unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(result.status, "needs_auth");
+        assert_eq!(result.last_success_unix, Some(1000));
+        assert!(approved_path(r.root, &auth).is_none());
     });
 }
 
@@ -572,22 +629,60 @@ fn unsuccessful_enrollment_never_grants_and_rate_limit_survives_revoke() {
     });
 }
 
-#[test]
-fn windows_short_folder_names_match_only_the_same_program() {
+fn short_name(dir: &Path) -> PathBuf {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path().join("A long local folder");
-    fs::create_dir(&dir).unwrap();
-    let exe = dir.join("codex.exe");
-    fs::write(&exe, b"demo").unwrap();
     let source: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
     let mut dest = vec![0u16; 32768];
     // SAFETY: NUL-terminated input, nonoverlapping output and its exact capacity.
     let count = unsafe { GetShortPathNameW(source.as_ptr(), dest.as_mut_ptr(), dest.len() as u32) };
     assert!((1..dest.len() as u32).contains(&count));
-    let short =
-        PathBuf::from(String::from_utf16(&dest[..count as usize]).unwrap()).join("codex.exe");
+    PathBuf::from(String::from_utf16(&dest[..count as usize]).unwrap())
+}
+
+#[test]
+fn previous_short_parent_still_identifies_the_same_store_installation() {
+    fixture(Provider::Codex, |r, _, clock| {
+        let parent = r.root.join("A long local folder");
+        let old = packaged_codex(&parent, "1.0.0.0");
+        let short = short_name(&parent).join(old.strip_prefix(&parent).unwrap());
+        let auth = grant(r, short.to_str().unwrap());
+        let mut original = load(r.root, &auth).unwrap();
+        assert_eq!(Path::new(&original.path), old);
+        // Reproduce a pre-upgrade grant that persisted the literal short name.
+        original.path = short.to_str().unwrap().to_owned();
+        fs::write(
+            binding_path(r.root, auth.account_id),
+            seal(&auth, &original).unwrap(),
+        )
+        .unwrap();
+        fs::remove_file(&old).unwrap();
+        let next = packaged_codex(&parent, "2.0.0.0");
+        clock.set(2000);
+        let result = r
+            .refresh_with_registry(
+                auth.generation,
+                false,
+                || package_root(&next),
+                |exe, _, _| {
+                    assert_eq!(exe, next);
+                    reading(Provider::Codex, clock.get(), 50)
+                },
+            )
+            .unwrap();
+        assert_eq!(result.status, "ok");
+        assert_eq!(approved_path(r.root, &auth).as_deref(), next.to_str());
+    });
+}
+
+#[test]
+fn windows_short_folder_names_match_only_the_same_program() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("A long local folder");
+    fs::create_dir(&dir).unwrap();
+    let exe = dir.join("codex.exe");
+    fs::write(&exe, b"demo").unwrap();
+    let short = short_name(&dir).join("codex.exe");
     let raw = short.to_str().unwrap();
     assert!(inspect_executable(Provider::Codex, raw).is_ok());
     assert!(!same_local_path(

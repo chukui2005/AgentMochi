@@ -91,40 +91,65 @@ pub(super) fn forget(root: &Path, id: u64) -> io::Result<()> {
     cache::clear_codex_snapshot(root, id)
 }
 
-// Windows can report a short path for TEMP and installed programs. Expanding
-// 8.3 names is lexical: it does not follow a junction like canonicalize does.
-// Keep the final comparison so redirection cannot change the approved target.
+// Expand just the short prefix, as the previous version directory may be gone.
+// GetLongPathNameW doesn't follow a junction like canonicalize does.
+#[cfg(windows)]
+fn expand_short_path(path: &str) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+    if !path.contains('~') {
+        return None;
+    }
+    let path = Path::new(path);
+    let prefix = path.ancestors().find(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.contains('~'))
+    })?;
+    let source: Vec<_> = prefix.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: source is NUL-terminated, the first call queries the buffer
+    // length in UTF-16 units, and the second call receives that capacity.
+    let size = unsafe { GetLongPathNameW(source.as_ptr(), std::ptr::null_mut(), 0) };
+    if !(1..=32768).contains(&size) {
+        return None;
+    }
+    let mut long = vec![0u16; size as usize];
+    let count = unsafe { GetLongPathNameW(source.as_ptr(), long.as_mut_ptr(), size) };
+    if !(1..size).contains(&count) {
+        return None;
+    }
+    let mut expanded = PathBuf::from(String::from_utf16(&long[..count as usize]).ok()?);
+    let suffix = path.strip_prefix(prefix).ok()?;
+    if !suffix.as_os_str().is_empty() {
+        expanded.push(suffix);
+    }
+    Some(expanded)
+}
+
+#[cfg(not(windows))]
+fn expand_short_path(_: &str) -> Option<PathBuf> {
+    None
+}
+
 fn same_local_path(raw: &str, resolved: &str) -> bool {
     let native = raw.replace('/', "\\");
-    if native.eq_ignore_ascii_case(resolved) {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
-        let source: Vec<u16> = native.encode_utf16().chain([0]).collect();
-        // SAFETY: source is NUL-terminated, the first call queries the buffer
-        // length in UTF-16 units, and the second call receives that capacity.
-        let size = unsafe { GetLongPathNameW(source.as_ptr(), std::ptr::null_mut(), 0) };
-        if !(1..=32768).contains(&size) {
-            return false;
-        }
-        let mut long = vec![0u16; size as usize];
-        let count = unsafe { GetLongPathNameW(source.as_ptr(), long.as_mut_ptr(), size) };
-        count > 0
-            && count < size
-            && String::from_utf16(&long[..count as usize])
-                .is_ok_and(|expanded| expanded.eq_ignore_ascii_case(resolved))
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    native.eq_ignore_ascii_case(resolved)
+        || expand_short_path(&native).is_some_and(|p| {
+            p.as_os_str()
+                .eq_ignore_ascii_case(std::ffi::OsStr::new(resolved))
+        })
+}
+
+struct PinnedExecutable {
+    handle: File,
+    resolved: String,
+    digest: [u8; 32],
+    size: u64,
 }
 
 // Pin the bytes the user approved, not a command name or a search path.
 // Hold a read-only sharing handle through the process launch and query.
-fn inspect_executable(provider: Provider, raw: &str) -> io::Result<(File, [u8; 32])> {
+fn inspect_executable(provider: Provider, raw: &str) -> io::Result<PinnedExecutable> {
     let invalid = io::ErrorKind::InvalidInput;
     if !local_path(Path::new(raw)) || raw.trim() != raw {
         return Err(invalid.into());
@@ -136,6 +161,14 @@ fn inspect_executable(provider: Provider, raw: &str) -> io::Result<(File, [u8; 3
         }
         _ => return Err(invalid.into()),
     };
+    pin_executable(&path)
+}
+
+// Store candidates already went through registered package and regular-file
+// checks. Open directly so a deployment race preserves the original I/O error.
+fn pin_executable(path: &Path) -> io::Result<PinnedExecutable> {
+    let invalid = io::ErrorKind::InvalidInput;
+    let raw = path.to_str().ok_or(invalid)?;
     let mut options = File::options();
     options.read(true);
     #[cfg(windows)]
@@ -143,12 +176,18 @@ fn inspect_executable(provider: Provider, raw: &str) -> io::Result<(File, [u8; 3
         use std::os::windows::fs::OpenOptionsExt;
         options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
     }
-    let mut file = options.open(&path)?;
-    let resolved = path.canonicalize()?;
-    let resolved = resolved.to_str().ok_or(invalid)?;
-    let local = resolved.strip_prefix(r"\\?\").unwrap_or(resolved);
-    if !local_path(Path::new(local)) || !same_local_path(raw, local) || !file.metadata()?.is_file()
-    {
+    let mut file = options.open(path)?;
+    let mut local = path
+        .canonicalize()?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| invalid)?;
+    const VERBATIM: &str = r"\\?\";
+    if local.starts_with(VERBATIM) {
+        local.replace_range(..VERBATIM.len(), "");
+    }
+    let metadata = file.metadata()?;
+    if !local_path(Path::new(&local)) || !same_local_path(raw, &local) || !metadata.is_file() {
         return Err(invalid.into());
     }
     let mut hash = digest::Context::new(&digest::SHA256);
@@ -160,10 +199,12 @@ fn inspect_executable(provider: Provider, raw: &str) -> io::Result<(File, [u8; 3
         }
         hash.update(&block[..count]);
     }
-    Ok((
-        file,
-        hash.finish().as_ref().try_into().map_err(|_| invalid)?,
-    ))
+    Ok(PinnedExecutable {
+        handle: file,
+        resolved: local,
+        digest: hash.finish().as_ref().try_into().map_err(|_| invalid)?,
+        size: metadata.len(),
+    })
 }
 
 struct VerifiedProgram {
@@ -174,29 +215,52 @@ struct VerifiedProgram {
 }
 
 impl Binding {
+    fn new(provider: Provider, path: &str, pinned: PinnedExecutable, identity: Identity) -> Self {
+        // A short alias can disappear with its versioned package directory.
+        let store_alias = provider == Provider::Codex
+            && path.contains('~')
+            && codex_package::is_store_layout(&pinned.resolved);
+        Self {
+            path: if store_alias {
+                pinned.resolved
+            } else {
+                path.into()
+            },
+            executable: pinned.digest,
+            identity,
+        }
+    }
+
     fn verify(
         mut self,
         provider: Provider,
         registered: impl FnOnce() -> Result<PathBuf, VerificationError>,
     ) -> Result<VerifiedProgram, VerificationError> {
-        let upgrade = match provider {
-            Provider::Codex => codex_package::upgrade(Path::new(&self.path), registered)?,
+        let expanded = expand_short_path(&self.path);
+        let approved = expanded
+            .as_deref()
+            .and_then(Path::to_str)
+            .unwrap_or(&self.path);
+        let package = match provider {
+            Provider::Codex => codex_package::resolve(Path::new(approved), registered)?,
             _ => None,
         };
-        let upgraded = upgrade.is_some();
-        if let Some(path) = upgrade {
-            self.path = path
-                .into_os_string()
-                .into_string()
-                .map_err(|_| VerificationError::Untrusted)?;
-        }
-        let (handle, digest) = inspect_executable(provider, &self.path)?;
-        if !upgraded && digest != self.executable {
+        let (pinned, upgraded) = match package {
+            Some(program) => (pin_executable(&program.path)?, program.upgraded),
+            None => (inspect_executable(provider, approved)?, false),
+        };
+        if upgraded {
+            if pinned.size == 0 {
+                return Err(VerificationError::Unavailable);
+            }
+            self.executable = pinned.digest;
+        } else if pinned.digest != self.executable {
             return Err(VerificationError::Untrusted);
         }
-        self.executable = digest;
+        // Launch the exact file we pinned. Only a Store upgrade persists a change.
+        self.path = pinned.resolved;
         Ok(VerifiedProgram {
-            _handle: handle,
+            _handle: pinned.handle,
             binding: self,
             upgraded,
         })
@@ -340,8 +404,10 @@ impl Request<'_> {
         if schedule.manual_rate_limit_wait(start).is_some() {
             return Err(State::Limited);
         }
-        let (_handle, executable) =
-            inspect_executable(provider, path).map_err(|_| State::InvalidPath)?;
+        let pinned = inspect_executable(provider, path).map_err(|_| State::InvalidPath)?;
+        if pinned.size == 0 {
+            return Err(State::InvalidPath);
+        }
         let (result, identity) = read(Path::new(path), self, None);
         let time = (self.now)();
         // Never hold the global authorization lock over an external call.
@@ -368,11 +434,7 @@ impl Request<'_> {
                 _ => State::Failed,
             });
         }
-        let binding = Binding {
-            path: path.into(),
-            executable,
-            identity: identity.ok_or(State::Auth)?,
-        };
+        let binding = Binding::new(provider, path, pinned, identity.ok_or(State::Auth)?);
         let generation = coordination::now_ns().max(schedule.generation.saturating_add(1));
         let auth = Authorization {
             provider,
@@ -459,7 +521,7 @@ impl Request<'_> {
         let verified = load(root, &auth)
             .ok_or(VerificationError::Untrusted)
             .and_then(|binding| binding.verify(provider, registered));
-        let (mut result, renewal) = match verified {
+        let attempt = match verified {
             Ok(program) => {
                 if !self.active(generation) {
                     return Err(State::Changed);
@@ -467,7 +529,7 @@ impl Request<'_> {
                 let binding = program.binding;
                 let (result, identity) =
                     read(Path::new(&binding.path), self, Some(binding.identity));
-                match result.status.as_str() {
+                Some(match result.status.as_str() {
                     "ok" if identity != Some(binding.identity) => {
                         (failed("identity_changed").0, None)
                     }
@@ -476,24 +538,23 @@ impl Request<'_> {
                         (result, Some(sealed))
                     }
                     _ => (result, None),
-                }
+                })
             }
-            Err(VerificationError::Unavailable) => (failed("waiting").0, None),
-            Err(VerificationError::Untrusted) => (failed("needs_auth").0, None),
+            Err(VerificationError::Unavailable) => None,
+            Err(VerificationError::Untrusted) => Some((failed("needs_auth").0, None)),
         };
         let _lock = coordination::lock_monitor(root).map_err(|_| State::Failed)?;
         if !self.active(generation) {
             return Err(State::Changed);
         }
         let time = (self.now)();
+        let Some((mut result, renewal)) = attempt else {
+            schedule.record_retry_later(time);
+            coordination::save_schedule(root, provider, id, &schedule)
+                .map_err(|_| State::Failed)?;
+            return Ok(failure_result(root, self.account, "waiting"));
+        };
         let outcome = match result.status.as_str() {
-            "waiting" => {
-                // Package deployment may leave a short gap between registrations.
-                schedule.record_retry_later(time);
-                coordination::save_schedule(root, provider, id, &schedule)
-                    .map_err(|_| State::Failed)?;
-                return Ok(failure_result(root, self.account, "waiting"));
-            }
             "ok" => AttemptOutcome::Success,
             "identity_changed" | "needs_auth" | "unsupported" => AttemptOutcome::AuthFailure,
             "rate_limited" => AttemptOutcome::RateLimited {

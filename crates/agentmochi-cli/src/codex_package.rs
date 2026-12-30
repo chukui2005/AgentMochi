@@ -51,7 +51,11 @@ pub(crate) fn registered() -> Result<PathBuf, VerificationError> {
     {
         return Err(VerificationError::Untrusted);
     }
-    if !package.Status()?.VerifyIsOK()? {
+    let status = package.Status()?;
+    if status.Tampered()? {
+        return Err(VerificationError::Untrusted);
+    }
+    if !status.VerifyIsOK()? || status.DeploymentInProgress()? || status.Servicing()? {
         return Err(VerificationError::Unavailable);
     }
     let root = PathBuf::from(package.InstalledPath()?.to_os_string());
@@ -117,11 +121,31 @@ pub(crate) fn resources(root: &Path) -> PathBuf {
     root.join("app").join("resources")
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StoreProgram {
+    pub path: PathBuf,
+    pub upgraded: bool,
+}
+
+fn installation(approved: &Path) -> Option<Install<'_>> {
+    let root = approved.ancestors().nth(3)?;
+    let install = Install::parse(root)?;
+    resources(root)
+        .join("codex.exe")
+        .as_os_str()
+        .eq_ignore_ascii_case(approved.as_os_str())
+        .then_some(install)
+}
+
+pub(crate) fn is_store_layout(resolved: &str) -> bool {
+    installation(Path::new(resolved)).is_some()
+}
+
 /// Only a strictly newer, verified Store version may change the pinned digest.
-pub(crate) fn upgrade(
+pub(crate) fn resolve(
     approved: &Path,
     lookup: impl FnOnce() -> Result<PathBuf, VerificationError>,
-) -> Result<Option<PathBuf>, VerificationError> {
+) -> Result<Option<StoreProgram>, VerificationError> {
     // A path entered by hand can use forward slashes even after enrollment.
     #[cfg(windows)]
     let native = approved
@@ -130,19 +154,9 @@ pub(crate) fn upgrade(
         .map(|s| s.replace('/', "\\"));
     #[cfg(windows)]
     let approved = native.as_deref().map(Path::new).unwrap_or(approved);
-    let Some(root) = approved.ancestors().nth(3) else {
+    let Some(old) = installation(approved) else {
         return Ok(None);
     };
-    let Some(old) = Install::parse(root) else {
-        return Ok(None);
-    };
-    if !resources(root)
-        .join("codex.exe")
-        .as_os_str()
-        .eq_ignore_ascii_case(approved.as_os_str())
-    {
-        return Ok(None);
-    }
     let current = lookup()?;
     let new = Install::parse(&current).ok_or(VerificationError::Untrusted)?;
     if !old.directory.eq_ignore_ascii_case(new.directory)
@@ -153,9 +167,12 @@ pub(crate) fn upgrade(
     }
     let dir = resources(&current);
     local_program::directory(&dir)?;
-    let program = dir.join("codex.exe");
-    local_program::executable(&program)?;
-    Ok((new.version > old.version).then_some(program))
+    let path = dir.join("codex.exe");
+    local_program::regular_file(&path)?;
+    Ok(Some(StoreProgram {
+        path,
+        upgraded: new.version > old.version,
+    }))
 }
 
 #[cfg(test)]
@@ -179,7 +196,7 @@ mod tests {
             dir.join("other/WindowsApps/OpenAI.Codex_3.0.0.0_x64__2p2nqsd0c76g0"),
         ] {
             assert_eq!(
-                upgrade(&approved, || Ok(candidate)),
+                resolve(&approved, || Ok(candidate)),
                 Err(VerificationError::Untrusted)
             );
         }
@@ -188,20 +205,21 @@ mod tests {
             previous.join("other/resources/codex.exe"),
             temp.path().join("npm/codex.exe"),
         ] {
-            assert_eq!(upgrade(&other, || unreachable!()), Ok(None));
+            assert_eq!(resolve(&other, || unreachable!()), Ok(None));
         }
         let update = dir.join("OpenAI.Codex_2.11.0.0_x64__2p2nqsd0c76g0");
         assert_eq!(
-            upgrade(&approved, || Ok(update.clone())),
+            resolve(&approved, || Ok(update.clone())),
             Err(VerificationError::Unavailable)
         );
         let exe = resources(&update).join("codex.exe");
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, b"new").unwrap();
-        assert_eq!(
-            upgrade(&approved, || Ok(update.clone())),
-            Ok(Some(exe.clone()))
-        );
+        let expected = Ok(Some(StoreProgram {
+            path: exe.clone(),
+            upgraded: true,
+        }));
+        assert_eq!(resolve(&approved, || Ok(update.clone())), expected);
         #[cfg(windows)]
         {
             let typed = approved
@@ -209,12 +227,15 @@ mod tests {
                 .unwrap()
                 .to_ascii_uppercase()
                 .replace('\\', "/");
-            assert_eq!(
-                upgrade(Path::new(&typed), || Ok(update.clone())),
-                Ok(Some(exe.clone()))
-            );
+            assert_eq!(resolve(Path::new(&typed), || Ok(update.clone())), expected);
         }
-        assert_eq!(upgrade(&exe, || Ok(update)), Ok(None));
+        assert_eq!(
+            resolve(&exe, || Ok(update)),
+            Ok(Some(StoreProgram {
+                path: exe,
+                upgraded: false
+            }))
+        );
     }
 }
 
@@ -224,11 +245,19 @@ mod tests {
 fn registered_store_codex_has_a_native_runtime() {
     let root = registered().unwrap();
     let installed = resources(&root).join("codex.exe");
-    assert_eq!(upgrade(&installed, registered), Ok(None));
+    let same = resolve(&installed, registered).unwrap().unwrap();
+    assert_eq!(same.path, installed);
+    assert!(!same.upgraded);
     let previous = root
         .parent()
         .unwrap()
         .join("OpenAI.Codex_0.1.0.0_x64__2p2nqsd0c76g0");
     let old = resources(&previous).join("codex.exe");
-    assert_eq!(upgrade(&old, registered), Ok(Some(installed)));
+    assert_eq!(
+        resolve(&old, registered),
+        Ok(Some(StoreProgram {
+            path: installed,
+            upgraded: true
+        }))
+    );
 }

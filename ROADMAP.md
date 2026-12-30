@@ -49,7 +49,7 @@ v0.0.29 复核九家接入。Codex 与 DeepSeek 沿用 v0.0.24 实测结果，�
 
 ## 未发布修复
 
-- [x] [Codex 升级后延续后台监控](openspec/changes/follow-codex-package-upgrades/proposal.md)。同一 Microsoft Store 安装通过程序与登录核验后继续刷新。已暂停的授权和其他程序变更仍按[监控说明](docs/monitor.md)处理。
+- [x] [Codex 升级后延续后台监控](openspec/changes/follow-codex-package-upgrades/proposal.md)。同一 Microsoft Store 安装通过程序与登录核验后继续刷新。已暂停的授权和其他程序变更仍按[监控说明](docs/monitor.md)处理。见[升级验收记录](docs/reviews/codex-package-upgrade.md)。
 
 ## 验收边界
 

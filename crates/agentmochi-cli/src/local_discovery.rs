@@ -93,7 +93,9 @@ fn candidate(dir: &Path, file_name: &str) -> Option<String> {
         return None;
     }
     let file = dir.join(file_name);
-    local_program::executable(&file).ok()?;
+    if local_program::regular_file(&file).ok()?.len() == 0 {
+        return None;
+    }
     file.to_str().map(str::to_owned)
 }
 
