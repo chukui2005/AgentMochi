@@ -123,7 +123,7 @@ fn main() -> ExitCode {
 
 fn update_error(issue: agentmochi_core::update::Issue) -> String {
     let now = now_unix();
-    match issue.retry_at(now).filter(|&at| at > now) {
+    match issue.wait_until(now) {
         Some(at) => {
             let local = agentmochi_ui::time_with_seconds(at);
             format!("{issue} Rate limit resets at {local} (local time).")

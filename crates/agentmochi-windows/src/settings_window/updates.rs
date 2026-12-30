@@ -185,8 +185,7 @@ impl Form {
         let wait_until = self
             .info
             .check_error
-            .and_then(|issue| issue.retry_at(now))
-            .filter(|at| *at > now);
+            .and_then(|issue| issue.wait_until(now));
         // If only the API is limited, another explicit check can retry Releases.
         let retry_blocked =
             wait_until.is_some() && matches!(self.info.check_error, Some(Issue::RateLimited(_)));

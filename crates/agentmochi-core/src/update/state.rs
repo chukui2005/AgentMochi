@@ -123,7 +123,7 @@ fn lock(root: &Path, file: &str) -> Result<fs::File> {
     handle.try_lock().map_err(|_| Issue::Busy)?;
     Ok(handle)
 }
-fn edit(root: &Path, f: impl FnOnce(&mut State) -> Result<()>) -> Result<Info> {
+fn edit(root: &Path, f: impl FnOnce(&mut State) -> Result<()>) -> Result<(State, Info)> {
     let _guard = lock(root, "updates.lock")?;
     let mut state = read(root)?;
     f(&mut state)?;
@@ -133,7 +133,7 @@ fn edit(root: &Path, f: impl FnOnce(&mut State) -> Result<()>) -> Result<Info> {
         return Err(Issue::Storage);
     }
     crate::config::atomic_write(&root.join(PREFS), &bytes).map_err(|_| Issue::Storage)?;
-    Ok(with_error(root, &state, view))
+    Ok((state, view))
 }
 pub fn load(root: &Path) -> Result<Info> {
     let state = read(root)?;
@@ -153,6 +153,10 @@ fn with_error(root: &Path, state: &State, mut view: Info) -> Info {
     }
     view
 }
+fn save_error(root: &Path, state: &State, issue: Issue) -> bool {
+    serde_json::to_vec(&(state.checked, state.attempted, issue))
+        .is_ok_and(|bytes| crate::config::atomic_write(&root.join(FAILURE), &bytes).is_ok())
+}
 pub fn selected(root: &Path, expected: &str) -> Result<(Release, Info)> {
     let state = read(root)?;
     let r = state.offer.as_ref().ok_or(Issue::NotFound)?.verified()?;
@@ -161,7 +165,7 @@ pub fn selected(root: &Path, expected: &str) -> Result<(Release, Info)> {
     Ok((r, info))
 }
 pub fn set_automatic(root: &Path, value: bool) -> Result<Info> {
-    edit(root, |s| {
+    let (state, view) = edit(root, |s| {
         // A broken signed cache must never prevent revoking consent.
         if s.offer.as_ref().is_some_and(|raw| raw.verified().is_err()) {
             s.offer = None;
@@ -170,7 +174,8 @@ pub fn set_automatic(root: &Path, value: bool) -> Result<Info> {
         }
         s.automatic = value;
         Ok(())
-    })
+    })?;
+    Ok(with_error(root, &state, view))
 }
 fn due(state: &State, now: i64) -> bool {
     state.automatic
@@ -222,27 +227,39 @@ pub fn check(
     }
     let _checking = lock(root, "updates-check.lock")?;
     let base = read(root)?;
-    if policy == Policy::Scheduled && !due(&base, now) {
-        return info(&base);
-    }
     let previous = match info(&base) {
+        Ok(view) if policy == Policy::Scheduled => with_error(root, &base, view),
         // A fresh manual verification can repair a broken cache. It still
         // requires the pinned key and at least the installed version.
         Err(Issue::Signature | Issue::Manifest) if policy == Policy::Manual => Info::default(),
         other => other?,
     };
+    if policy == Policy::Scheduled && !due(&base, now) {
+        return Ok(previous);
+    }
     if now < 0 {
         return Err(Issue::Storage);
     }
-    if policy == Policy::Scheduled {
-        edit(root, |s| {
+    let mut recorded = None;
+    let attempt = if policy == Policy::Scheduled {
+        let (reserved, _) = edit(root, |s| {
             if !due(s, now) {
                 return Err(Issue::Cancelled);
             }
             s.attempted = Some(now);
             Ok(())
         })?;
-    }
+        // Reserving a slot changes the diagnostic's attempt key. Carry the
+        // last completed result forward until this check has one of its own.
+        if let Some(issue) = previous.check_error
+            && save_error(root, &reserved, issue)
+        {
+            recorded = Some(issue);
+        }
+        reserved
+    } else {
+        base
+    };
     cancelled(cancel)?;
     let verified = fetch().and_then(|(tag, raw)| {
         cancelled(cancel)?;
@@ -251,18 +268,11 @@ pub fn check(
         Ok(raw)
     });
     let raw = verified.inspect_err(|&issue| {
-        if issue != Issue::Cancelled && cancelled(cancel).is_ok() {
-            let attempted = if policy == Policy::Scheduled {
-                Some(now)
-            } else {
-                base.attempted
-            };
-            if let Ok(bytes) = serde_json::to_vec(&(base.checked, attempted, issue)) {
-                let _ = crate::config::atomic_write(&root.join(FAILURE), &bytes);
-            }
+        if issue != Issue::Cancelled && Some(issue) != recorded && cancelled(cancel).is_ok() {
+            save_error(root, &attempt, issue);
         }
     })?;
-    let mut view = edit(root, |s| {
+    let (_, view) = edit(root, |s| {
         cancelled(cancel)?;
         if policy == Policy::Scheduled && !s.automatic {
             return Err(Issue::Cancelled);
@@ -273,7 +283,6 @@ pub fn check(
         Ok(())
     })?;
     let _ = fs::remove_file(root.join(FAILURE));
-    view.check_error = None;
     Ok(view)
 }
 

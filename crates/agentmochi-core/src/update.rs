@@ -70,6 +70,10 @@ impl Issue {
         }
     }
 
+    pub fn wait_until(self, now: i64) -> Option<i64> {
+        self.retry_at(now).filter(|&at| at > now)
+    }
+
     pub fn label(self, en: bool) -> &'static str {
         let (zh, eng) = match self {
             Self::Network => ("无法连接 GitHub，稍后再试。", "Could not reach GitHub."),

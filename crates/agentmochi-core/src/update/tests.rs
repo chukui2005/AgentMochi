@@ -194,6 +194,35 @@ fn scheduled_cancellation_keeps_the_daily_interval_but_does_not_report_failure()
 }
 
 #[test]
+fn cancelling_the_next_daily_check_keeps_the_last_completed_check_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let stop = AtomicBool::new(false);
+    let now = 1_800_000_000;
+    let last = Issue::FallbackUnavailable(Some(now + 120));
+    assert_eq!(
+        check(root, Policy::Manual, now, &stop, || Err(last)),
+        Err(last)
+    );
+    set_automatic(root, true).unwrap();
+    assert_eq!(
+        check(root, Policy::Scheduled, now + 1, &stop, || Err(
+            Issue::Cancelled
+        )),
+        Err(Issue::Cancelled)
+    );
+    assert_eq!(load(root).unwrap().check_error, Some(last));
+    assert!(!automatic_due(root, now + 2));
+    assert_eq!(
+        check(root, Policy::Manual, now + 3, &stop, || Err(
+            Issue::Forbidden
+        )),
+        Err(Issue::Forbidden)
+    );
+    assert_eq!(load(root).unwrap().check_error, Some(Issue::Forbidden));
+}
+
+#[test]
 fn manual_errors_survive_reopen_without_authorizing_requests_or_changing_policy() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
