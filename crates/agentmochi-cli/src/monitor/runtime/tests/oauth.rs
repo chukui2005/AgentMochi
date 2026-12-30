@@ -22,6 +22,29 @@ fn with_login(
     });
 }
 
+fn second_alias<'a>(r: &Request<'a>) -> Request<'a> {
+    Request {
+        account: &r.config.accounts[1],
+        ..*r
+    }
+}
+
+fn assert_alias_limited(other: &Request<'_>) {
+    for intent in [Intent::CheckOnce, Intent::EnableMonitoring] {
+        assert_eq!(other.connect_oauth(intent), Err(State::Limited));
+    }
+}
+
+fn with_transport<'a>(r: &Request<'a>, transport: &'a dyn Transport) -> Request<'a> {
+    Request {
+        oauth: codex_oauth::Reader {
+            transport,
+            ..r.oauth
+        },
+        ..*r
+    }
+}
+
 fn refresh_oauth(
     r: &Request<'_>,
     auth: &Authorization,
@@ -77,10 +100,7 @@ fn a_test_only_produces_a_session_and_a_separate_grant_survives_restart() {
             )
         ));
         assert_eq!(samples(r), 1);
-        let other = Request {
-            account: &r.config.accounts[1],
-            ..*r
-        };
+        let other = second_alias(r);
         assert_eq!(
             other.connect_oauth(Intent::EnableMonitoring),
             Err(State::RuntimeConflict)
@@ -173,10 +193,7 @@ fn expiration_waits_and_new_identity_pauses_without_writing_another_sample() {
 fn a_different_alias_can_only_test_and_must_share_the_service_wait() {
     let status = Cell::new(200);
     with_login(&|| (status.get(), USAGE), |r, _, clock, fake| {
-        let other = Request {
-            account: &r.config.accounts[1],
-            ..*r
-        };
+        let other = second_alias(r);
         r.connect_oauth(Intent::EnableMonitoring).unwrap();
         let auth = authorization(r);
         assert_eq!(
@@ -220,18 +237,57 @@ fn a_different_alias_can_only_test_and_must_share_the_service_wait() {
 }
 
 #[test]
+fn legacy_alias_cooldown_is_honored_before_the_first_shared_deadline() {
+    with_login(&|| (200, USAGE), |r, _, clock, fake| {
+        let other = second_alias(r);
+        let mut old = AccountSchedule::new(0, 180, 1000);
+        old.record(
+            1000,
+            AttemptOutcome::RateLimited {
+                retry_after_seconds: Some(900),
+            },
+            0,
+        );
+        coordination::save_schedule(r.root, Provider::Codex, r.account.id, &old).unwrap();
+        clock.set(1899);
+        assert_alias_limited(&other);
+        assert_eq!(fake.calls.get(), 0);
+        clock.set(1900);
+        assert!(other.connect_oauth(Intent::EnableMonitoring).is_ok());
+        assert_eq!(fake.calls.get(), 1);
+    });
+}
+
+#[test]
+fn rejected_old_token_during_same_login_renewal_does_not_pause_the_new_one() {
+    with_login(&|| (200, USAGE), |r, home, clock, _| {
+        r.connect_oauth(Intent::EnableMonitoring).unwrap();
+        let auth = authorization(r);
+        let renew = || {
+            login(home, "user-a", "work-a", 6000);
+            (401, USAGE)
+        };
+        let fake = Fake::new(&renew);
+        let rotated = with_transport(r, &fake);
+        clock.set(1200);
+        let stale = refresh_oauth(&rotated, &auth, false).unwrap();
+        assert_eq!(stale.status, "waiting");
+        assert_eq!(stale.last_success_unix, Some(1000));
+        assert_eq!(fake.calls.get(), 1);
+        assert!(!inspect_grant(r.root, &auth).1);
+        assert_eq!(samples(r), 1);
+        clock.set(1500);
+        assert_eq!(refresh_oauth(r, &auth, false).unwrap().status, "ok");
+        assert_eq!(samples(r), 2);
+    });
+}
+
+#[test]
 fn first_test_limit_cannot_be_bypassed_with_a_second_alias() {
     with_login(&|| (429, USAGE), |r, _, _, fake| {
-        let other = Request {
-            account: &r.config.accounts[1],
-            ..*r
-        };
+        let other = second_alias(r);
         assert_eq!(r.connect_oauth(Intent::CheckOnce), Err(State::Limited));
-        assert_eq!(other.connect_oauth(Intent::CheckOnce), Err(State::Limited));
-        assert_eq!(
-            other.connect_oauth(Intent::EnableMonitoring),
-            Err(State::Limited)
-        );
+        assert_alias_limited(&other);
         assert_eq!(fake.calls.get(), 1);
     });
 }
@@ -247,13 +303,7 @@ fn switching_workspace_on_a_failed_request_pauses_and_preserves_any_cooldown() {
                 (code, USAGE)
             };
             let fake = Fake::new(&switch);
-            let changed = Request {
-                oauth: codex_oauth::Reader {
-                    transport: &fake,
-                    ..r.oauth
-                },
-                ..*r
-            };
+            let changed = with_transport(r, &fake);
             clock.set(1200);
             let stale = refresh_oauth(&changed, &auth, false).unwrap();
             assert_eq!(stale.status, "needs_auth");
@@ -318,13 +368,7 @@ fn oauth_timeout_keeps_the_last_success_and_allows_a_retry() {
         }
     }
     with_login(&|| (200, USAGE), |r, _, clock, _| {
-        let offline = Request {
-            oauth: codex_oauth::Reader {
-                transport: &Timeout,
-                ..r.oauth
-            },
-            ..*r
-        };
+        let offline = with_transport(r, &Timeout);
         assert_eq!(
             offline.connect_oauth(Intent::CheckOnce),
             Err(State::Timeout)
@@ -427,22 +471,13 @@ fn a_revoked_request_can_only_leave_the_shared_service_deadline() {
             (429, USAGE)
         };
         let fake = Fake::new(&revoke);
-        let revoked = Request {
-            oauth: codex_oauth::Reader {
-                transport: &fake,
-                ..r.oauth
-            },
-            ..*r
-        };
+        let revoked = with_transport(r, &fake);
         clock.set(1200);
         assert_eq!(refresh_oauth(&revoked, &auth, true), Err(State::Changed));
         assert!(coordination::load_authorizations(r.root).is_empty());
         assert!(cache::read_snapshot(r.root, Provider::Codex, r.account.id).is_none());
         assert_eq!(samples(r), 1);
-        let other = Request {
-            account: &r.config.accounts[1],
-            ..*r
-        };
+        let other = second_alias(r);
         assert_eq!(other.connect_oauth(Intent::CheckOnce), Err(State::Limited));
         clock.set(2100);
         assert_eq!(other.connect_oauth(Intent::CheckOnce).unwrap().status, "ok");
@@ -459,13 +494,7 @@ fn revocation_in_flight_wins_and_other_providers_cannot_query_oauth() {
             (200, USAGE)
         };
         let fake = Fake::new(&revoke);
-        let revoked = Request {
-            oauth: codex_oauth::Reader {
-                transport: &fake,
-                ..r.oauth
-            },
-            ..*r
-        };
+        let revoked = with_transport(r, &fake);
         clock.set(1200);
         assert_eq!(refresh_oauth(&revoked, &auth, true), Err(State::Changed));
         assert_eq!(fake.calls.get(), 1);

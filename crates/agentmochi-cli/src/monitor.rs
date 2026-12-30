@@ -310,14 +310,28 @@ pub fn list(
         coordination::load_authorizations_strict(root).ok_or(MonitorError::CorruptAuth)?;
     let now_unix = now();
     let mut lines = Vec::new();
+    let codex: std::collections::HashMap<_, _> = config
+        .iter()
+        .flat_map(|c| &c.accounts)
+        .filter(|a| a.provider == Provider::Codex)
+        .map(|a| (a.id, coordination::load_schedule(root, a.provider, a.id)))
+        .collect();
     let codex_until = std::cell::LazyCell::new(|| {
-        coordination::codex_retry_until(root).filter(|&t| t > now_unix)
+        let legacy = codex
+            .values()
+            .flatten()
+            .filter_map(AccountSchedule::rate_limit_deadline);
+        coordination::codex_deadline(root, legacy, || now_unix)
     });
     let schedule_for = |provider, id| {
-        let mut schedule = coordination::load_schedule(root, provider, id)?;
-        if provider == Provider::Codex {
-            apply_service_wait(&mut schedule, *codex_until);
+        if provider != Provider::Codex {
+            return coordination::load_schedule(root, provider, id);
         }
+        let mut schedule = codex
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| coordination::load_schedule(root, provider, id))?;
+        apply_service_wait(&mut schedule, *codex_until);
         Some(schedule)
     };
     if let Some(config) = &config {
@@ -574,7 +588,8 @@ fn due_accounts(
             // A one-off query on another alias may extend the service delay.
             // Avoid polling its file every second. Dispatch rechecks under lock.
             if account.provider == Provider::Codex {
-                *codex_until = coordination::codex_retry_until(root).filter(|&t| t > now_unix);
+                *codex_until =
+                    coordination::codex_retry_until(root, &config, account.id, || now_unix);
                 apply_service_wait(&mut schedule, *codex_until);
                 if !schedule.is_due(now_unix) {
                     continue;

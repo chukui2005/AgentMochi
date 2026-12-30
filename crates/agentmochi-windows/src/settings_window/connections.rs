@@ -117,7 +117,7 @@ fn oauth_note(
         });
     }
     let text = if changed {
-        tr("监控已暂停。请核对 Codex 的登录账号和工作区，关闭监控后重新授权。", "Monitoring paused. Check the account and workspace in Codex, then stop monitoring and authorize again.").to_owned()
+        tr("监控已暂停。请在 Codex 更新登录并核对工作区，关闭监控后重新授权或改用本机程序。", "Monitoring paused. Sign in again in Codex and check your workspace. Stop monitoring, then reauthorize or choose Local app.").to_owned()
     } else if conflict && form.confirm.is_none() {
         tr(
             "另一个 Codex 账号正在监控。仍可确认当前登录后查询一次。",

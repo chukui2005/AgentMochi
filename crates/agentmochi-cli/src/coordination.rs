@@ -197,22 +197,43 @@ pub fn load_schedule(root: &Path, provider: Provider, account_id: u64) -> Option
 
 // Aliases use the same local Codex session. Keep the service deadline even
 // when the account that hit the limit is removed or its grant is revoked.
-pub(crate) fn codex_retry_until(root: &Path) -> Option<i64> {
+fn saved_codex_deadline(root: &Path) -> Option<i64> {
     let bytes = read_bounded(&monitor_dir(root).join("codex-retry-until"))?;
     serde_json::from_slice::<i64>(&bytes)
         .ok()
         .filter(|&deadline| deadline > 0)
 }
 
-pub(crate) fn codex_limited(root: &Path, now: i64) -> bool {
-    codex_retry_until(root).is_some_and(|until| until > now)
+pub(crate) fn codex_retry_until(
+    root: &Path,
+    config: &Config,
+    current: u64,
+    now: impl FnOnce() -> i64,
+) -> Option<i64> {
+    // Upgrades can still have a wait stored only under another alias.
+    // Do not reread the schedule the caller is already checking.
+    let legacy = config
+        .accounts
+        .iter()
+        .filter(|a| a.provider == Provider::Codex && a.id != current)
+        .filter_map(|a| load_schedule(root, Provider::Codex, a.id)?.rate_limit_deadline());
+    codex_deadline(root, legacy, now)
+}
+
+pub(crate) fn codex_deadline(
+    root: &Path,
+    legacy: impl Iterator<Item = i64>,
+    now: impl FnOnce() -> i64,
+) -> Option<i64> {
+    let deadline = saved_codex_deadline(root).or_else(|| legacy.max())?;
+    (deadline > now()).then_some(deadline)
 }
 
 pub(crate) fn save_codex_limit(root: &Path, schedule: &AccountSchedule) -> io::Result<()> {
-    let Some(until) = schedule.next_attempt_unix else {
+    let Some(until) = schedule.rate_limit_deadline() else {
         return Ok(());
     };
-    if codex_retry_until(root).is_some_and(|old| old >= until) {
+    if saved_codex_deadline(root).is_some_and(|old| old >= until) {
         return Ok(());
     }
     atomic_write(

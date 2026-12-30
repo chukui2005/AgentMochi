@@ -481,7 +481,9 @@ impl<'a> Request<'a> {
     }
 
     fn service_limited(&self, now: i64) -> bool {
-        self.account.provider == Provider::Codex && coordination::codex_limited(self.root, now)
+        self.account.provider == Provider::Codex
+            && coordination::codex_retry_until(self.root, self.config, self.account.id, || now)
+                .is_some()
     }
 
     // Settings can expose a temporary config.json before the last write commits.
