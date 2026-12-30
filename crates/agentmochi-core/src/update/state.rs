@@ -1,6 +1,8 @@
 use super::*;
 const PREFS: &str = "updates.json";
 const FAILURE: &str = "updates-error.json";
+const PENDING_FAILURE: &str = "updates-error-pending.json";
+const DIAGNOSTICS: [&str; 2] = [PENDING_FAILURE, FAILURE];
 const API_RETRY: &str = "updates-api-retry";
 const DAY: i64 = 86400;
 
@@ -143,23 +145,39 @@ fn with_error(root: &Path, state: &State, mut view: Info) -> Info {
     // Keep diagnostics separate from the strictly versioned, signed update cache.
     // Older clients can still read the cache after a rollback. Never trust this
     // optional file to choose a release, authorize a request or change consent.
-    // A scheduled attempt reserves its slot before it has a result. Retain the
-    // last diagnostic since the same successful check, even if a later attempt
-    // was cancelled. Never carry a diagnostic across a successful check.
-    if let Ok(bytes) = read_small(&root.join(FAILURE), 256)
-        && let Ok((checked, attempted, error)) =
-            serde_json::from_slice::<(Option<i64>, Option<i64>, Issue)>(&bytes)
-        && checked == state.checked
-        && attempted.is_none_or(|t| t >= 0)
-        && (attempted == state.attempted || (checked..state.attempted).contains(&attempted))
-    {
-        view.check_error = Some(error);
-    }
+    view.check_error = last_error(root, state);
     view
 }
+fn matches_attempt(state: &State, attempted: Option<i64>) -> bool {
+    // Scheduling reserves a slot before the outcome is known. Cancellation
+    // leaves the last completed check after the same successful check intact.
+    attempted.is_none_or(|t| t >= 0)
+        && (attempted == state.attempted || (state.checked..state.attempted).contains(&attempted))
+}
+fn last_error(root: &Path, state: &State) -> Option<Issue> {
+    DIAGNOSTICS.into_iter().find_map(|file| {
+        let bytes = read_small(&root.join(file), 256).ok()?;
+        let (checked, attempted, error): (Option<i64>, Option<i64>, Issue) =
+            serde_json::from_slice(&bytes).ok()?;
+        (checked == state.checked && matches_attempt(state, attempted)).then_some(error)
+    })
+}
 fn save_error(root: &Path, state: &State, issue: Issue) {
-    if let Ok(bytes) = serde_json::to_vec(&(state.checked, state.attempted, issue)) {
-        let _ = crate::config::atomic_write(&root.join(FAILURE), &bytes);
+    let Ok(bytes) = serde_json::to_vec(&(state.checked, state.attempted, issue)) else {
+        return;
+    };
+    // Windows may let us read the previous diagnostic but deny replacing
+    // it. Never let that stale message hide a new verification failure.
+    let pending = root.join(PENDING_FAILURE);
+    if crate::config::atomic_write(&root.join(FAILURE), &bytes).is_ok() {
+        let _ = fs::remove_file(pending);
+    } else {
+        let _ = crate::config::atomic_write(&pending, &bytes);
+    }
+}
+fn clear_error(root: &Path) {
+    for file in DIAGNOSTICS {
+        let _ = fs::remove_file(root.join(file));
     }
 }
 pub fn selected(root: &Path, expected: &str) -> Result<(Release, Info)> {
@@ -252,6 +270,13 @@ pub fn check(
             s.attempted = Some(now);
             Ok(())
         })?;
+        // A large clock correction can put the previous attempt outside the
+        // current interval. Rebind only a diagnostic valid for the old state.
+        if !matches_attempt(&reserved, base.attempted)
+            && let Some(issue) = last_error(root, &base)
+        {
+            save_error(root, &reserved, issue);
+        }
         reserved
     } else {
         base
@@ -278,7 +303,7 @@ pub fn check(
         s.offer = Some(raw);
         Ok(())
     })?;
-    let _ = fs::remove_file(root.join(FAILURE));
+    clear_error(root);
     Ok(view)
 }
 

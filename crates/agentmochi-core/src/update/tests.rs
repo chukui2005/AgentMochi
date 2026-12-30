@@ -213,7 +213,7 @@ fn cancelling_the_next_daily_check_keeps_the_last_completed_check_result() {
         use std::os::windows::fs::OpenOptionsExt;
         fs::File::options()
             .read(true)
-            .share_mode(1)
+            .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
             .open(&path)
             .unwrap()
     };
@@ -225,16 +225,43 @@ fn cancelling_the_next_daily_check_keeps_the_last_completed_check_result() {
     );
     assert_eq!(load(root).unwrap().check_error, Some(last));
     assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(!automatic_due(root, now + 2));
+    let later = now + 86_402;
+    let (untrusted, _, _) = signed();
+    assert_eq!(
+        check(root, Policy::Scheduled, later, &stop, || Ok((
+            CURRENT.into(),
+            untrusted
+        ))),
+        Err(Issue::Signature)
+    );
+    assert_eq!(load(root).unwrap().check_error, Some(Issue::Signature));
     #[cfg(windows)]
     drop(reader);
-    assert!(!automatic_due(root, now + 2));
     assert_eq!(
-        check(root, Policy::Manual, now + 3, &stop, || Err(
+        check(root, Policy::Manual, later + 1, &stop, || Err(
             Issue::Forbidden
         )),
         Err(Issue::Forbidden)
     );
     assert_eq!(load(root).unwrap().check_error, Some(Issue::Forbidden));
+}
+
+#[test]
+fn cancelling_after_clock_rewind_preserves_the_most_recent_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let stop = AtomicBool::new(false);
+    set_automatic(root, true).unwrap();
+    for (policy, at, issue) in [
+        (Policy::Scheduled, 200_000, Issue::Network),
+        (Policy::Manual, 200_001, Issue::Forbidden),
+        (Policy::Scheduled, 1, Issue::Cancelled),
+    ] {
+        assert_eq!(check(root, policy, at, &stop, || Err(issue)), Err(issue));
+    }
+    assert_eq!(load(root).unwrap().check_error, Some(Issue::Forbidden));
+    assert!(!automatic_due(root, 2));
 }
 
 #[test]
