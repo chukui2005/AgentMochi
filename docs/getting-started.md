@@ -1,15 +1,15 @@
 # AgentMochi for Windows
 
-[Home](../README.md) · [简体中文](getting-started.zh-CN.md) · [All documentation](README.md) · [Download v0.1.2](https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.2)
+[Home](../README.md) · [简体中文](getting-started.zh-CN.md) · [All documentation](README.md) · [Download v0.1.3](https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.3)
 
-**AgentMochi v0.1.2** is a stable release for Windows x64, tested on Windows 11. Use the provider's own account page to confirm a reading before making a purchase or planning a large job.
+**AgentMochi v0.1.3** is a stable release for Windows x64, tested on Windows 11. Use the provider's own account page to confirm a reading before making a purchase or planning a large job.
 
 ## Install and open
 
 | Choose | Start here | Keep in mind |
 | --- | --- | --- |
-| [Setup](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.2/AgentMochi-v0.1.2-windows-x64-setup.exe) | Install for your Windows user and open **AgentMochi** from Start | Includes an uninstaller |
-| [Portable ZIP](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.2/AgentMochi-v0.1.2-windows-x64.zip) | Extract to its own folder and double-click `agentmochi.exe` | Keep this folder in place if you enable sign-in startup |
+| [Setup](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.3/AgentMochi-v0.1.3-windows-x64-setup.exe) | Install for your Windows user and open **AgentMochi** from Start | Includes an uninstaller |
+| [Portable ZIP](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.3/AgentMochi-v0.1.3-windows-x64.zip) | Extract to its own folder and double-click `agentmochi.exe` | Keep this folder in place if you enable sign-in startup |
 
 Both editions read the same Windows user profile. Quit an older copy from its right-click menu before switching. Reopening the program brings the dashboard forward. Closing the dashboard leaves the tray app running.
 
@@ -27,7 +27,7 @@ To change the language, open **设置 → 通用** (Settings → General), selec
 
 **What triggers an alert?** For monitored Claude Code, Codex, DeepSeek and Kimi accounts, check **Show sprites on alerts** and save. The first reading sets a baseline. The sprite appears when risk crosses a threshold or escalates. Full screen, mute and Do Not Disturb suppress alerts. Codex alerts use the ChatGPT sprite. Grok, Gemini, Doubao and Qwen currently support manual previews.
 
-**In development builds**, open **Settings → Alerts**, choose a display, then click or drag the marker to position alerts. Use **Preview text** to try it without an account or skin. Click **Save** to apply the position to sprites and text alerts.
+Open **Settings → Alerts**, choose a display, then click or drag the marker to position alerts. Use **Preview text** to try it without an account or skin. Click **Save** to apply the position to sprites and text alerts.
 
 AgentMochi shows one alert for about five seconds. If a sprite cannot play, the app uses the **Text alerts when no sprite is shown** setting. Version 0.1.2 and earlier use Windows banners for text alerts.
 
@@ -91,7 +91,7 @@ In **Settings → Taskbar**, select providers, a display mode and a style, then 
 - **Click** to inspect the trend. Open **24h resets** to compare upcoming reset times in your local timezone. The pace indicator compares quota used with time elapsed at the last valid sample.
 - **Right-click** for settings and exit. If Windows cannot fit the ring inside the main taskbar, check the notification area and its overflow menu.
 
-**Recent use in development builds.** If quota falls from 60% to 54% in 15 minutes, the rate is 24 percentage points per hour (24 pp/h). Select a period to see its rate beside the chart title. If this pace would empty the quota before reset, the footer estimates how long it may last. [How estimates work](panel.md#近期消耗速度开发版)
+**Recent use.** If quota falls from 60% to 54% in 15 minutes, the rate is 24 percentage points per hour (24 pp/h). Select a period to see its rate beside the chart title. If this pace would empty the quota before reset, the footer estimates how long it may last. [How estimates work](panel.md#近期消耗速度)
 
 ## See daily token totals
 
@@ -105,16 +105,16 @@ The 7- and 30-day ranges end on the report's last date. A dash means no report. 
 
 ## Share your screen safely
 
-Turn on **Settings → General → Privacy mode** and save before sharing. In development builds, you can also right-click the indicator and choose **Privacy mode**. The item is disabled while windows update. Reopen the menu and check for a tick, then verify the dashboard before sharing. Quota percentages stay visible. Account names and amounts are masked on the main surfaces and in new alerts. Old Windows notifications, command output, other apps and files remain visible. Management pages are hidden while privacy mode is on.
+Turn on **Settings → General → Privacy mode** and save before sharing. You can also right-click the indicator and choose **Privacy mode**. The item is disabled while windows update. Reopen the menu and check for a tick, then verify the dashboard before sharing. Quota percentages stay visible. Account names and amounts are masked on the main surfaces and in new alerts. Old Windows notifications, command output, other apps and files remain visible. Management pages are hidden while privacy mode is on.
 
 Windows DPAPI protects stored service and relay keys for the current user. Settings, sample history and account names are local data and may be readable on disk. Keep `%APPDATA%\AgentMochi` private. Uninstalling preserves the profile. [Local files](local-data.md)
 
 ## Verify a download
 
-Windows may show an unknown publisher because these files have no Authenticode certificate. Download [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.2/SHA256SUMS) alongside the file you chose. In PowerShell in that folder, run the commands below, replacing the filename for the ZIP.
+Windows may show an unknown publisher because these files have no Authenticode certificate. Download [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.3/SHA256SUMS) alongside the file you chose. In PowerShell in that folder, run the commands below, replacing the filename for the ZIP.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\AgentMochi-v0.1.2-windows-x64-setup.exe
+Get-FileHash -Algorithm SHA256 -LiteralPath .\AgentMochi-v0.1.3-windows-x64-setup.exe
 Get-Content -LiteralPath .\SHA256SUMS
 ```
 
@@ -124,7 +124,7 @@ Compare all 64 hexadecimal characters with the entry for that exact filename. St
 
 If **Install and restart** appears after the newer installer is verified, save your settings first and confirm the installation. On v0.1.2 and earlier, exit the tray app and run the downloaded installer manually. If the folder button fails, open `%LOCALAPPDATA%\AgentMochi\updates` in File Explorer. When GitHub limits requests, wait until the local retry time shown in Settings.
 
-Open **Settings → Updates → Check for updates**. Daily checks are off by default. The Beta can download v0.1.2 directly. Stable builds offer stable updates only. The app verifies the signed update manifest, the downloaded file size and SHA-256. You decide when to download and run the installer. After upgrading between installed versions, use **Restore previous version** in Start to roll back once. For ZIP builds, keep the previous folder. When changing paths, turn off sign-in startup in the old copy first, then enable it in the new one.
+Open **Settings → Updates → Check for updates**. Daily checks are off by default. The Beta can download v0.1.3 directly. Stable builds offer stable updates only. The app verifies the signed update manifest, the downloaded file size and SHA-256. You decide when to download and run the installer. After upgrading between installed versions, use **Restore previous version** in Start to roll back once. For ZIP builds, keep the previous folder. When changing paths, turn off sign-in startup in the old copy first, then enable it in the new one.
 
 ## If something looks wrong
 
@@ -133,8 +133,8 @@ Open **Settings → Updates → Check for updates**. Daily checks are off by def
 | The account exists but shows no reading | Check that it is enabled. Run a test in Connections and check the selected account and its source. |
 | Claude Code is waiting or stale | Wait for a fresh quota event from Claude Code. Rereading the previous sample preserves its timestamp. |
 | A rejected key paused monitoring | In **Connections**, use **Update key** to save a new key for the same account. Choose **Allow one check** to verify it, then **Reauthorize** to resume. If monitoring is active, revoke it before changing the key. |
-| Codex or Copilot paused after an update or sign-in change | Stop monitoring, verify the local file and sign-in, then enable monitoring again. |
-| Codex returns no limits | Check the program version and sign in with ChatGPT. An API key alone cannot show subscription limits. |
+| Codex or Copilot paused after an update or sign-in change | Stop monitoring, verify the selected source and sign-in, then enable monitoring again. |
+| Codex returns no limits | Check your ChatGPT sign-in. If you use OAuth, [check where Codex stores the sign-in](#codex-oauth). An API key alone cannot show subscription limits. |
 | DeepSeek reports an unavailable API or an unconfirmed balance | Totals include grants and top-ups. Each currency is separate. A reported balance can remain visible if the API is unavailable. Retry later if a total is missing. |
 | Codex or Copilot is missing | Use **Browse…** to choose the correct local executable. Verify the full path and the signed-in account before confirming. |
 | Settings are obscured | Disable privacy mode under General, then save. |
