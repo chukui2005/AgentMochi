@@ -108,18 +108,28 @@ fn refresh(
     id: u64,
     now: i64,
 ) -> agentmochi_cli::refresh::RefreshOutcome {
-    let confirm = |_: &Account| true;
-    let deny = |_: &Account, _: &Path| false;
+    refresh_during(root, store, mock, id, now, now)
+}
+
+fn refresh_during(
+    root: &Path,
+    store: &ConfigStore,
+    mock: &Mock,
+    id: u64,
+    start: i64,
+    end: i64,
+) -> agentmochi_cli::refresh::RefreshOutcome {
+    let time = std::cell::Cell::new(start);
     run_refresh(
         root,
         store,
         Some(id),
         None,
         mock,
-        &confirm,
-        &deny,
+        &|_| true,
+        &|_, _| false,
         &NoopFactory,
-        &|| now,
+        &|| time.replace(end),
     )
     .unwrap()
 }
@@ -356,6 +366,38 @@ fn untrusted_metrics_json_is_reparsed_validated_and_normalized() {
     assert!(!String::from_utf8_lossy(&out.stdout).contains("LEAK_ME"));
 }
 
+fn assert_expired_claude_records(root: &Path, id: u64) {
+    assert!(history(root, Provider::ClaudeCode, id).samples.is_empty());
+    let diags = diagnostics(root, &[(Provider::ClaudeCode, id)]);
+    assert_eq!(diags.records.len(), 1);
+    assert_eq!(diags.records[0].outcome.as_str(), "error");
+}
+
+#[test]
+fn claude_manual_refresh_expires_at_completion_without_recording_success() {
+    let base = base();
+    for (elapsed, reset) in [(361, 3600), (60, 60)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, root) = store_with(tmp.path(), vec![account(2, Provider::ClaudeCode)]);
+        let sample = serde_json::json!({
+            "rate_limits": {"five_hour": {"used_percentage": 63, "resets_at": base + reset}}
+        })
+        .to_string();
+        assert!(bridge_sample(
+            &root,
+            &store,
+            2,
+            &mut sample.as_bytes(),
+            base
+        ));
+        let end = base + elapsed;
+        let read = refresh_during(&root, &store, &Mock::new([]), 2, end - 1, end);
+        assert_eq!(read.report.accounts[0].status, "expired");
+        assert!(read.report.accounts[0].stale);
+        assert_expired_claude_records(&root, 2);
+    }
+}
+
 #[test]
 fn claude_history_dedups_by_sample_time_and_never_writes_stale_as_success() {
     let tmp = tempfile::tempdir().unwrap();
@@ -373,29 +415,14 @@ fn claude_history_dedups_by_sample_time_and_never_writes_stale_as_success() {
     let future = refresh(&root, &store, &mock, 2, base - 1);
     assert!(future.report.accounts[0].stale);
     assert_eq!(future.report.accounts[0].status, "expired");
-    let time = std::cell::Cell::new(base);
-    let during = run_refresh(
-        &root,
-        &store,
-        Some(2),
-        None,
-        &mock,
-        &|_| true,
-        &|_, _| false,
-        &NoopFactory,
-        &|| time.replace(base - 1),
-    )
-    .unwrap();
+    let during = refresh_during(&root, &store, &mock, 2, base, base - 1);
     assert_eq!(during.report.accounts, future.report.accounts);
     assert!(!root.join("history.sqlite3").exists());
     let stale = refresh(&root, &store, &mock, 2, base + 1_000);
     let stale_json = stale.report.to_json().unwrap();
     assert!(stale_json.contains("\"stale\": true"));
     assert!(stale_json.contains("\"status\": \"expired\""));
-    assert!(history(&root, Provider::ClaudeCode, 2).samples.is_empty());
-    let diags = diagnostics(&root, &[(Provider::ClaudeCode, 2)]);
-    assert_eq!(diags.records.len(), 1);
-    assert_eq!(diags.records[0].outcome.as_str(), "error");
+    assert_expired_claude_records(&root, 2);
 
     assert_eq!(
         refresh(&root, &store, &mock, 2, base).exit,
