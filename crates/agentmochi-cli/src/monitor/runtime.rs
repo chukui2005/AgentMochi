@@ -379,7 +379,7 @@ pub(super) fn poll(
 
 impl Request<'_> {
     // Settings can expose a temporary config.json before the last write commits.
-    // Wait for the writer and recheck, then release it before the provider call.
+    // Wait for the writer before choosing a program, not while holding it open.
     fn preflight(&self, generation: Option<u64>) -> Result<(), State> {
         let _config = self.store.writer().map_err(|_| State::Failed)?;
         match generation {
@@ -540,12 +540,10 @@ impl Request<'_> {
         if manual && schedule.manual_rate_limit_wait(start).is_some() {
             return Err(State::Limited);
         }
-        if schedule.generation != generation
-            || (!manual && !schedule.is_due(start))
-            || !self.active(generation)
-        {
+        if schedule.generation != generation || (!manual && !schedule.is_due(start)) {
             return Err(State::Changed);
         }
+        self.preflight(Some(generation))?;
         let auth = Authorization {
             provider,
             account_id: id,
@@ -556,7 +554,9 @@ impl Request<'_> {
             .and_then(|binding| binding.verify(provider, registered));
         let attempt = match verified {
             Ok(program) => {
-                self.preflight(Some(generation))?;
+                if !self.active(generation) {
+                    return Err(State::Changed);
+                }
                 let binding = program.binding;
                 let (result, identity) =
                     read(Path::new(&binding.path), self, Some(binding.identity));

@@ -247,24 +247,29 @@ fn incomplete_store_upgrade_retries_but_same_version_replacement_pauses() {
 }
 
 #[test]
-fn a_pending_settings_rollback_cannot_start_an_upgrade_query() {
+fn settings_rollback_precedes_package_selection_and_query() {
     use std::{sync::mpsc, thread, time::Duration};
     fixture(Provider::Codex, |r, _, clock| {
         let (auth, old, next) = prepare_codex_upgrade(r);
         let writer = r.store.writer().unwrap();
         writer.update(|c| c.refresh_seconds = 300).unwrap();
         let transient = r.store.load().unwrap();
+        let (started, start) = mpsc::channel();
+        let (selected, selection) = mpsc::channel();
         let request = Request {
             config: &transient,
+            now: &|| {
+                let _ = started.send(());
+                clock.get()
+            },
             ..*r
         };
         clock.set(2000);
         let original = r.config.refresh_seconds;
-        let (event_tx, events) = mpsc::channel();
         let result = thread::scope(|scope| {
             let rollback = scope.spawn(move || {
-                events.recv_timeout(Duration::from_secs(10)).unwrap();
-                let premature = events.recv_timeout(Duration::from_millis(250)).is_ok();
+                start.recv_timeout(Duration::from_secs(10)).unwrap();
+                let premature = selection.recv_timeout(Duration::from_millis(250)).is_ok();
                 writer.update(|c| c.refresh_seconds = original).unwrap();
                 premature
             });
@@ -272,17 +277,14 @@ fn a_pending_settings_rollback_cannot_start_an_upgrade_query() {
                 auth.generation,
                 false,
                 || {
-                    event_tx.send(()).unwrap();
+                    selected.send(()).unwrap();
                     package_root(&next)
                 },
-                |_, _, _| {
-                    event_tx.send(()).unwrap();
-                    failed("rate_limited")
-                },
+                |_, _, _| panic!("query ran with temporary settings"),
             );
             assert!(
                 !rollback.join().unwrap(),
-                "query ran with temporary settings"
+                "package chosen before settings settled"
             );
             result
         });
