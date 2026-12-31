@@ -1816,6 +1816,49 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_during_first_panel_skips_cleanup_and_can_be_repeated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let history = crate::settings::history_store(tmp.path());
+        let now = crate::quota::now_unix();
+        history
+            .record_sample(
+                Provider::Kimi,
+                1,
+                now - 400 * 86_400,
+                r#"[{"kind":"balance","currency":"CNY","available":"9"}]"#,
+            )
+            .unwrap();
+        let mut service = MonitorService::new(tmp.path().to_owned());
+        let stop = Arc::clone(&service.summary_stop);
+        let (ready, signal) = std::sync::mpsc::sync_channel(0);
+        service.spawn_summary(
+            Box::new(move || {
+                // Close during the callback, before the worker considers disk cleanup.
+                stop.store(true, Ordering::SeqCst);
+                ready.send(()).unwrap();
+            }),
+            Box::new(|| {}),
+        );
+        // Queue the wake before releasing the callback. The first stop must
+        // reap a finished worker and the second must see no worker.
+        service.summary_wake.as_ref().unwrap().send(()).unwrap();
+        let worker = service.summary_handle.as_ref().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut published = false;
+        while !worker.is_finished() {
+            assert!(std::time::Instant::now() < deadline);
+            published |= signal.try_recv().is_ok();
+            std::thread::yield_now();
+        }
+        assert!(published);
+        service.summary_done.as_ref().unwrap().try_recv().unwrap();
+        service.stop();
+        service.stop();
+        assert!(service.summary_handle.is_none() && service.summary_done.is_none());
+        assert_eq!(history.cleanup(now).unwrap(), 1);
+    }
+
+    #[test]
     fn stopping_suppresses_late_first_panel() {
         let tmp = tempfile::tempdir().unwrap();
         let mut service = MonitorService::new(tmp.path().join("AgentMochi"));

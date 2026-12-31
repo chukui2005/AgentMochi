@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from coverage_report import check_lines, require_python_data
+from coverage_report import check_lines, require_python_data, rust_files, wrapper_path
 from git_fixture import isolated_git_repo
 from impact import ROOT, changes, select
 from rust_tests import TestBinary, TestGroup, inventory, resource, results, test_output as run_binary
@@ -184,6 +184,39 @@ class ExecutionTests(unittest.TestCase):
         for covered, total, minimum in [(0, 0, None), (0, 8, None), (2, 3, 66.67)]:
             with self.assertRaises(ValueError):
                 check_lines('example', covered, total, minimum)
+
+    def test_missed_regions_locate_branches_without_recounting_lines(self):
+        lines = dict(count=2, covered=1, percent=50)
+        # LLVM region fields: start line/column, end line/column, hits, file, expansion, kind.
+        data = {
+            'files': [{'filename': 'src/lib.rs', 'summary': {'lines': lines}}],
+            'functions': [{'filenames': ['unrelated.rs', 'src/lib.rs'], 'regions': [
+                [4, 9, 4, 12, 0, 1, 0, 0],
+                [4, 1, 4, 3, 1, 1, 0, 0],  # Hit on the same line.
+                [3, 2, 3, 8, 0, 1, 0, 0],
+                [1, 2, 2, 3, 0, 1, 0, 3],  # Gap, not executable code.
+                [7, 4, 7, 9, 0, 0, 0, 0],  # Outside the source filter.
+            ]}, {'filenames': ['src/lib.rs'], 'regions': [
+                [4, 1, 4, 3, 0, 0, 0, 0],  # Same source in another binary.
+                [3, 2, 3, 8, 0, 0, 0, 0],
+            ]}],
+        }
+        self.assertEqual(rust_files(data), {
+            Path('src/lib.rs'): dict(lines, missed_regions=[(3, 2, 3, 8), (4, 9, 4, 12)],
+                                     partial_regions=[(4, 1, 4, 3)])})
+
+    def test_shared_target_separates_checkouts_and_wrapper_revisions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'shared'
+            a, b = (Path(tmp) / tree / 'coverage-rustc.rs' for tree in ('a', 'b'))
+            for source in (a, b):
+                source.parent.mkdir()
+                source.write_bytes(b'v1')
+            first = wrapper_path(a, target)
+            self.assertEqual(first, wrapper_path(a, target))
+            self.assertNotEqual(first, wrapper_path(b, target))
+            a.write_bytes(b'v2')
+            self.assertNotEqual(first, wrapper_path(a, target))
 
     def test_python_coverage_needs_both_suites(self):
         with tempfile.TemporaryDirectory() as tmp:
