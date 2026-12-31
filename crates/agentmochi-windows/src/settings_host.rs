@@ -47,6 +47,7 @@ enum Input {
     Sprites(Box<Links>),
     Show(Page),
     Privacy(bool),
+    Saved(Box<SettingsForm>),
     Notice(String),
     Error(String),
     Stop,
@@ -86,6 +87,7 @@ fn send(out: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
 }
 
 pub(crate) struct Client {
+    awaiting_save: Option<SettingsForm>,
     child: Child,
     tx: SyncSender<Input>,
     pub replies: Receiver<Reply>,
@@ -185,6 +187,7 @@ impl Client {
         .map_err(|_| invalid())?;
         Ok(Self {
             child,
+            awaiting_save: None,
             tx,
             replies,
             privacy,
@@ -216,7 +219,25 @@ impl Client {
         !self.privacy_pending && self.privacy == value
     }
 
-    pub fn update(&mut self, panel: &crate::Panel, privacy: bool) {
+    pub fn expect_save(&mut self, mut form: SettingsForm) {
+        form.privacy_write = agentmochi_core::settings::PrivacyWrite::FromForm;
+        self.awaiting_save = Some(form);
+    }
+    pub fn update(
+        &mut self,
+        panel: &crate::Panel,
+        settings: &agentmochi_core::settings::Settings,
+        refresh: u32,
+    ) {
+        let privacy = settings.privacy;
+        // A queued save can still fail. Only acknowledge an observed snapshot,
+        // even if two saves produced exactly the same notice text.
+        if let Some(expected) = &self.awaiting_save {
+            let saved = SettingsForm::from_parts(settings, &panel.preferences, refresh);
+            if saved == *expected && self.tx.try_send(Input::Saved(Box::new(saved))).is_ok() {
+                self.awaiting_save = None;
+            }
+        }
         let notice = panel.notice.as_str();
         let links = panel.sprite_links;
         let taskbar_accounts = taskbar_accounts(panel, privacy);
@@ -350,6 +371,7 @@ pub fn run(creator: AccountCreator, mut services: crate::services::Services) -> 
                     Input::Stop => break 'editor,
                     Input::Show(accounts) => window.recall(accounts),
                     Input::Notice(s) => window.update_notice(&s),
+                    Input::Saved(form) => window.update_saved(*form),
                     Input::Sprites(links) => window.update_links(*links),
                     Input::Accounts(taskbar_accounts) => {
                         window.update_taskbar_accounts(taskbar_accounts)

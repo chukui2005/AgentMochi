@@ -487,6 +487,7 @@ mod privacy_tests {
     #[test]
     fn privacy_retains_percentages_only_and_drops_used_amounts() {
         let mut b = Board {
+            update_ready: false,
             entries: vec![Entry {
                 id: 11,
                 alias: "Example".into(),

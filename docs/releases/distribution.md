@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 启动 | 安装后从开始菜单打开 AgentMochi | 解压 ZIP 后双击 `agentmochi.exe` |
 | 默认位置 | `%LOCALAPPDATA%\Programs\AgentMochi` | 自选独立目录 |
-| 升级 | 有「立即安装并重启」时按提示确认。旧版退出托盘后在原路径运行新版安装器 | 退出旧版，解压到新的目录 |
+| 升级 | 看到红点后点「重启并更新」。旧版操作见下文 | 退出旧版，解压到新的目录 |
 | 回退 | 从一个已安装版本升级后，开始菜单提供一次「还原上一版」 | 保留旧目录，退出新版后打开旧版 |
 | 移除 | Windows「已安装的应用」卸载，保留本地数据 | 先关闭该副本的登录自启，再删除程序文件 |
 
@@ -18,15 +18,15 @@ v0.0.20 首次提供安装器。v0.0.16–19 的 ZIP 没有安装回退记录。
 
 ## 验证更新
 
-1. 在「设置 → 更新」点「检查更新」。正式版只从项目 GitHub Latest 获取版本，联网遵循系统代理，使用 HTTPS。可选的自动检查默认关闭。托盘运行期间每 15 分钟核对一次本机开关，自动请求间隔至少 24 小时。
+1. 自 v0.1.5 起，登记的安装版默认开启「自动下载更新」。旧版保存的开关保持原值。托盘每 15 分钟查看一次本机设置，自动检查间隔至少 24 小时。关闭开关后可手动检查和下载，已经开始的下载可能会完成。便携版可选自动检查，始终手动下载。
 2. 正式版验证 `stable.json` 原始字节的 Ed25519 签名、版本、通道和平台。签名在 `stable.sig`，信任的公钥随程序编译。更新记录保存在 `%APPDATA%\AgentMochi\updates.json`。检查失败时，旁边的 `updates-error.json` 只记录错误类型和时间，方便重开设置后查看，不含账号、凭据和响应内容。
-3. 选择安装包或便携包，文件先写入临时文件。长度和 SHA-256 通过后才保留到 `%LOCALAPPDATA%\AgentMochi\updates`。取消、断流或内容不符会终止本次下载。已存在的同名文件不被覆盖。若同名文件损坏，请先移到其他位置。
-4. 若看到「立即安装并重启」，请先保存设置，然后点击该按钮并选择「确认安装」。客户端复核新版签名、文件和安装位置，待安装器就绪后退出，升级成功再启动托盘。选择「取消」可继续使用当前版本。自动检查不会下载或安装文件。
+3. 通过验证的新版安装包先写入临时文件，校验长度和 SHA-256 后才保留到 `%LOCALAPPDATA%\AgentMochi\updates`。仪表盘设置齿轮和设置侧栏出现红点表示可重启更新。重开程序后可离线复核已有安装包。安装包受损时，手动点「下载更新」，原文件移到独立的 `invalid-` 子目录后重新下载。
+4. 点击「重启并更新」后，程序复核新版签名、安装包和安装位置，待安装器就绪后退出。升级成功后会重新启动托盘。设置未保存或精灵还在传输时请先完成这些操作。普通退出不会安装。v0.1.3 和 v0.1.4 需手动下载后点「立即安装并重启」，再确认安装。
 5. 手动升级时，选择「打开目录」，或在文件资源管理器打开 `%LOCALAPPDATA%\AgentMochi\updates`。先退出托盘程序。安装版请运行安装包，便携版请将 ZIP 解压到新目录并保留旧目录。
 
 **检查更新时遇到限流**　同一出口 IP 上的程序共用 GitHub 匿名 API [请求限额](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)。v0.1.2 可能显示「无法连接 GitHub」，v0.1.3 会区分限流、拒绝访问和网络故障。可等到提示的本地时间再试，或直接从[正式发布页](https://github.com/chukui2005/AgentMochi/releases/latest)手动下载。无需向应用提供 GitHub 令牌。
 
-**v0.1.4 起支持备用入口**　如果查询最新版时确认遇到限流，应用会自动从官方 Releases 定位同一版本的 `stable.json` 和 `stable.sig`。验签成功即显示检查结果，下载和安装仍由你决定。已知等待时间时，再次点击「检查更新」会直接重试备用入口，到期后恢复主通道。若备用连接失败，可手动重试。若下载服务也限流且给出重试时间，按钮会等到下载服务允许重试时恢复。检查失败会保留上次验证记录。
+**v0.1.4 起支持备用入口**　如果查询最新版时确认遇到限流，应用会自动从官方 Releases 定位同一版本的 `stable.json` 和 `stable.sig`。验签成功后沿用你的更新设置。已知等待时间时，再次点击「检查更新」会直接重试备用入口，到期后恢复主通道。若备用连接失败，可手动重试。若下载服务也限流且给出重试时间，按钮会等到下载服务允许重试时恢复。检查失败会保留上次验证记录。
 
 若安装器未就绪，应用会继续运行。若已退出但升级失败，请关闭占用文件的其他实例，重新打开 AgentMochi 后重试。安装器在替换前后核验版本，替换失败尝试恢复原程序。若提示更新已安装但未能启动，请从开始菜单打开 AgentMochi。
 
@@ -80,9 +80,10 @@ Use the installer for a Start menu entry or extract the portable ZIP to a folder
 
 Open **Settings → Updates** to check for a new version. Daily checks are optional. GitHub limits anonymous API requests by public IP address. In v0.1.2 this can appear as “Could not reach GitHub.” In v0.1.3, wait until the retry time shown or download from the [release page](https://github.com/chukui2005/AgentMochi/releases/latest). No GitHub sign-in is required.
 
-**Rate limits in v0.1.4 and later** — When GitHub limits the latest release API, AgentMochi gets the manifest and signature from the same version on GitHub Releases. Until the API retry time, **Check for updates** retries this route directly. If the download service also reports a retry time, the button is available again at that time. A failed check keeps the last verified release. You still decide when to download and install.
+**Rate limits in v0.1.4 and later** — When GitHub limits the latest release API, AgentMochi gets the manifest and signature from the same version on GitHub Releases. Until the API retry time, **Check for updates** retries this route directly. If the download service also reports a retry time, the button is available again at that time. A failed check keeps the last verified release. The same update preferences apply to both sources.
 
-- **Installed v0.1.3 or later** offers **Install and restart** once the new installer has been verified. Save your settings and confirm when ready.
+- **Installed v0.1.5 or later** checks daily and downloads in the background by default. Previous preferences are preserved. A red dot means the installer is verified. Click **Restart and update** to install. You can close the app and return later. Turn off **Download updates automatically** to check and download manually.
+- **Installed v0.1.3 and v0.1.4** offer **Install and restart** after downloading the new installer. Save your settings and confirm when ready.
 - **Manual upgrade** — Quit the tray app before running an installer from the release page. This is also how to upgrade from v0.1.2 or earlier.
 - **Portable ZIP** users should quit the old copy, extract the new ZIP to a separate folder and keep the old folder for rollback.
 

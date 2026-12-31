@@ -119,7 +119,12 @@ impl View {
         if hover {
             c.fill(b, 6., CARD)
         }
-        settings(c, b[0] + 15., 26., if hover { CARD } else { BASE });
+        let background = if hover { CARD } else { BASE };
+        settings(c, b[0] + 15., 26., background);
+        if board.is_some_and(|data| data.update_ready) {
+            c.fill([b[0] + 18., 14., 9., 9.], 4.5, background);
+            c.fill([b[0] + 19., 15., 7., 7.], 3.5, DANGER);
+        }
         c.text(
             [b[0] + 28., 9., b[2] - 30., 34.],
             tr("设置", "Settings"),

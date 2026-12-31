@@ -126,9 +126,9 @@ Compare all 64 hexadecimal characters with the entry for that exact filename. St
 
 ## Update or go back
 
-Open **Settings → Updates → Check for updates**. Daily checks are off by default. Beta builds can upgrade to the stable release. Stable builds offer stable updates only. The app verifies the signed update manifest, file size and SHA-256. You decide when to download and install.
+Starting in v0.1.5, installed copies check daily and download updates in the background by default. Existing preferences are preserved. Turn off **Settings → Updates → Download updates automatically** to check and download manually. A normal exit never installs an update.
 
-- **Installed app** — If **Install and restart** appears, save your settings and confirm the installation. For an installed copy of v0.1.2 or earlier, quit the tray app and run the downloaded installer. After upgrading, use **Restore previous version** in Start to roll back once.
+- **Installed app** — When a red dot appears, open **Updates → Restart and update**. On v0.1.3 or v0.1.4, first download the installer and confirm **Install and restart**. For v0.1.2 or earlier, quit the tray app and run the installer. After upgrading, use **Restore previous version** in Start to roll back once.
 - **Portable ZIP** — If you start AgentMochi at sign-in, turn that option off first. Quit the app, extract the ZIP to a new folder and keep the old folder for rollback. Open the new copy and turn sign-in startup back on if needed.
 
 Starting with v0.1.4, AgentMochi switches to GitHub Releases if the GitHub API rate limit is reached. If your current version cannot check for updates, [download the release directly](https://github.com/chukui2005/AgentMochi/releases/latest). If the folder button fails, open `%LOCALAPPDATA%\AgentMochi\updates` in File Explorer. [Troubleshoot updates](releases/distribution.md#english).

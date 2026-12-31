@@ -70,6 +70,7 @@ fn quotas(n: usize) -> Board {
         })
         .collect();
     Board {
+        update_ready: false,
         entries: vec![Entry {
             id: 42,
             alias: "Work".into(),
@@ -246,6 +247,25 @@ fn compact_software_actions_follow_visible_focus() {
             assert_eq!(draw(&mut v), expected);
             assert_eq!(draw(&mut v), Action::None);
         }
+    }
+}
+
+#[test]
+fn verified_update_dot_keeps_settings_click_target_in_both_languages() {
+    for en in [false, true] {
+        let mut data = Board::default();
+        let mut view = View::new(None, en);
+        let mut surface = Surface::default();
+        let size = [440, data.height() as usize];
+        view.software(&mut surface, Some(&data), AT, size, 1., |_| None);
+        let previous = surface.pixels.clone();
+        data.update_ready = true;
+        view.software(&mut surface, Some(&data), AT, size, 1., |_| None);
+        let x = if en { 330 } else { 350 };
+        assert_ne!(previous[18 * 440 + x], surface.pixels[18 * 440 + x]);
+        frame(&mut view, &data);
+        click(&mut view, [x as f32, 18.]);
+        assert_eq!(frame(&mut view, &data).0, Action::Settings);
     }
 }
 

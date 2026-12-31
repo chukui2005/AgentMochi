@@ -952,20 +952,19 @@ impl MonitorService {
                 let mut cursor: u64 = 0;
                 let mut codex_until = None;
                 let mut next_update = std::time::Instant::now();
+                let mut startup = true;
                 while !stop.load(Ordering::SeqCst) {
-                    // No extra resident worker or wake-up. Check the local opt-in
-                    // at most once per 15 minutes. A network check is limited to daily.
+                    // Reuse the timer and workers. Network checks are still limited to daily.
                     if std::time::Instant::now() >= next_update {
                         next_update =
                             std::time::Instant::now() + std::time::Duration::from_secs(900);
-                        if agentmochi_core::update::automatic_due(&root, crate::quota::now_unix()) {
-                            let base = root.clone();
-                            let stop = Arc::clone(&stop);
-                            tasks.spawn_blocking(move || {
-                                crate::updates::scheduled(&base, &stop);
-                                0 // account IDs start at 1
-                            });
-                        }
+                        let base = root.clone();
+                        let stop = Arc::clone(&stop);
+                        let first = std::mem::take(&mut startup);
+                        tasks.spawn_blocking(move || {
+                            let _ = crate::updates::scheduled(&base, first, &stop);
+                            0 // account IDs start at 1
+                        });
                     }
                     reap_finished(&mut tasks, &mut running, &mut inflight);
                     if !stop.load(Ordering::SeqCst) && inflight.len() < MAX_CONCURRENT_ACCOUNTS {
@@ -1449,7 +1448,9 @@ impl agentmochi_windows::TrayBackground for MonitorService {
                 .filter(|row| row.urgent)
                 .map(|row| row.account.clone())
                 .collect();
-            crate::dashboard::load(&root, &urgent)
+            let mut board = crate::dashboard::load(&root, &urgent);
+            board.update_ready = crate::updates::ready(&root);
+            board
         }))
     }
     fn start(&mut self) {

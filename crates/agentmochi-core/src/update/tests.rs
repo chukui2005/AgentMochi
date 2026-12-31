@@ -137,6 +137,83 @@ fn cancelled_corrupt_and_truncated_downloads_leave_no_partial_package() {
     assert_eq!(fs::read(&file).unwrap(), b"unrelated");
 }
 #[test]
+fn installed_defaults_preserve_opt_out_and_reject_unreadable_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(!load(root).unwrap().automatic);
+    initialize_managed(root).unwrap();
+    assert!(automatic_due(root, 100));
+    set_automatic(root, false).unwrap();
+    initialize_managed(root).unwrap();
+    assert!(!automatic_due(root, 100));
+    let path = root.join("updates.json");
+    fs::write(&path, b"damaged").unwrap();
+    initialize_managed(root).unwrap();
+    assert!(!automatic_due(root, 100));
+    assert_eq!(load(root), Err(Issue::Storage));
+    assert_eq!(fs::read(path).unwrap(), b"damaged");
+}
+
+#[test]
+fn only_one_package_writer_while_preferences_remain_editable() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let lock = download_lock(root).unwrap();
+    assert!(matches!(download_lock(root), Err(Issue::Busy)));
+    assert!(!set_automatic(root, false).unwrap().automatic);
+    drop(lock);
+    assert!(download_lock(root).is_ok());
+}
+
+#[test]
+fn cached_newer_installer_is_verified_again_every_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let stop = AtomicBool::new(false);
+    let (meta, key, mut bytes) = signed_for("99.0.1", "stable");
+    let release = meta.verified_with(&key).unwrap();
+    release
+        .stage(root, Artifact::Portable, &bytes[..], &stop)
+        .unwrap();
+    assert_eq!(release.cached_installer(root, &stop), Ok(None));
+    let file = release
+        .stage(root, Artifact::Installer, &bytes[..], &stop)
+        .unwrap();
+    let restored = meta
+        .verified_with(&key)
+        .unwrap()
+        .cached_installer(root, &stop)
+        .unwrap();
+    let mut info = Info {
+        managed: true,
+        automatic: true,
+        latest: Some("99.0.1".into()),
+        ..Default::default()
+    };
+    assert!(info.should_prepare());
+    info.downloaded = restored;
+    assert!(info.offer_install() && !info.should_prepare());
+    info.automatic = false;
+    assert!(info.offer_install());
+    info.managed = false;
+    assert!(!info.offer_install());
+    bytes[0] ^= 1;
+    fs::write(&file, &bytes).unwrap();
+    assert_eq!(release.cached_installer(root, &stop), Err(Issue::Package));
+    stop.store(true, Ordering::Release);
+    assert_eq!(release.cached_installer(root, &stop), Err(Issue::Cancelled));
+    stop.store(false, Ordering::Release);
+    fs::remove_file(file).unwrap();
+    assert_eq!(release.cached_installer(root, &stop), Ok(None));
+    let (meta, key, same) = signed_for(CURRENT, "stable");
+    let release = meta.verified_with(&key).unwrap();
+    release
+        .stage(root, Artifact::Installer, &same[..], &stop)
+        .unwrap();
+    assert_eq!(release.cached_installer(root, &stop), Ok(None));
+}
+
+#[test]
 fn opt_in_is_explicit_rate_limited_and_can_be_revoked() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path();
