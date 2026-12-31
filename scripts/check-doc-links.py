@@ -108,18 +108,28 @@ def check(files, docs):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--staged', action='store_true', help='Check the Git index, excluding other local edits')
+    source = p.add_mutually_exclusive_group()
+    source.add_argument('--staged', action='store_true', help='Check the Git index, excluding other local edits')
+    source.add_argument('--include-untracked', action='store_true', help='Check new local Markdown files too')
     args = p.parse_args()
     if args.staged:
         files, docs = staged_files()
     else:
-        files = git('ls-files', '-z').decode('utf8').split('\0')[:-1]
+        flags = ['--cached', '--others', '--exclude-standard'] if args.include_untracked else []
+        files = git('ls-files', '-z', *flags).decode('utf8').split('\0')[:-1]
         files = [f for f in files if (ROOT / f).is_file()]
-        docs = {f: (ROOT / f).read_text(encoding='utf-8-sig')
-                for f in files if f.lower().endswith('.md')}
+        base = ROOT.resolve()
+        docs = {}
+        for name in files:
+            if not name.lower().endswith('.md'):
+                continue
+            path = ROOT / name
+            if not path.resolve().is_relative_to(base):
+                raise SystemExit(f'Markdown outside the repository: {name}')
+            docs[name] = path.read_text(encoding='utf-8-sig')
     if not docs:
         raise SystemExit('No tracked Markdown files')
-    if not args.staged:
+    if not args.staged and not args.include_untracked:
         # A personal draft may reference local evidence outside the index.
         # Only treat those paths as targets, never read their contents.
         files += git('ls-files', '--others', '--exclude-standard', '-z').decode('utf8').split('\0')[:-1]

@@ -5,11 +5,12 @@ import subprocess as sp
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from coverage_report import check_lines, require_python_data
 from git_fixture import isolated_git_repo
 from impact import ROOT, changes, select
-from rust_tests import resource, results, test_output as run_binary
+from rust_tests import TestGroup, inventory, resource, results, test_output as run_binary
 
 
 def package(name, deps=(), tests=()):
@@ -100,14 +101,41 @@ class GitTests(unittest.TestCase):
         (self.root / 'staged.rs').unlink()
         self.assertEqual(changes(root=self.root), {'old.md', '中文 name.md', 'staged.rs', 'untracked.rs'})
 
+    def test_staged_revert_does_not_erase_a_branch_change_from_scope(self):
+        self.git('switch', '-q', '-c', 'feature')
+        (self.root / 'old.md').write_text('changed\n')
+        self.git('commit', '-qam', 'branch edit')
+        (self.root / 'old.md').write_text('initial\n')
+        self.git('add', 'old.md')
+        self.assertEqual(changes(root=self.root), {'old.md'})
+
 
 class ExecutionTests(unittest.TestCase):
     def test_limits(self):
         self.assertEqual(resource('adapters', 'lib', 'parse::tests::decimal'), 'unit')
+        self.assertEqual(resource('cli', 'lib', 'monitor::runtime::tests::codex_desktop_upgrade'), 'runtime')
         for pkg, target, name in [('core', 'history', 'roundtrip'), ('cli', 'cli', 'version'),
                                   ('windows', 'lib', 'tray::tests::create'), ('ui', 'lib', 'browser_test'),
                                   ('cli', 'lib', 'git::status')]:
             self.assertNotEqual(resource(pkg, target, name), 'unit')
+
+    def test_empty_target_inventory_is_fatal(self):
+        with patch('rust_tests.test_output', return_value=''), self.assertRaises(ValueError):
+            inventory(Path('empty.exe'), ROOT, {})
+
+    def test_cli_coverage_needs_a_distinct_child_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            job = TestGroup('default', 'cli', 'cli', 'integration', ['version'], work / 'test.exe',
+                            work, required_modules=2)
+            with self.assertRaisesRegex(ValueError, 'Missing coverage'):
+                job.verify_profiles(work)
+            for pid in (1, 2):
+                (work / f'{job.prefix}100_0-{pid}.profraw').write_bytes(b'test')
+            with self.assertRaisesRegex(ValueError, 'subprocess'):
+                job.verify_profiles(work)
+            (work / f'{job.prefix}200_0-3.profraw').write_bytes(b'cli')
+            job.verify_profiles(work)
 
     def test_missing_duplicate_and_failed_cases_are_errors(self):
         ok = 'test a ... ok\n'

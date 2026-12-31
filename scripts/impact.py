@@ -6,7 +6,7 @@ import subprocess as sp
 
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON_SUITES = ('scripts', 'packaging')
-STATIC = {'docs', 'spec', *PYTHON_SUITES}
+FULL_CHECKS = {'docs', 'spec', *PYTHON_SUITES}
 PREFIX = 'agentmochi-'
 # Only verified cfg(test) modules may bypass downstream package selection.
 # The update state tests share helpers with update::tests, and OAuth fixtures
@@ -39,9 +39,9 @@ def changes(base=None, root=ROOT):
     print(f'Base {base} ({start[:10]})')
     # Preserve both sides of a rename and local edits that cancel an indexed edit.
     paths = set()
-    for result in (git('diff', '--cached', '--no-renames', '--name-only', '-z', start, '--'),
-                   git('diff', '--no-renames', '--name-only', '-z', '--'),
-                   git('ls-files', '--others', '--exclude-standard', '-z')):
+    diff = ('diff', '--no-renames', '--name-only', '-z')
+    for result in (git(*diff, start, 'HEAD', '--'), git(*diff, '--cached', 'HEAD', '--'),
+                   git(*diff, '--'), git('ls-files', '--others', '--exclude-standard', '-z')):
         paths.update(filter(None, result.split('\0')))
     return paths
 
@@ -78,7 +78,7 @@ def select(packages, paths, extras=(), full=False):
     def everything(reason):
         print('Full checks:', reason)
         plan.packages.update(packages)
-        plan.checks.update(STATIC)
+        plan.checks.update(FULL_CHECKS)
 
     for arg in extras:
         parts = arg.split(':', 2)

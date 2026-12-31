@@ -1,6 +1,7 @@
 """Use Cargo's current artifacts and libtest's own inventory, never stale glob matches."""
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
@@ -9,6 +10,13 @@ import tempfile
 from time import monotonic
 
 from impact import ROOT, target_name
+
+
+# These integration targets invoke the real CARGO_BIN_EXE_agentmochi.
+CLI_PROCESS_TARGETS = {
+    'balance', 'claude_quota', 'cli', 'cli_commands', 'codex_quota', 'copilot_quota',
+    'monitor_commands', 'records_cli', 'settings_accounts', 'summary', 'summary_modes_activity', 'tray_cli',
+}
 
 
 def cargo_packages(names, packages):
@@ -61,8 +69,8 @@ def resource(pkg, target, name):
     # Separate process, storage and native desktop tests from pure libtest threads.
     if re.search(r'(^|::|_)(git|sqlite|database)(::|_|$)', name):
         return 'system'
-    if re.search(r'(^|::|_)(browser|webdriver|desktop)(::|_|$)', name):
-        return 'desktop'
+    # A desktop application's name can appear in tests that only write SQLite.
+    # Classify known consumers before falling back to keywords.
     module = name.split('::', 1)[0]
     if pkg == 'cli':
         if target not in ('lib', 'bin'):
@@ -74,6 +82,8 @@ def resource(pkg, target, name):
                           or module in {'history', 'update', 'transfer', 'accounts', 'settings',
                                         'sprites', 'subscriptions', 'usage', 'alerts'}):
         return 'storage'
+    if re.search(r'(^|::|_)(browser|webdriver|desktop)(::|_|$)', name):
+        return 'desktop'
     if pkg == 'windows' and module in {
             'tray', 'native', 'overlay', 'settings_host', 'autostart', 'installer', 'taskbar',
             'character_window', 'panels', 'details', 'lifecycle'}:
@@ -97,6 +107,8 @@ def inventory(exe, cwd, env):
         if not sep or kind not in ('test', 'benchmark'):
             raise ValueError(f'Unexpected libtest inventory: {line!r}')
         names.append(name)
+    if not names:
+        raise ValueError(f'Empty libtest inventory in {exe.name}')
     if len(names) != len(set(names)):
         raise ValueError(f'Duplicate libtest entries in {exe.name}')
     return names
@@ -116,25 +128,52 @@ def isolated(env, tmp):
     return dict(env, **dict.fromkeys(paths, tmp))
 
 
+@dataclass(frozen=True)
+class TestGroup:
+    feature: str
+    package: str
+    target: str
+    group: str
+    names: list[str]
+    exe: Path
+    cwd: Path
+    required_modules: int = 1
+
+    @property
+    def prefix(self):
+        return f'{self.feature}-{self.package}-{self.target}-{self.group}-'
+
+    def verify_profiles(self, profiles):
+        # %m identifies an instrumented binary and %p a process. Several
+        # processes from the same binary cannot stand in for the CLI child.
+        modules = set()
+        for path in profiles.glob(self.prefix + '*.profraw'):
+            if path.stat().st_size:
+                modules.add(path.stem.rsplit('-', 1)[0])
+                if len(modules) >= self.required_modules:
+                    return
+        if not modules:
+            raise ValueError(f'Missing coverage: {self.prefix}')
+        raise ValueError(f'Missing subprocess coverage: {self.prefix}')
+
+
 def run_group(job, env, threads):
-    feature, pkg, target, group, names, exe, cwd = job
-    limit = threads if group == 'unit' else 1
+    limit = threads if job.group == 'unit' else 1
     start = monotonic()
     with tempfile.TemporaryDirectory(prefix='mochi-case-') as tmp:
         child = isolated(env, tmp)
         if 'LLVM_PROFILE_FILE' in env:
-            prefix = f'{feature}-{pkg}-{target}-{group}-'
             profiles = Path(env['LLVM_PROFILE_FILE']).parent
-            child['LLVM_PROFILE_FILE'] = str(profiles / (prefix + '%m-%p.profraw'))
-        output = test_output([exe, '--test-threads', str(limit), '--color', 'never',
-                              '--exact', *names], cwd, child)
-        actual = results(output, names)
-        if 'LLVM_PROFILE_FILE' in env and not any(profiles.glob(prefix + '*.profraw')):
-            raise ValueError(f'Missing coverage: {prefix}')
+            child['LLVM_PROFILE_FILE'] = str(profiles / (job.prefix + '%m-%p.profraw'))
+        output = test_output([job.exe, '--test-threads', str(limit), '--color', 'never',
+                              '--exact', *job.names], job.cwd, child)
+        actual = results(output, job.names)
+        if 'LLVM_PROFILE_FILE' in env:
+            job.verify_profiles(profiles)
     duration = monotonic() - start
-    print(f'{feature} {pkg}:{target} {group} x{limit}: {len(names)} tests in {duration:.2f}s',
+    print(f'{job.feature} {job.package}:{job.target} {job.group} x{limit}: {len(job.names)} tests in {duration:.2f}s',
           flush=True)
-    return dict(feature=feature, package=pkg, target=target, group=group,
+    return dict(feature=job.feature, package=job.package, target=job.target, group=job.group,
                 seconds=duration, cases=actual)
 
 
@@ -157,12 +196,14 @@ def execute(plan, packages, env, threads, report, timed, feature):
             for name in future.result():
                 if any(part in name for part in filters):
                     groups[resource(pkg, target, name)].append(name)
-            if not groups and '' not in filters:
+            if not groups:
                 raise ValueError(f'No matching tests: {pkg}:{target} {filters}')
             objects.add(exe)
             for group, names in groups.items():
                 lane = group if group in ('unit', 'desktop') else 'io'
-                lanes[lane].append((feature, pkg, target, group, names, exe, cwd))
+                child = group == 'integration' and target in CLI_PROCESS_TARGETS
+                lanes[lane].append(TestGroup(feature, pkg, target, group, names, exe, cwd,
+                                             required_modules=2 if child else 1))
 
     # Database, Git and CLI processes share one slot. Native UI and browser
     # work has its own slot. Only the pure unit lane uses libtest threads.

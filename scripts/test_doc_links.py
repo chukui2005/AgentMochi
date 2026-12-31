@@ -32,3 +32,6 @@ class StagedDocsTests(unittest.TestCase):
                 self.assertEqual(checker.main(), 1)
             with patch.object(sys, 'argv', ['check-doc-links.py']):
                 self.assertEqual(checker.main(), 0)
+            (root / 'new.md').write_text('[broken](absent.md)', encoding='utf8')
+            with patch.object(sys, 'argv', ['check-doc-links.py', '--include-untracked']):
+                self.assertEqual(checker.main(), 1)

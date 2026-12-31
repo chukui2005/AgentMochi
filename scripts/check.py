@@ -46,9 +46,8 @@ def static_checks(plan, packages, args, env, timed):
         commands['clippy'] = ['cargo', '+stable', 'clippy', '--all-targets', '--locked',
                               *rust_tests.cargo_packages(plan.selected(), packages), '--', '-D', 'warnings']
     if 'docs' in plan.checks:
-        commands['docs'] = [sys.executable, '-B', 'scripts/check-doc-links.py']
-        if args.staged_docs:
-            commands['docs'].append('--staged')
+        commands['docs'] = [sys.executable, '-B', 'scripts/check-doc-links.py',
+                            '--staged' if args.staged_docs else '--include-untracked']
     if 'scripts' in plan.checks:
         commands['wrapper fmt'] = ['rustfmt', '+stable', '--edition', '2024',
                                    '--check', 'scripts/coverage-rustc.rs']
