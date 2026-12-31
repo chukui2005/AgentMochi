@@ -27,17 +27,16 @@ git status --short --branch
 | 改动 | 建议在本机验证 |
 | --- | --- |
 | 文档、链接、规格 | 暂存后运行下面的链接检查。修改 OpenSpec 时再做严格校验。 |
-| Rust 代码 | 先复现问题，再执行格式、Clippy 和工作区测试。用临时目录与虚构账号覆盖失败和恢复。 |
+| Rust 代码 | 先复现问题，再运行下面的快速检查。涉及子进程、运行时加载、写入和恢复时追加相关用例，用临时目录与虚构账号验证。 |
 | 界面、任务栏、精灵 | 附改动前后的脱敏截图或短录屏，说明系统、缩放和实测范围。精灵只在提醒时短暂出现。 |
 | 服务接入 | 附脱敏样例、单位与周期，覆盖无数据、过期、限流等情况。把离线结果与真实对账分开。 |
 | 安装、更新和打包 | 参照[打包说明](packaging/README.md)验证未签名候选包、升级与回退。 |
 
 ```powershell
-cargo +stable fmt --all -- --check
-cargo +stable clippy --workspace --all-targets --locked -- -D warnings
-cargo +stable test --workspace --locked
-cargo +stable test --locked -p agentmochi-windows --features text-marks --lib icon::tests
+python -B scripts/check.py
 ```
+
+从仓库根目录运行，使用 Python 3.11+。需要先看范围时加 `--plan`，补测可加 `--extra cli:cli:version_matches_package`。脚本会合并本地变更和分支差异。详见[测试范围、限流和报告](docs/testing.md)。普通提交无需在本地重复 CI 全量。
 
 ## 提交与开 PR
 
@@ -65,8 +64,8 @@ git push -u origin docs/clarify-setup
 ## 合并与发布
 
 1. 维护者审查最新差异，确认问题已解决、测试覆盖关键路径、审查意见已处理。提交更新后重新核对。
-2. 在 PR 的 Checks 中查看最新提交的 [Windows 工作流](.github/workflows/windows.yml)。`check` 负责规格、文档、打包脚本测试与 Rust 验证，`package` 在独立的 Windows 环境构建并校验未签名候选包。**两项都通过再合并。** 缺少检查时先排查触发原因。
-3. GitHub 强制经过 PR，当前要求的批准数为 0。审查内容和检查 CI 由维护者执行，平台未将两项 CI 设为必需检查。只有维护者明确选择合并，改动才进入主分支。
+2. 在 PR 的 Checks 中查看最新提交的 [Windows 工作流](.github/workflows/windows.yml)。`check` 在同一轮收集 Rust 和 Python 覆盖率，并验证格式、Clippy、文档和规格。`package` 在独立的 Windows 环境构建并校验未签名候选包。缺少检查时先排查触发原因。
+3. GitHub 要求经过 PR，当前要求的批准数为 0。[必需检查规则](https://github.com/chukui2005/AgentMochi/rules/30880490)要求 GitHub Actions 的 `check` 和 `package` 通过。维护者仍需审查并选择合并。
 4. 用户可见的变化记录在[变更日志](CHANGELOG.md)的未发布部分。普通 PR 保持版本号不变，不打标签、不签署更新清单、不创建 Release。发布另行确认，见[分发流程](packaging/README.md)。
 
 自动化代理遵循相同的分支规则。开始前核对仓库、分支与已有修改，交付时说明提交、测试和局限。未经授权不推送或合并，协作分工见[开发约定](AGENTS.md)。
@@ -75,4 +74,4 @@ git push -u origin docs/clarify-setup
 
 Fork the repository or create a topic branch from the latest `main`. Open a PR against `chukui2005/AgentMochi:main` for every change. Direct pushes, force pushes and deletion of `main` are blocked. The ruleset does not require an approval count. Maintainers review the diff and wait for both `check` and `package` on the latest revision before merging.
 
-Use the [Windows build guide](docs/build.md) and the commands above. Include a reproducer, tests and any gaps. Use synthetic account data and redact screenshots. Never attach credentials or raw session files. Keep version bumps, signing and releases separate from ordinary PRs.
+Run `python -B scripts/check.py` from the repository root. Use `--plan` to inspect scope or repeat `--extra` for more cases. CI runs the full suite with coverage once per PR revision. Both Windows checks are required. See the [Windows build guide](docs/build.md) and [test guide](docs/testing.md). Include a reproducer, tests and any gaps. Use synthetic account data and redact screenshots. Never attach credentials or raw session files. Keep version bumps, signing and releases separate from ordinary PRs.
