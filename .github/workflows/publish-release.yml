@@ -1,0 +1,60 @@
+name: Publish Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+  actions: read
+
+# Serialize Latest across all versions.
+concurrency:
+  group: publish-windows-release
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'chukui2005/AgentMochi' && github.event.created && !github.event.deleted && !github.event.forced
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      object: ${{ steps.validate.outputs.object }}
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: source
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - run: python -m pip install --disable-pip-version-check -r packaging/requirements.txt
+      - name: Verify the tag and both update signatures against the approved build
+        id: validate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -B packaging/tag_release.py verify
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - run: python -m pip install --disable-pip-version-check -r packaging/requirements.txt
+      - name: Recheck the approved tag, upload to a draft, verify assets and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_OBJECT: ${{ needs.verify.outputs.object }}
+        run: python -B packaging/tag_release.py publish --verified-object "$VERIFIED_OBJECT"

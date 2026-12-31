@@ -15,7 +15,7 @@ import build_release as build
 import sign_release
 
 
-class BetaTests(unittest.TestCase):
+class BetaFixture(unittest.TestCase):
     commit = 'a' * 40
 
     def setUp(self):
@@ -46,14 +46,17 @@ class BetaTests(unittest.TestCase):
         self.sums(True)
 
     def sums(self, candidate):
-        lines = ''.join(f'{build.checksum(self.folder / n)}  {n}\n' for n in beta.expected(candidate)[:-1])
-        (self.folder / beta.SUMS).write_bytes(lines.encode())
+        build.write_checksums(self.folder / beta.SUMS, [self.folder / n for n in beta.expected(candidate)[:-1]])
 
-    def signed(self):
+    def fixture_key(self):
         key = Ed25519PrivateKey.generate()
         pin = self.root / 'fixture.pub'
         pin.write_text(key.public_key().public_bytes_raw().hex(), encoding='ascii')
         self.enterContext(patch.object(sign_release, 'PIN', pin))
+        return key
+
+    def signed(self):
+        key = self.fixture_key()
         for stem, channel in sign_release.channels(beta.VERSION).items():
             data = sign_release.release_data(self.folder, beta.VERSION, channel)
             (self.folder / f'{stem}.json').write_bytes(data)
@@ -72,6 +75,8 @@ class BetaTests(unittest.TestCase):
         remote = options.get('create') or options.get('publish') is not None
         beta.deliver(self.folder, self.trusted, stable=remote, **options)
 
+
+class BetaTests(BetaFixture):
     def test_explicit_stable_required_and_old_metadata_still_recognized(self):
         self.assertEqual(sign_release.metadata('0.0.24'), ['update.json', 'update.sig'])
         self.assertEqual(sign_release.metadata(beta.VERSION),

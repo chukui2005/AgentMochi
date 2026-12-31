@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
+from urllib.request import getproxies
 import zipfile
 
 from sign_release import metadata
@@ -37,8 +39,12 @@ def check_zip(path, contents):
                     'ZIP mismatch: ' + info.filename)
 
 
-def verify(folder, trusted, candidate=False):
-    """Return the exact filenames and digests approved for this run."""
+def file_limit(name):
+    return 64_000_000 if name in (SETUP, PORTABLE) else 1_000_000
+
+
+def check_files(folder, candidate):
+    """Inspect release files without executing any downloaded program."""
     require(not folder.is_symlink() and not getattr(folder, 'is_junction', lambda: False)(), 'invalid package directory')
     names = expected(candidate)
     require(sorted(x.name for x in folder.iterdir()) == sorted(names), 'unexpected release files')
@@ -47,54 +53,87 @@ def verify(folder, trusted, candidate=False):
         file = folder / name
         require(file.is_file() and not file.is_symlink(), 'invalid release file')
         size = file.stat().st_size
-        limit = 64_000_000 if name in (SETUP, PORTABLE) else 1_000_000
-        require(0 < size <= limit, 'invalid size: ' + name)
+        require(0 < size <= file_limit(name), 'invalid size: ' + name)
         assets[name] = (size, 'sha256:' + checksum(file))
     lines = ''.join(f'{assets[n][1][7:]}  {n}\n' for n in names[:-1])
     require((folder / SUMS).read_bytes() == lines.encode('ascii'), 'checksum mismatch')
     require(assets[SETUP][0] >= 100_000 and assets[PORTABLE][0] >= 100_000, 'empty client')
     with (folder / SETUP).open('rb') as f:
         require(f.read(2) == b'MZ', 'invalid installer')
+    require(NOTES.read_text('utf8').strip(), 'empty version notes')
+    return assets
+
+
+def check_winget(folder, *, native=False):
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / 'manifests'
+        manifest(out, folder / SETUP, native=native)
+        check_zip(folder / WINGET, {p.name: p for p in out.iterdir()})
+
+
+def verify(folder, trusted, candidate=False):
+    """Return the exact filenames and digests approved for this run."""
+    assets = check_files(folder, candidate)
     check_binary(trusted)
     verify_provider_icons(trusted)
     require(run(trusted, '--version').strip() == f'AgentMochi {VERSION}'.encode(),
             'unexpected application version')
-    require(NOTES.read_text('utf8').strip(), 'empty version notes')
     check_zip(folder / PORTABLE, {
         'LICENSE': ROOT / 'LICENSE', 'README.md': NOTES, 'agentmochi.exe': trusted,
     })
     # Compare all four manifests to independently generated expected files before
     # handing them to native WinGet in the signed path. Do not extract the ZIP.
-    with tempfile.TemporaryDirectory() as tmp:
-        out = Path(tmp) / 'manifests'
-        manifest(out, folder / SETUP, native=False)
-        check_zip(folder / WINGET, {p.name: p for p in out.iterdir()})
+    check_winget(folder)
     if not candidate:
         check_signed(folder, trusted, [])
     return assets
 
 
-def gh(*args, body=None):
+def gh(*args, body=None, retry_read=False, output=None):
     env = dict(os.environ, GH_HOST='github.com', GH_PROMPT_DISABLED='1')
-    p = subprocess.run(['gh', *args], input=json.dumps(body).encode() if body else None,
-                       env=env, capture_output=True, timeout=240, check=True)
-    return p.stdout
+    if os.name == 'nt':
+        # gh reads environment variables, not Windows Internet Settings.
+        for protocol, proxy in getproxies().items():
+            if protocol in ('https', 'http', 'no'):
+                env.setdefault(protocol.upper() + '_PROXY', proxy)
+    # A timed-out release creation or PATCH may already have succeeded.
+    for attempt in range(3):
+        if output is not None:
+            output.seek(0)
+            output.truncate()
+        try:
+            return subprocess.run(['gh', *args], input=json.dumps(body).encode() if body is not None else None,
+                                  env=env, stdout=output if output is not None else subprocess.PIPE,
+                                  stderr=subprocess.PIPE, timeout=90 if retry_read else 240,
+                                  check=True).stdout
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            transient = isinstance(exc, subprocess.TimeoutExpired) or re.search(
+                rb'EOF|timeout|connection reset|HTTP 5\d\d', exc.stderr or b'', re.I)
+            if not retry_read or attempt == 2 or not transient:
+                raise
+            time.sleep(2 ** attempt)
 
 
-def api(path, *, pages=False, body=None):
+def api(path, *, pages=False, body=None, output=None):
     flags = ['--paginate', '--slurp'] if pages else []
-    if body:
+    if body is not None:
         flags.extend(['--method', 'PATCH', '--input', '-'])
-    return json.loads(gh('api', '--hostname', 'github.com', *flags,
-                         f'repos/{REPOSITORY}/{path}', body=body))
+    result = gh('api', '--hostname', 'github.com', *flags, f'repos/{REPOSITORY}/{path}',
+                body=body, retry_read=body is None, output=output)
+    if output is None:
+        return json.loads(result)
 
 
-def check_tag(commit):
+def check_checkout(commit):
     require(re.fullmatch('[0-9a-f]{40}', commit or ''), 'expected a full commit SHA')
     head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     require(commit == head, 'checkout differs from the approved commit')
     require(not subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT),
             'run release commands in a clean checkout of the approved commit')
+
+
+def check_tag(commit):
+    check_checkout(commit)
     obj = api('git/ref/tags/' + TAG)['object']
     if obj['type'] == 'tag':
         obj = api("git/tags/" + obj['sha'])['object']
@@ -128,19 +167,28 @@ def deliver(folder, trusted, *, candidate=False, create=False, publish=None, com
         return
     check_tag(commit)
     if create:
-        pages = api('releases?per_page=100', pages=True)
-        require(not any(r['tag_name'] == TAG for page in pages for r in page),
-                'release or draft already exists')
-        gh('release', 'create', TAG, '--repo', REPOSITORY, '--draft', *([] if STABLE else ['--prerelease']),
-           '--latest=false', '--verify-tag', '--title', TITLE, '--notes-file', str(NOTES),
-           *(str(folder / n) for n in assets))
-        pages = api('releases?per_page=100', pages=True)
-        records = [r for page in pages for r in page if r['tag_name'] == TAG]
-        require(len(records) == 1, 'inspect draft manually, do not retry automatically')
-        record = records[0]
-        check_remote(record, assets, record['id'], draft=True)
-        print('Verified unpublished draft', record['id'])
-        return
+        create_draft(folder, assets)
+    else:
+        publish_draft(publish, assets)
+
+
+def create_draft(folder, assets):
+    pages = api('releases?per_page=100', pages=True)
+    require(not any(r['tag_name'] == TAG for page in pages for r in page),
+            'release or draft already exists')
+    gh('release', 'create', TAG, '--repo', REPOSITORY, '--draft', *([] if STABLE else ['--prerelease']),
+       '--latest=false', '--verify-tag', '--title', TITLE, '--notes-file', str(NOTES),
+       *(str(folder / n) for n in assets))
+    pages = api('releases?per_page=100', pages=True)
+    records = [r for page in pages for r in page if r['tag_name'] == TAG]
+    require(len(records) == 1, 'inspect draft manually, do not retry automatically')
+    record = records[0]
+    check_remote(record, assets, record['id'], draft=True)
+    print('Verified unpublished draft', record['id'])
+    return record['id']
+
+
+def publish_draft(publish, assets):
     path = 'releases/' + str(publish)
     check_remote(api(path), assets, publish, draft=True)
     result = api(path, body={'draft': False, 'prerelease': not STABLE, 'make_latest': 'true' if STABLE else 'false'})

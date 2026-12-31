@@ -11,9 +11,7 @@
 <p align="center"><a href="README.md">English</a> | 简体中文</p>
 
 <p align="center">
-  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.4/AgentMochi-v0.1.4-windows-x64-setup.exe"><strong>Windows x64 安装版</strong></a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.4/AgentMochi-v0.1.4-windows-x64.zip">便携 ZIP</a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.4">v0.1.4 正式版</a>
+  <a href="https://github.com/chukui2005/AgentMochi/releases/latest"><strong>下载 Windows x64 正式版（安装包 / 便携 ZIP）</strong></a>
   · <a href="docs/getting-started.zh-CN.md">使用指南</a>
 </p>
 

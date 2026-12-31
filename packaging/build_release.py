@@ -33,6 +33,11 @@ def checksum(path):
         return hashlib.file_digest(file, 'sha256').hexdigest()
 
 
+def write_checksums(destination, files):
+    destination.write_text(''.join(f'{checksum(p)}  {p.name}\n' for p in files),
+                           encoding='ascii', newline='\n')
+
+
 def entry_bytes(name, path):
     data = path.read_bytes()
     # Older Windows worktrees can predate .gitattributes. Keep the portable
@@ -179,8 +184,7 @@ def build(args):
                     raise ValueError('Pack changed during staging')
                 files.append(candidate)
         checks = tmp / 'SHA256SUMS'
-        checks.write_text(''.join(f'{checksum(p)}  {p.name}\n' for p in files),
-                          encoding='ascii', newline='\n')
+        write_checksums(checks, files)
         for file in [*files, checks]:
             file.replace(folder / file.name)
         if args.qa and args.baseline:

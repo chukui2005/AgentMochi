@@ -81,6 +81,15 @@ def metadata(version: str) -> list[str]:
     return [stem + suffix for stem in channels(version) for suffix in ('.json', '.sig')]
 
 
+def json_bytes(value: dict) -> bytes:
+    return json.dumps(value, separators=(',', ':'), sort_keys=True).encode('ascii')
+
+
+def approval(source: dict) -> bytes:
+    # Bind the complete CI archive and commit without changing client manifests.
+    return b'AgentMochi release v1\n' + json_bytes(source)
+
+
 def release_data(folder: Path, version: str, channel: str) -> bytes:
     if not re.fullmatch(r'(0|[1-9][0-9]{0,5})(\.(0|[1-9][0-9]{0,5})){2}', version):
         raise ValueError('Invalid version')
@@ -92,11 +101,15 @@ def release_data(folder: Path, version: str, channel: str) -> bytes:
         with path.open('rb') as file:
             digest = hashlib.file_digest(file, 'sha256').hexdigest()
         payload[field] = dict(size=path.stat().st_size, sha256=digest)
-    return (json.dumps(payload, separators=(',', ':'), sort_keys=True) + '\n').encode('ascii')
+    return json_bytes(payload) + b'\n'
+
+
+def public_key() -> Ed25519PublicKey:
+    return Ed25519PublicKey.from_public_bytes(bytes.fromhex(PIN.read_text('ascii').strip()))
 
 
 def verify(folder: Path, version: str) -> None:
-    pin = Ed25519PublicKey.from_public_bytes(bytes.fromhex(PIN.read_text('ascii').strip()))
+    pin = public_key()
     for stem, channel in channels(version).items():
         raw = (folder / f'{stem}.json').read_bytes()
         pin.verify((folder / f'{stem}.sig').read_bytes(), raw)
@@ -105,14 +118,19 @@ def verify(folder: Path, version: str) -> None:
     print('Verified Ed25519 manifest and both Windows packages for', version)
 
 
-def sign(folder: Path, version: str) -> None:
+def signing_key() -> Ed25519PrivateKey:
+    key = Ed25519PrivateKey.from_private_bytes(dpapi(local_key().read_bytes(), False))
+    if key.public_key() != public_key():
+        raise ValueError('Key mismatch')
+    return key
+
+
+def sign(folder: Path, version: str, *, source: dict | None = None) -> bytes | None:
     import tomllib
     manifest = tomllib.loads((ROOT / 'Cargo.toml').read_text('utf8'))
     if manifest['workspace']['package']['version'] != version:
         raise ValueError('Release does not match the source version')
-    key = Ed25519PrivateKey.from_private_bytes(dpapi(local_key().read_bytes(), False))
-    if key.public_key().public_bytes_raw().hex() != PIN.read_text('ascii').strip():
-        raise ValueError('Key mismatch')
+    key = signing_key()
     for stem, channel in channels(version).items():
         raw = release_data(folder, version, channel)
         signed = key.sign(raw)
@@ -120,6 +138,8 @@ def sign(folder: Path, version: str) -> None:
         (folder / f'{stem}.json').write_bytes(raw)
         (folder / f'{stem}.sig').write_bytes(signed)
     verify(folder, version)
+    if source is not None:
+        return key.sign(approval(source))
 
 
 if __name__ == '__main__':
