@@ -10,12 +10,11 @@ import time
 from urllib.request import getproxies
 import zipfile
 
-from sign_release import metadata
 from build_release import (
     STABLE,
     PORTABLE, ROOT, SETUP, TAG, VERSION, WINGET, checksum, check_binary, entry_bytes, manifest, run, verify_provider_icons,
 )
-from check_artifacts import check as check_signed, require
+from check_artifacts import check as check_signed, payloads, require
 
 REPOSITORY = 'chukui2005/AgentMochi'
 NOTES = ROOT / 'docs' / 'releases' / (TAG + '.md')
@@ -24,18 +23,18 @@ SUMS = 'SHA256SUMS'
 
 
 def expected(candidate):
-    return [PORTABLE, SETUP, *([] if candidate else metadata(VERSION)), WINGET, SUMS]
+    return [*payloads(candidate), SUMS]
 
 
-def check_zip(path, contents):
+def check_zip(path, contents, *, size_limits=None):
+    size_limits = size_limits or {}
     with zipfile.ZipFile(path) as z:
-        require(sorted(z.namelist()) == sorted(contents), 'unexpected ZIP contents')
+        require(sorted(z.namelist()) == sorted([*contents, *size_limits]), 'unexpected ZIP contents')
         for info in z.infolist():
-            expected_entry = contents[info.filename]
-            if isinstance(expected_entry, range):
-                require(info.file_size in expected_entry, 'invalid ZIP entry size')
+            if info.filename in size_limits:
+                require(info.file_size in size_limits[info.filename], 'invalid ZIP entry size')
                 continue
-            original = entry_bytes(info.filename, expected_entry)
+            original = entry_bytes(info.filename, contents[info.filename])
             require(info.file_size == len(original) and z.read(info) == original,
                     'ZIP mismatch: ' + info.filename)
 
@@ -56,7 +55,7 @@ def check_files(folder, candidate):
         size = file.stat().st_size
         require(0 < size <= file_limit(name), 'invalid size: ' + name)
         assets[name] = (size, 'sha256:' + checksum(file))
-    lines = ''.join(f'{assets[n][1][7:]}  {n}\n' for n in names[:-1])
+    lines = ''.join(f'{assets[n][1][7:]}  {n}\n' for n in names if n != SUMS)
     require((folder / SUMS).read_bytes() == lines.encode('ascii'), 'checksum mismatch')
     require(assets[SETUP][0] >= 100_000 and assets[PORTABLE][0] >= 100_000, 'empty client')
     with (folder / SETUP).open('rb') as f:
@@ -66,11 +65,12 @@ def check_files(folder, candidate):
 
 
 def check_portable(folder, trusted=None):
+    contents = {'LICENSE': ROOT / 'LICENSE', 'README.md': NOTES}
+    if trusted is not None:
+        contents['agentmochi.exe'] = trusted
+        return check_zip(folder / PORTABLE, contents)
     # After CI, the approved archive digest binds the executable checked by the builder.
-    client = trusted if trusted is not None else range(100_000, 64_000_001)
-    check_zip(folder / PORTABLE, {
-        'LICENSE': ROOT / 'LICENSE', 'README.md': NOTES, 'agentmochi.exe': client,
-    })
+    check_zip(folder / PORTABLE, contents, size_limits={'agentmochi.exe': range(100_000, 64_000_001)})
 
 
 def check_winget(folder, *, native=False):
@@ -189,11 +189,16 @@ def create_draft(folder, assets):
     gh('release', 'create', TAG, '--repo', REPOSITORY, '--draft', *([] if STABLE else ['--prerelease']),
        '--latest=false', '--verify-tag', '--title', TITLE, '--notes-file', str(NOTES),
        *(str(folder / n) for n in assets))
-    records = [r for r in releases() if r['tag_name'] == TAG]
+    draft_id = checked_draft(releases(), assets)
+    print('Verified unpublished draft', draft_id)
+    return draft_id
+
+
+def checked_draft(records, assets, draft_id=None):
+    records = [r for r in records if r['tag_name'] == TAG]
     require(len(records) == 1, 'inspect draft manually, do not retry automatically')
     record = records[0]
-    check_remote(record, assets, record['id'], draft=True)
-    print('Verified unpublished draft', record['id'])
+    check_remote(record, assets, record['id'] if draft_id is None else draft_id, draft=True)
     return record['id']
 
 

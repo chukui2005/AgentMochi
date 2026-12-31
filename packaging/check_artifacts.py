@@ -19,10 +19,14 @@ def require(condition, reason):
         raise RuntimeError(reason)
 
 
+def payloads(candidate):
+    return [PORTABLE, SETUP, *([] if candidate else sign_release.metadata(VERSION)), WINGET]
+
+
 def check(folder, trusted, previous):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        files = [PORTABLE, SETUP, *sign_release.metadata(VERSION), WINGET]
+        files = payloads(candidate=False)
         if TAG == 'v0.0.21' or any(folder.glob('*.pack')):
             packs = sprite_files(folder)
             require(set(folder.glob('*.pack')) == set(packs), 'unexpected sprite pack')
@@ -57,10 +61,14 @@ def check_clients(folder, trusted, previous=()):
         root = Path(tmp)
         env = dict(os.environ, APPDATA=tmp, LOCALAPPDATA=tmp, TEMP=tmp, TMP=tmp)
 
-        def execute(binary, *argv, ok=True):
+        def execute(binary, *argv, rejection=None):
             p = sp.run([binary, *argv], cwd=tmp, env=env, timeout=30, capture_output=True,
                        creationflags=sp.CREATE_NO_WINDOW)
-            require((p.returncode == 0) == ok, 'unexpected CLI result ' + argv[0])
+            if rejection is None:
+                require(p.returncode == 0, 'unexpected CLI result ' + argv[0])
+            else:
+                require(p.returncode == 1 and p.stderr.strip() == rejection,
+                        'expected a specific client rejection for ' + argv[1])
             return p.stdout
 
         execute(trusted, 'update', 'verify', folder)
@@ -79,12 +87,14 @@ def check_clients(folder, trusted, previous=()):
                 original = file.read(1)
                 file.seek(offset)
                 file.write(bytes([original[0] ^ 1]))
-            execute(trusted, 'update', 'verify', changed, ok=False)
+            error = (b'Package failed size or digest verification' if name in (PORTABLE, SETUP)
+                     else b'Invalid update signature')
+            execute(trusted, 'update', 'verify', changed, rejection=error)
             with copy.open('r+b') as file:
                 file.seek(offset)
                 file.write(original)
         execute(trusted, 'update', 'verify', changed)
-        execute(trusted, 'update', 'download', VERSION, 'portable', ok=False)
+        execute(trusted, 'update', 'download', VERSION, 'portable', rejection=b'No signed release found')
         print('PASS one-bit changes in each signed artifact rejected, no unverified download')
 
         for old in previous:

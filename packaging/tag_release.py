@@ -17,17 +17,17 @@ from check_artifacts import check_clients
 import sign_release
 
 
-def check_target(commit, oid=None):
+def check_target(commit):
     beta.check_checkout(commit)
     # Latest can be manually assigned to an older release.
-    versions = [tuple(map(int, r['tag_name'][1:].split('.'))) for r in beta.releases()
+    records = beta.releases()
+    versions = [tuple(map(int, r['tag_name'][1:].split('.'))) for r in records
                 if not r['draft'] and not r['prerelease'] and re.fullmatch(r'v\d+\.\d+\.\d+', r['tag_name'])]
     require(beta.STABLE and versions and tuple(map(int, VERSION.split('.'))) > max(versions),
             'expected a new stable version')
     main = beta.api('git/ref/heads/main')['object']
     require(main['type'] == 'commit' and main['sha'] == commit, 'expected current main')
-    if oid is not None:
-        require(tag_object() == oid, 'tag moved before publication')
+    return records
 
 
 def candidate(run_id, commit):
@@ -74,7 +74,7 @@ def download(source, folder, *, native=False):
 
 
 def finalize(folder):
-    write_checksums(folder / beta.SUMS, [folder / name for name in beta.expected(False)[:-1]])
+    write_checksums(folder / beta.SUMS, [folder / name for name in beta.payloads(False)])
     return beta.check_files(folder, False)
 
 
@@ -129,7 +129,12 @@ def deliver(folder, expected_oid):
         print('Verified', TAG, commit, len(assets), 'files. Read only.')
         return
     draft = beta.create_draft(folder, assets)
-    beta.publish_draft(draft, assets, before_publish=lambda: check_target(commit, oid))
+
+    def confirm():
+        beta.checked_draft(check_target(commit), assets, draft)
+        require(tag_object() == oid, 'tag moved before publication')
+
+    beta.publish_draft(draft, assets, before_publish=confirm)
 
 
 def main():

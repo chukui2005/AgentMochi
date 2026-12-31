@@ -46,7 +46,7 @@ class BetaFixture(unittest.TestCase):
         self.sums(True)
 
     def sums(self, candidate):
-        build.write_checksums(self.folder / beta.SUMS, [self.folder / n for n in beta.expected(candidate)[:-1]])
+        build.write_checksums(self.folder / beta.SUMS, [self.folder / n for n in beta.payloads(candidate)])
 
     def fixture_key(self):
         key = Ed25519PrivateKey.generate()

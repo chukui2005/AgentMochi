@@ -15,6 +15,7 @@ import yaml
 
 import beta
 import build_release
+import check_artifacts
 import sign_release
 import tag_release as release
 from test_beta import BetaFixture
@@ -144,10 +145,16 @@ class PublicationTests(BetaFixture):
         self.clients.assert_called_once()
 
     def test_client_rejection_checks_gate_local_tag(self):
-        self.clients.side_effect = RuntimeError('negative client test failed')
-        with self.assertRaisesRegex(RuntimeError, 'negative client'):
-            self.prepare_cli()
-        self.command.assert_not_called()
+        self.clients.side_effect = check_artifacts.check_clients
+        passed = subprocess.CompletedProcess('client', 0, stdout=b'OK')
+        for code, error in [(101, b'crash'), (1, b'storage error'), (0, b'')]:
+            with self.subTest(code=code):
+                self.command.reset_mock()
+                self.command.side_effect = [passed, subprocess.CompletedProcess('client', code, stderr=error)]
+                with self.assertRaisesRegex(RuntimeError, 'specific client rejection'):
+                    self.prepare_cli()
+                self.assertEqual(self.command.call_count, 2)
+                self.assertTrue(all(c.args[0][0] == self.trusted for c in self.command.call_args_list))
         self.assertFalse(self.writes)
 
     def test_old_latest_cannot_hide_a_higher_stable_version(self):
@@ -236,6 +243,20 @@ class PublicationTests(BetaFixture):
             return result
 
         self.shell.side_effect = partial
+        with self.assertRaisesRegex(RuntimeError, 'remote files'):
+            self.publish_cli()
+        self.assertEqual(self.writes, ['draft'])
+
+    def test_reject_changed_assets_in_final_release_listing(self):
+        self.approve()
+
+        def remove(path, **kwargs):
+            result = self.api(path, **kwargs)
+            if path == 'releases/42':
+                self.drafts[0] = dict(result, assets=result['assets'][:-1])
+            return result
+
+        self.gh_api.side_effect = remove
         with self.assertRaisesRegex(RuntimeError, 'remote files'):
             self.publish_cli()
         self.assertEqual(self.writes, ['draft'])
