@@ -31,7 +31,7 @@
 ## Check usage from the taskbar
 
 - **Taskbar.** The center icon identifies the service. The shorter the arc, the less quota remains. For Claude Code, the top arc shows the five-hour window and the bottom arc shows the weekly window.
-- **Multiple providers.** In [Settings → Taskbar](docs/getting-started.md), select providers to show side by side or rotate every 10 seconds. Choose a ring, a number or a progress bar.
+- **Multiple accounts.** In [Settings → Taskbar](docs/getting-started.md), select accounts to show side by side or rotate every 10 seconds, including accounts from the same service. Choose a ring, a number or a progress bar.
 - **Sprite alerts.** When quota runs low, a sprite appears for five seconds. Choose where sprites and text alerts appear in **Settings → Alerts**.
 - **Dashboard.** Click the ring to compare accounts, see how fast you’re using quota and check which account resets first.
 

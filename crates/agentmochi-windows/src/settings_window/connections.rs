@@ -568,10 +568,13 @@ impl Form {
         if let Some(consent) = self.confirm {
             u.add(
                 Label::new(format!(
-                    "{}  {}   #{}",
+                    "{} {}",
                     tr("确认当前登录属于", "Verify current sign-in for"),
-                    a.alias,
-                    a.id
+                    account_label(
+                        a,
+                        self.report.entries.iter().map(|entry| &entry.account),
+                        en
+                    )
                 ))
                 .wrap(),
             );
@@ -699,16 +702,15 @@ impl Form {
                     let runtime = matches!(p, Provider::Codex | Provider::GithubCopilot);
                     let supported = runtime || p == Provider::ClaudeCode || row.target.is_some();
                     let editing = self.replacement.is_some();
-                    let name = |e: &crate::connections::Entry| {
-                        let alias: String = e.account.alias.chars().take(18).collect();
-                        format!("{}   {}   #{}", service_name(e.account.provider), alias, e.account.id)
-                    };
                     group(u, |u| {
                         u.horizontal(|u| {
+                            let name = |e: &crate::connections::Entry| {
+                                account_label(&e.account, self.report.entries.iter().map(|entry| &entry.account), en)
+                            };
                             u.set_height(ROW);
                             u.label(tr("账号", "Account"));
                             u.with_layout(Layout::right_to_left(Align::Center), |u| {
-                                picker("connection-account", 320., 280.).selected_text(name(&row)).show_ui(u, |u| {
+                                picker("connection-account", 320., 280.).truncate().selected_text(name(&row)).show_ui(u, |u| {
                                     for entry in &self.report.entries {
                                         let mark = agentmochi_core::summary::provider_mark(entry.account.provider);
                                         if nav(u, &name(entry), a.id == entry.account.id, Some(Symbol::Service(mark))) {

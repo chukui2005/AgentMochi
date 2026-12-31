@@ -312,6 +312,38 @@ fn preview_menu_operates_without_accounts_or_an_alert_window() {
 }
 
 #[test]
+fn local_skin_action_and_window_buttons_are_independent() {
+    use crate::settings_window::interaction::pointer_button;
+    use agentmochi_ui::egui::{Event, pos2};
+    let mut form = SettingsForm::from_parts(&Settings::default(), &Preferences::default(), 300);
+    for language in [Language::ZhCn, Language::EnUs] {
+        form.language = language;
+        let mut draft = Draft::new(form.clone(), "");
+        draft.sprites = ready();
+        draft.page = 3;
+        let mut surface = Surface::default();
+        for (x, y, skin) in [(755., 18., false), (801., 18., false), (690., 119., true)] {
+            let pos = pos2(x, y);
+            let mut clicked = (false, false);
+            for input in [
+                Event::PointerMoved(pos),
+                pointer_button(pos, true),
+                pointer_button(pos, false),
+            ] {
+                surface.input.events.push(input);
+                surface.frame(1236, 861, 1.5, |ui| {
+                    let (action, caption) = draft.frame(ui);
+                    clicked.0 |= matches!(action, Some(Command::Skin(_)));
+                    clicked.1 |= caption.is_some();
+                });
+            }
+            assert_eq!(clicked, (skin, !skin));
+            assert_eq!(draft.form.character_enabled, form.character_enabled);
+        }
+    }
+}
+
+#[test]
 fn pages_render_from_offline_data_in_both_languages() {
     for en in [false, true] {
         for (dpi, scale) in [(100, 1.), (150, 1.5)] {
@@ -356,8 +388,7 @@ fn pages_render_from_offline_data_in_both_languages() {
                 }
                 for _ in 0..2 {
                     surface.frame(w, h, scale, |ui| {
-                        background(ui);
-                        assert!(draft.draw(ui).is_none());
+                        assert!(draft.frame(ui).0.is_none());
                     });
                 }
                 assert!(surface.pixels.contains(&[255, 255, 255, 255]));

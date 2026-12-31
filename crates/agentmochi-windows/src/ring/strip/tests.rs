@@ -53,6 +53,22 @@ fn rotation_tracks_time_not_updates_and_holds_while_reading() {
 }
 
 #[test]
+fn identical_service_marks_keep_distinct_hits_and_rotate_when_space_runs_out() {
+    let mut panel = sample(ProviderMode::Parallel, IndicatorStyle::Ring);
+    panel.summary.cells[1].mark = "CX".into();
+    let frame = Strip::new(&panel, 0).frame(&panel, true, 96, (52, 24), None);
+    assert_eq!(frame.hit(12).unwrap().account, Some(7));
+    assert_eq!(frame.hit(40).unwrap().account, Some(12));
+    let mut rotation = Rotation::default();
+    let start = Instant::now();
+    for (t, id) in [(start, 7), (start + STEP, 12)] {
+        let page = rotation.page(&panel, false, t);
+        let frame = Strip::new(&panel, page).frame(&panel, true, 96, (24, 24), None);
+        assert_eq!(frame.hit(12).unwrap().account, Some(id));
+    }
+}
+
+#[test]
 fn rotation_reserves_the_larger_readout_and_shell_uses_the_same_identity() {
     let p = sample(ProviderMode::Rotate, IndicatorStyle::Progress);
     for index in 0..2 {

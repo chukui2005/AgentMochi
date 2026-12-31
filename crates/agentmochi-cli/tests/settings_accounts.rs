@@ -241,6 +241,38 @@ fn export_import_excludes_credentials_and_authorizations_and_imports_disabled_ac
 }
 
 #[test]
+fn taskbar_filter_round_trips_by_alias_without_copying_local_ids() {
+    use agentmochi_core::transfer::{ExportBundle, parse_import};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    init_store(
+        root,
+        vec![
+            account(7, Provider::Kimi, "Home", true),
+            account(8, Provider::Kimi, "Work", true),
+        ],
+    );
+    let mut prefs = Preferences::default();
+    prefs.provider_layout.account_ids = Some(vec![7]);
+    let source = agentmochi_core::config::Config {
+        accounts: vec![account(7, Provider::Kimi, "Work", true)],
+        ..Default::default()
+    };
+    let mut bundle = ExportBundle::from_parts(&Settings::default(), &prefs, &source);
+    let json = bundle.to_json().unwrap();
+    assert!(!json.contains("account_id"));
+    apply_import(root, parse_import(json.as_bytes()).unwrap(), 0).unwrap();
+    assert_eq!(
+        agentmochi_cli::summary::load_preferences(root)
+            .provider_layout
+            .account_ids,
+        Some(vec![8])
+    );
+    bundle.summary.provider_layout.account_ids = Some(vec![7]);
+    assert!(parse_import(bundle.to_json().unwrap().as_bytes()).is_err());
+}
+
+#[test]
 fn import_preserves_a_rename_queued_during_account_allocation() {
     use std::{
         fs::File,
@@ -270,6 +302,7 @@ fn import_preserves_a_rename_queued_during_account_allocation() {
         let original_count = existing.len();
         let store = init_store(&root, existing);
         let mut plan = agentmochi_core::transfer::ImportPlan {
+            display_accounts: None,
             refresh_seconds: 100,
             settings: Settings::default(),
             preferences: Preferences::default(),

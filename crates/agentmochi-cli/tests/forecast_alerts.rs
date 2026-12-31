@@ -380,6 +380,63 @@ fn disabled_channels_consume_transitions_and_deepseek_exhaustion_shares_emergenc
 }
 
 #[test]
+fn temporary_query_failures_and_reconnects_are_silent_for_codex_and_balance_accounts() {
+    for provider in [Provider::Codex, Provider::Deepseek] {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = account(1, provider, "Work");
+        let (store, root) = setup(tmp.path(), vec![a.clone()]);
+        // Codex automatic snapshots are readable only for an authorized generation.
+        agentmochi_cli::coordination::save_authorizations(
+            &root,
+            &[agentmochi_cli::coordination::Authorization {
+                provider,
+                account_id: a.id,
+                generation: 1,
+            }],
+        )
+        .unwrap();
+        let now = now_unix();
+        let observe = |t| risk::process_account_alert_at(&root, &a, t, true, false, false);
+        let reading = |value: &str| {
+            if provider == Provider::Codex {
+                quota_metric_json(value, now + 3600)
+            } else {
+                balance_metric_json(value)
+            }
+        };
+        write_snapshot(&root, &store, &a, &reading("60"), now);
+        assert!(observe(now).is_empty());
+        for offset in [1, 61] {
+            let t = now + offset;
+            let mut failed = cache::read_snapshot(&root, provider, 1).unwrap();
+            failed.status = SnapshotStatus::Error;
+            failed.last_attempt_unix = t;
+            cache::write_snapshot_locked(
+                &store,
+                &root,
+                &store.load().unwrap(),
+                provider,
+                1,
+                failed,
+            )
+            .unwrap();
+            assert!(observe(t).is_empty());
+            assert_eq!(
+                risk::alert_memory(&root)
+                    .record(provider, 1)
+                    .unwrap()
+                    .last_error,
+                Some(agentmochi_core::alerts::ObservationError::Error)
+            );
+            write_snapshot(&root, &store, &a, &reading("60"), t + 1);
+            assert!(observe(t + 1).is_empty());
+        }
+        write_snapshot(&root, &store, &a, &reading("0"), now + 120);
+        assert_eq!(observe(now + 120)[0].kind, EventKind::Wilted);
+    }
+}
+
+#[test]
 fn query_error_is_separate_from_last_valid_state_and_network_recovery_is_silent() {
     let tmp = tempfile::tempdir().unwrap();
     let kimi = account(4, Provider::Kimi, "接口号");

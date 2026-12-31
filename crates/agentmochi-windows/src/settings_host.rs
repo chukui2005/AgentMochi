@@ -7,7 +7,7 @@ use crate::{
     settings_window::SettingsWindow,
     tray,
 };
-use agentmochi_core::{model::Provider, settings::SettingsForm, sprites::Links};
+use agentmochi_core::{model::Account, settings::SettingsForm, sprites::Links};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     cell::RefCell,
@@ -30,7 +30,8 @@ use windows_sys::Win32::{
 };
 
 pub(crate) const MESSAGE: u32 = WM_APP + 37;
-const LIMIT: u64 = 32 * 1024;
+// Allow 128 four-byte UTF-8 aliases plus account metadata and the initial form.
+const LIMIT: u64 = 64 * 1024;
 
 #[derive(Serialize, Deserialize, Copy, Clone)]
 pub(crate) enum Page {
@@ -41,8 +42,8 @@ pub(crate) enum Page {
 }
 #[derive(Serialize, Deserialize)]
 enum Input {
-    Start(Box<SettingsForm>, String, Page, Box<Links>, Vec<Provider>),
-    Providers(Vec<Provider>),
+    Start(Box<SettingsForm>, String, Page, Box<Links>, Vec<Account>),
+    Accounts(Vec<Account>),
     Sprites(Box<Links>),
     Show(Page),
     Privacy(bool),
@@ -91,20 +92,38 @@ pub(crate) struct Client {
     privacy: bool,
     privacy_pending: bool,
     links: Links,
-    providers: Vec<Provider>,
+    taskbar_accounts: Vec<Account>,
     notice: String,
 }
 
-fn enabled_providers(panel: &crate::Panel) -> Vec<Provider> {
-    Provider::ALL
-        .into_iter()
-        .filter(|p| {
+fn taskbar_accounts(panel: &crate::Panel, private: bool) -> Vec<Account> {
+    let mut accounts: Vec<_> = panel
+        .rows
+        .iter()
+        .map(|row| (&row.account, row.private))
+        .chain(
             panel
-                .rows
+                .inactive_accounts
                 .iter()
-                .any(|row| row.account.enabled && row.account.provider == *p)
+                .map(|account| (account, false)),
+        )
+        .map(|(account, hidden)| Account {
+            id: account.id,
+            provider: account.provider,
+            enabled: account.enabled,
+            alias: if private || hidden {
+                String::new()
+            } else {
+                account
+                    .alias
+                    .chars()
+                    .take(agentmochi_core::accounts::MAX_ALIAS_CHARS)
+                    .collect()
+            },
         })
-        .collect()
+        .collect();
+    accounts.sort_by_key(|a| a.id);
+    accounts
 }
 
 impl Client {
@@ -155,13 +174,13 @@ impl Client {
             panel.sprite_links
         };
         let notice = panel.notice.clone();
-        let providers = enabled_providers(panel);
+        let taskbar_accounts = taskbar_accounts(panel, privacy);
         tx.try_send(Input::Start(
             Box::new(form),
             notice.clone(),
             accounts,
             Box::new(links),
-            providers.clone(),
+            taskbar_accounts.clone(),
         ))
         .map_err(|_| invalid())?;
         Ok(Self {
@@ -171,7 +190,7 @@ impl Client {
             privacy,
             privacy_pending: false,
             links,
-            providers,
+            taskbar_accounts,
             notice,
         })
     }
@@ -200,14 +219,14 @@ impl Client {
     pub fn update(&mut self, panel: &crate::Panel, privacy: bool) {
         let notice = panel.notice.as_str();
         let links = panel.sprite_links;
-        let providers = enabled_providers(panel);
-        if self.providers != providers
+        let taskbar_accounts = taskbar_accounts(panel, privacy);
+        if self.taskbar_accounts != taskbar_accounts
             && self
                 .tx
-                .try_send(Input::Providers(providers.clone()))
+                .try_send(Input::Accounts(taskbar_accounts.clone()))
                 .is_ok()
         {
-            self.providers = providers;
+            self.taskbar_accounts = taskbar_accounts;
         }
         // Only one outstanding change. Its acknowledgement wakes the parent
         // to send a newer setting even when the regular timer is unavailable.
@@ -257,7 +276,7 @@ fn reply(value: Reply) -> io::Result<()> {
 pub fn run(creator: AccountCreator, mut services: crate::services::Services) -> io::Result<()> {
     let connector = services.connector;
     let mut input = BufReader::new(io::stdin());
-    let Input::Start(form, notice, accounts, links, providers) = receive(&mut input)? else {
+    let Input::Start(form, notice, accounts, links, taskbar_accounts) = receive(&mut input)? else {
         return Err(invalid());
     };
     unsafe {
@@ -318,7 +337,7 @@ pub fn run(creator: AccountCreator, mut services: crate::services::Services) -> 
         Ok(info)
     });
     window.start_form(*form, &notice, create, accounts, services);
-    window.update_providers(providers);
+    window.update_taskbar_accounts(taskbar_accounts);
     window.update_links(*links);
     let mut msg = MSG::default();
     'editor: while window.visible() {
@@ -332,7 +351,9 @@ pub fn run(creator: AccountCreator, mut services: crate::services::Services) -> 
                     Input::Show(accounts) => window.recall(accounts),
                     Input::Notice(s) => window.update_notice(&s),
                     Input::Sprites(links) => window.update_links(*links),
-                    Input::Providers(providers) => window.update_providers(providers),
+                    Input::Accounts(taskbar_accounts) => {
+                        window.update_taskbar_accounts(taskbar_accounts)
+                    }
                     Input::Privacy(enabled) => {
                         window.update_privacy(enabled);
                         window.flush_redraw();
@@ -371,6 +392,49 @@ pub fn run(creator: AccountCreator, mut services: crate::services::Services) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn taskbar_accounts_fit_the_start_message_and_redact_private_names() {
+        use agentmochi_core::{
+            accounts::{MAX_ACCOUNTS, MAX_ALIAS_CHARS},
+            model::Provider,
+            settings::Settings,
+            summary::Preferences,
+        };
+        let mut panel = crate::Panel::default();
+        for i in 0..MAX_ACCOUNTS {
+            panel.inactive_accounts.push(Account {
+                id: u64::MAX - i as u64,
+                provider: Provider::GithubCopilot,
+                alias: "🌿".repeat(MAX_ALIAS_CHARS),
+                enabled: false,
+            });
+        }
+        let accounts = taskbar_accounts(&panel, false);
+        let mut form = SettingsForm::from_parts(&Settings::default(), &Preferences::default(), 300);
+        form.provider_layout.account_ids = Some(accounts.iter().map(|a| a.id).collect());
+        let mut bytes = Vec::new();
+        send(
+            &mut bytes,
+            &Input::Start(
+                Box::new(form),
+                String::new(),
+                Page::General,
+                Box::default(),
+                accounts.clone(),
+            ),
+        )
+        .unwrap();
+        let Input::Start(_, _, _, _, list) = receive(&mut bytes.as_slice()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(list, accounts);
+        assert!(
+            taskbar_accounts(&panel, true)
+                .iter()
+                .all(|a| a.alias.is_empty())
+        );
+    }
+
     #[test]
     fn only_an_explicit_close_counts_as_an_orderly_exit() {
         use std::sync::mpsc::TryRecvError;

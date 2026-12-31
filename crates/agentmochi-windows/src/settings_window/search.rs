@@ -8,7 +8,7 @@ use agentmochi_ui::egui::{
 
 const TERMS: [&str; PAGES.len()] = [
     "界面语言 简体中文 英文 自启动 开机自启 开机启动 隐私模式 隐藏 历史记录 language english startup autostart privacy mode",
-    "用量球 用量环 显示样式 单行 进度条 indicator style inline single line progress bar 任务栏 显示 隐藏 余额 周期 重置 告急 优先 ring ball taskbar show hide balance reset priority urgent 展示方式 显示厂商 自动 轮换 轮询 并排 10 秒轮换 服务商 providers auto rotate parallel side by side",
+    "用量球 用量环 显示样式 单行 进度条 indicator style inline single line progress bar 任务栏 显示 隐藏 余额 周期 重置 告急 优先 ring ball taskbar show hide balance reset priority urgent 展示方式 显示账号 全部账号 选择账号 accounts 自动 轮换 轮询 并排 10 秒轮换 服务商 providers auto rotate parallel side by side",
     "提醒位置 精灵位置 文字提醒 屏幕 显示器 预览文字 拖动 副屏 alert position display location move sprite preview text 预警 通知 阈值 警告 紧急 冷却 免打扰 静音 notification toast threshold warning emergency critical cooldown quiet hours mute",
     "精灵皮肤 预警动画 推荐 预览 下载 安装 移除 本地皮肤 skin pack animation preview download install remove",
     "新增 新建 账户 名称 new create name",
@@ -224,41 +224,56 @@ mod tests {
     }
 
     #[test]
-    fn provider_choices_follow_the_draft() {
-        use agentmochi_core::{model::Provider, summary::ProviderMode};
+    fn account_choices_follow_the_draft_and_distinguish_siblings() {
+        use agentmochi_core::{
+            model::{Account, Provider},
+            summary::ProviderMode,
+        };
         for (lang, name) in [(Language::ZhCn, "zh"), (Language::EnUs, "en")] {
             let mut d = sample(lang);
             d.page = 1;
-            d.providers = vec![Provider::Codex, Provider::Deepseek];
+            d.taskbar_accounts = [
+                (8, Provider::Codex, "Work"),
+                (12, Provider::Codex, "Personal"),
+                (19, Provider::Deepseek, "Research"),
+            ]
+            .into_iter()
+            .map(|(id, provider, alias)| Account {
+                id,
+                provider,
+                alias: alias.into(),
+                enabled: true,
+            })
+            .collect();
             let mut s = Surface::default();
             frame(&mut d, &mut s, vec![]);
             save_settings_frame(&s, &format!("layout-{name}"), 824, 574);
             click(&mut d, &mut s, 648., 207.);
             assert_eq!(d.form.provider_layout.mode, ProviderMode::Rotate);
             click(&mut d, &mut s, 600., 251.);
-            assert_eq!(d.form.provider_layout.providers, [Provider::Codex]);
-            click(&mut d, &mut s, 526., 251.);
-            assert_eq!(d.form.provider_layout.providers, [Provider::Codex]);
+            frame(&mut d, &mut s, vec![]);
+            save_settings_frame(&s, &format!("accounts-{name}"), 824, 574);
+            click(&mut d, &mut s, 560., 338.);
+            assert_eq!(d.form.provider_layout.account_ids, Some(vec![8]));
+            click(&mut d, &mut s, 560., 374.);
+            assert_eq!(d.form.provider_layout.account_ids, Some(vec![8, 12]));
+            save_settings_frame(&s, &format!("multi-{name}"), 824, 574);
+            click(&mut d, &mut s, 560., 338.);
+            click(&mut d, &mut s, 560., 374.);
+            assert_eq!(d.form.provider_layout.account_ids, Some(vec![12]));
+            click(&mut d, &mut s, 600., 251.);
             click(&mut d, &mut s, 739., 207.);
             d.page = 0;
             frame(&mut d, &mut s, vec![]);
             d.page = 1;
             frame(&mut d, &mut s, vec![]);
-            assert_eq!(
-                d.validated().unwrap().provider_layout.mode,
-                ProviderMode::Parallel
-            );
-            assert_eq!(
-                d.validated().unwrap().provider_layout.providers,
-                [Provider::Codex]
-            );
-            click(&mut d, &mut s, 354., 251.);
-            assert!(d.form.provider_layout.providers.is_empty());
-            frame(&mut d, &mut s, vec![Event::PointerGone]);
+            let saved = d.validated().unwrap().provider_layout;
+            assert_eq!(saved.mode, ProviderMode::Parallel);
+            assert_eq!(saved.account_ids, Some(vec![12]));
             save_settings_frame(&s, &format!("parallel-{name}"), 824, 574);
-            d.providers = Provider::ALL.to_vec();
-            frame(&mut d, &mut s, vec![]);
-            save_settings_frame(&s, &format!("layout-all-{name}"), 824, 574);
+            click(&mut d, &mut s, 600., 251.);
+            click(&mut d, &mut s, 560., 291.);
+            assert!(d.form.provider_layout.follows_all());
         }
     }
 
@@ -333,6 +348,7 @@ mod tests {
             ("刷新间隔", 0),
             ("privacy", 0),
             ("用量环", 1),
+            ("显示账号", 1),
             ("轮换", 1),
             ("并排", 1),
             ("side by side", 1),

@@ -15,7 +15,7 @@ use crate::{
     panels::*,
 };
 use agentmochi_core::{
-    model::Provider,
+    model::{Account, Provider},
     settings::{Language, PrivacyWrite, Settings, SettingsForm},
     summary::{Preferences, SummaryMode},
 };
@@ -35,6 +35,24 @@ pub(crate) fn service_name(provider: Provider) -> &'static str {
         .find(|(p, _)| *p == provider)
         .map(|(_, name)| *name)
         .unwrap_or("—")
+}
+
+/// Only show a disambiguator when two accounts actually share a name.
+fn account_label<'a>(
+    account: &Account,
+    mut peers: impl Iterator<Item = &'a Account>,
+    en: bool,
+) -> String {
+    let service = service_name(account.provider);
+    let alias = &account.alias;
+    if peers.any(|a| a.provider == account.provider && a.id != account.id && a.alias == *alias) {
+        let label = if en { "Account" } else { "账号" };
+        format!("{service} · {label} {} · {alias}", account.id)
+    } else if alias.eq_ignore_ascii_case(service) {
+        service.to_owned()
+    } else {
+        format!("{service} · {alias}")
+    }
 }
 
 const WINDOW_TITLE_ZH: &str = "AgentMochi 设置";
@@ -143,8 +161,8 @@ pub fn labels(language: Language) -> Labels {
             emergency: "Emergency threshold (%)",
             cooldown: "Same-level cooldown (minutes)",
             retention: "History retention (days)",
-            quiet_start: "Quiet start (HH:MM)",
-            quiet_end: "Quiet end (HH:MM)",
+            quiet_start: "Quiet start",
+            quiet_end: "Quiet end",
             skin_note: "Local skins…",
             save: "Save",
             close: "Close",
@@ -166,8 +184,8 @@ pub fn labels(language: Language) -> Labels {
             emergency: "紧急阈值 · %",
             cooldown: "同级提醒间隔 · 分钟",
             retention: "历史保留期 · 天",
-            quiet_start: "免打扰开始 · HH:MM",
-            quiet_end: "免打扰结束 · HH:MM",
+            quiet_start: "免打扰开始",
+            quiet_end: "免打扰结束",
             skin_note: "本地皮肤…",
             save: "保存",
             close: "关闭",
@@ -190,7 +208,7 @@ fn parse_minutes(raw: &str) -> Option<u16> {
 
 pub type SettingsWindow = Window<Draft>;
 pub struct Draft {
-    providers: Vec<Provider>,
+    taskbar_accounts: Vec<Account>,
     account: onboarding::Form,
     saved_privacy: bool,
     connections: connections::Form,
@@ -303,7 +321,7 @@ impl Draft {
     fn new(mut f: SettingsForm, notice: &str) -> Self {
         f.summary_mode = SummaryMode::Ball;
         Self {
-            providers: Vec::new(),
+            taskbar_accounts: Vec::new(),
             account: Default::default(),
             saved_privacy: f.privacy,
             connections: Default::default(),
@@ -319,7 +337,10 @@ impl Draft {
             retention: f.history_retention_days.to_string(),
             warning: f.warning_percent.to_string(),
             emergency: f.emergency_percent.to_string(),
-            cooldown: f.cooldown_minutes.to_string(),
+            cooldown: f
+                .cooldown_minutes
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
             start: minutes_text(f.quiet_start_minute),
             end: minutes_text(f.quiet_end_minute),
             form: f,
@@ -382,14 +403,18 @@ impl Draft {
             ),
             Repair::Emergency,
         ))?;
-        f.cooldown_minutes = number(&self.cooldown, 0, MAX_COOLDOWN_MINUTES).ok_or((
-            2,
-            tr(
-                "同级提醒间隔需为 0–1440 分钟。",
-                "Cooldown must be 0–1440 minutes.",
-            ),
-            Repair::Cooldown,
-        ))?;
+        f.cooldown_minutes = if self.cooldown.trim().is_empty() {
+            None
+        } else {
+            Some(number(&self.cooldown, 0, MAX_COOLDOWN_MINUTES).ok_or((
+                2,
+                tr(
+                    "同级提醒间隔需为 0–1440 分钟，或留空。",
+                    "Enter 0–1440 minutes or leave blank.",
+                ),
+                Repair::Cooldown,
+            ))?)
+        };
         let hours = |field| {
             (
                 2,
@@ -478,8 +503,8 @@ impl SettingsWindow {
     pub fn update(&self, panel: &crate::Panel, _settings: &Settings) {
         self.update_notice(&panel.notice);
     }
-    pub fn update_providers(&self, providers: Vec<Provider>) {
-        self.state.borrow_mut().providers = providers;
+    pub fn update_taskbar_accounts(&self, taskbar_accounts: Vec<Account>) {
+        self.state.borrow_mut().taskbar_accounts = taskbar_accounts;
         self.redraw();
     }
     pub fn update_links(&self, links: agentmochi_core::sprites::Links) {
@@ -565,12 +590,45 @@ fn choice<T: PartialEq>(ui: &mut Ui, current: &mut T, value: T, label: &str) {
 }
 
 fn field(ui: &mut Ui, name: &str, value: &mut String, width: f32) {
-    editor(ui, name, value, width, false);
+    editor(ui, name, value, width, false, None);
 }
-fn editor(ui: &mut Ui, name: &str, value: &mut String, width: f32, focus: bool) {
+fn editor(
+    ui: &mut Ui,
+    name: &str,
+    value: &mut String,
+    width: f32,
+    focus: bool,
+    hint: Option<&str>,
+) {
     ui.horizontal(|u| {
         u.set_height(ROW);
         u.label(name);
+        if let Some(hint) = hint {
+            use agentmochi_ui::egui::{
+                Align2, FontId, RectAlign, Sense, Tooltip, WidgetInfo, WidgetType,
+            };
+            let (rect, response) =
+                u.allocate_exact_size(vec2(18., 18.), Sense::focusable_noninteractive());
+            response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, hint));
+            let active = response.hovered() || response.has_focus();
+            let ink = if active { FOCUS } else { SUB };
+            u.painter().circle_stroke(rect.center(), 7., (1., ink));
+            u.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "?",
+                FontId::proportional(12.),
+                ink,
+            );
+            if active {
+                let space = u.max_rect().right() - width - rect.right() - 24.;
+                let mut tooltip = Tooltip::for_widget(&response).width(space.clamp(150., 270.));
+                tooltip.popup = tooltip.popup.align(RectAlign::RIGHT).gap(6.);
+                tooltip.show(|u| {
+                    u.label(hint);
+                });
+            }
+        }
         u.with_layout(Layout::right_to_left(Align::Center), |u| {
             let r = u.add(
                 TextEdit::singleline(value)
@@ -809,7 +867,12 @@ impl Content for Draft {
             .then_some(self.repair)
             .flatten();
         let number = |u: &mut Ui, title: &str, text: &mut String, field| {
-            editor(u, title, text, 100., focus == Some(field));
+            let hint = (field == Repair::Cooldown).then_some(if en {
+                "Leave blank for one alert per level for each metric in a quota period."
+            } else {
+                "不填则只提醒一次。\n每个指标、周期和提醒级别分别计算。"
+            });
+            editor(u, title, text, 100., focus == Some(field), hint);
         };
         body(ui, self.page, |u| {
             u.push_id(self.page, |u| match self.page {
@@ -851,7 +914,7 @@ impl Content for Draft {
                             toggle(u, t.urgent, &mut f.urgent_first);
                         });
                         row_rule(u);
-                        indicator::layout(u, en, &mut f.provider_layout, &self.providers);
+                        indicator::layout(u, en, &mut f.provider_layout, &self.taskbar_accounts, private);
                     });
                     u.add_space(8.);
                     indicator::picker(u, en, &mut f.indicator_style);
@@ -1062,6 +1125,80 @@ mod interaction {
 mod tests {
     use super::*;
     #[test]
+    fn account_labels_only_disambiguate_duplicate_names() {
+        let work = Account {
+            id: 7,
+            provider: Provider::Deepseek,
+            alias: "Work".into(),
+            enabled: true,
+        };
+        let mut accounts = [
+            work.clone(),
+            Account {
+                id: 8,
+                alias: "Home".into(),
+                ..work.clone()
+            },
+        ];
+        assert_eq!(
+            account_label(&work, accounts.iter(), false),
+            "DeepSeek · Work"
+        );
+        accounts[1].alias.clone_from(&work.alias);
+        for en in [true, false] {
+            assert_ne!(
+                account_label(&work, accounts.iter(), en),
+                account_label(&accounts[1], accounts.iter(), en)
+            );
+        }
+    }
+
+    #[test]
+    fn blank_cooldown_round_trips_and_hover_explains_it() {
+        use agentmochi_ui::{
+            egui::{Event, pos2},
+            surface::Surface,
+        };
+        let mut form = SettingsForm::from_parts(&Settings::default(), &Preferences::default(), 300);
+        form.quiet_hours_enabled = true;
+        let mut d = Draft::new(form, "");
+        d.page = 2;
+        d.cooldown = " ".into();
+        let saved = d.validated().unwrap();
+        assert_eq!(saved.cooldown_minutes, None);
+        assert!(Draft::new(saved, "").cooldown.is_empty());
+        d.cooldown.clear();
+        let mut s = Surface::default();
+        interaction::frame(&mut d, &mut s, vec![]);
+        save_settings_frame(&s, "quiet-hours", 824, 574);
+        let before = s.pixels.clone();
+        interaction::frame(&mut d, &mut s, vec![Event::PointerMoved(pos2(364., 386.))]);
+        save_settings_frame(&s, "cooldown-help", 824, 574);
+        assert!(
+            (375..398)
+                .any(|y| before[y * 824 + 400..y * 824 + 650]
+                    != s.pixels[y * 824 + 400..y * 824 + 650]),
+            "tooltip missing"
+        );
+        assert!(
+            (415..445)
+                .all(|y| before[y * 824 + 224..y * 824 + 370]
+                    == s.pixels[y * 824 + 224..y * 824 + 370]),
+            "help obscures quiet hours label"
+        );
+        d.cooldown = "0".into();
+        assert_eq!(d.validated().unwrap().cooldown_minutes, Some(0));
+        for input in ["-1", "1441", "5a"] {
+            d.cooldown = input.into();
+            assert_eq!(d.validated().unwrap_err().2, Repair::Cooldown);
+        }
+        for language in [Language::ZhCn, Language::EnUs] {
+            let text = labels(language);
+            assert!(!text.quiet_start.contains("HH:MM") && !text.quiet_end.contains("HH:MM"));
+        }
+    }
+
+    #[test]
     fn hovering_choices_keeps_neighbors_stationary() {
         use agentmochi_ui::{
             egui::{Event, pos2},
@@ -1190,12 +1327,25 @@ mod tests {
             let mut draft = Draft::new(f.clone(), "");
             let w = (824. * scale) as usize;
             let h = (574. * scale) as usize;
+            let mut caption = None;
             for page in 0..PAGES.len() {
                 draft.page = page;
                 surface.frame(w, h, scale, |ui| {
                     assert!(draft.frame(ui).0.is_none());
                 });
                 assert_eq!(draft.validated(), Ok(f.clone()));
+                // A button drawn over the system actions used to be obscured and unclickable.
+                let corner: Vec<_> = surface
+                    .pixels
+                    .chunks_exact(w)
+                    .take((46. * scale) as usize)
+                    .flat_map(|row| &row[w - (108. * scale) as usize..])
+                    .copied()
+                    .collect();
+                assert!(
+                    caption.get_or_insert_with(|| corner.clone()) == &corner,
+                    "page {page} paints over the caption at scale {scale}"
+                );
                 if page < 4 {
                     save_settings_frame(&surface, &format!("page-{page}-{w}"), w, h);
                 }

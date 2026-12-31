@@ -256,6 +256,11 @@ fn build_panel_internal(
         })
         .collect();
     Panel {
+        inactive_accounts: config
+            .into_iter()
+            .flat_map(|c| c.accounts)
+            .filter(|a| !a.enabled)
+            .collect(),
         sprite_links,
         indicators,
         summary,

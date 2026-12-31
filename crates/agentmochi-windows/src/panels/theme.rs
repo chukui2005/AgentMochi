@@ -46,7 +46,9 @@ pub fn sidebar(ui: &mut Ui, title: &str, f: impl FnOnce(&mut Ui)) {
 }
 pub fn header(ui: &Ui, title: &str, sub: &str) {
     let p = ui.painter();
-    p.text(
+    let mut title_area = ui.max_rect();
+    title_area.max.x -= super::caption::BUTTONS_WIDTH + 12.;
+    p.with_clip_rect(title_area).text(
         pos2(SIDE + 24., 16.),
         Align2::LEFT_TOP,
         title,

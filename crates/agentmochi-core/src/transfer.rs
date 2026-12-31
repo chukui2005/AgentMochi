@@ -52,6 +52,9 @@ pub struct ExportSummary {
         skip_serializing_if = "crate::summary::ProviderLayout::is_default"
     )]
     pub provider_layout: crate::summary::ProviderLayout,
+    /// Portable references to entries in this bundle. Never trust a local ID from a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_accounts: Option<Vec<ExportAccount>>,
     #[serde(default, alias = "fixed_services")]
     pub fixed: Vec<Provider>,
     #[serde(default, alias = "carousel_include_all")]
@@ -98,6 +101,18 @@ pub struct ExportBundle {
 
 impl ExportBundle {
     pub fn from_parts(settings: &Settings, preferences: &Preferences, config: &Config) -> Self {
+        let mut provider_layout = preferences.provider_layout.clone();
+        let display_accounts = provider_layout.account_ids.take().map(|ids| {
+            config
+                .accounts
+                .iter()
+                .filter(|a| ids.contains(&a.id))
+                .map(|a| ExportAccount {
+                    provider: a.provider,
+                    alias: a.alias.clone(),
+                })
+                .collect()
+        });
         Self {
             schema_version: EXPORT_SCHEMA_VERSION,
             format: EXPORT_FORMAT.to_owned(),
@@ -120,7 +135,8 @@ impl ExportBundle {
                 pins: preferences.pins.clone(),
                 urgent_first: preferences.urgent_first,
                 indicator_style: preferences.indicator_style,
-                provider_layout: preferences.provider_layout.clone(),
+                provider_layout,
+                display_accounts,
                 mode: SummaryMode::Ball,
                 fixed: preferences.fixed.clone(),
                 carousel_all: preferences.carousel_all,
@@ -155,6 +171,7 @@ pub struct ImportPlan {
     pub settings: Settings,
     pub preferences: Preferences,
     pub accounts: Vec<ImportedAccount>,
+    pub display_accounts: Option<Vec<ExportAccount>>,
 }
 
 impl ImportPlan {
@@ -240,7 +257,17 @@ fn validate_bundle(bundle: ExportBundle) -> Result<ImportPlan, ImportError> {
         carousel_seconds: bundle.summary.carousel_seconds,
         active_window_seconds: bundle.summary.active_window_seconds,
     };
-    if !preferences.validate() {
+    if !preferences.validate() || preferences.provider_layout.account_ids.is_some() {
+        return Err(ImportError::InvalidSettings);
+    }
+    if let Some(selected) = &bundle.summary.display_accounts
+        && (!preferences.provider_layout.providers.is_empty()
+            || selected.len() > bundle.accounts.len()
+            || selected.iter().enumerate().any(|(i, account)| {
+                selected[..i].contains(account)
+                    || bundle.accounts.iter().filter(|a| *a == account).count() != 1
+            }))
+    {
         return Err(ImportError::InvalidSettings);
     }
     if bundle.accounts.len() > MAX_ACCOUNTS {
@@ -267,6 +294,7 @@ fn validate_bundle(bundle: ExportBundle) -> Result<ImportPlan, ImportError> {
     }
     Ok(ImportPlan {
         refresh_seconds: bundle.settings.refresh_seconds,
+        display_accounts: bundle.summary.display_accounts,
         settings,
         preferences,
         accounts,
@@ -307,6 +335,7 @@ mod tests {
             provider_layout: crate::summary::ProviderLayout {
                 mode: crate::summary::ProviderMode::Parallel,
                 providers: vec![Provider::Deepseek, Provider::Codex],
+                account_ids: None,
             },
             ..Default::default()
         };

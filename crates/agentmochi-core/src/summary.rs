@@ -72,20 +72,37 @@ pub enum ProviderMode {
 #[serde(deny_unknown_fields)]
 pub struct ProviderLayout {
     pub mode: ProviderMode,
-    /// Empty follows enabled providers, including any added later.
+    /// Legacy provider filters retain one representative per service until edited.
     pub providers: Vec<Provider>,
+    /// None follows all accounts (or the legacy filter). An explicit empty
+    /// selection must not expose other accounts after removal or import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_ids: Option<Vec<u64>>,
 }
 
 impl ProviderLayout {
     pub fn is_default(&self) -> bool {
-        self.mode == ProviderMode::Auto && self.providers.is_empty()
+        self.mode == ProviderMode::Auto && self.follows_all()
     }
 
-    pub fn includes(&self, provider: Provider) -> bool {
-        self.providers.is_empty() || self.providers.contains(&provider)
+    pub fn follows_all(&self) -> bool {
+        self.providers.is_empty() && self.account_ids.is_none()
+    }
+
+    pub fn includes(&self, provider: Provider, id: u64) -> bool {
+        match &self.account_ids {
+            Some(ids) => ids.contains(&id),
+            None => self.providers.is_empty() || self.providers.contains(&provider),
+        }
     }
 
     pub fn validate(&self) -> bool {
+        if let Some(ids) = &self.account_ids {
+            let mut seen = std::collections::HashSet::new();
+            return self.providers.is_empty()
+                && ids.len() <= crate::accounts::MAX_ACCOUNTS
+                && ids.iter().all(|&id| id != 0 && seen.insert(id));
+        }
         self.providers.len() <= Provider::ALL.len()
             && unique_providers(&self.providers).len() == self.providers.len()
     }
@@ -1121,7 +1138,9 @@ pub fn summarize_for_panel(
         .iter()
         .filter(|o| {
             preferences.mode != SummaryMode::Ball
-                || preferences.provider_layout.includes(o.provider)
+                || preferences
+                    .provider_layout
+                    .includes(o.provider, o.account_id)
         })
         .map(|observation| match risk.get(&observation.account_id) {
             Some(override_) => evaluate_with_risk(observation, override_),
@@ -1179,9 +1198,13 @@ pub fn summarize_for_panel(
                 })
                 .into_iter()
                 .collect()
-        } else {
-            // Provider order is stable across risk and activity updates.
+        } else if !preferences.provider_layout.providers.is_empty() {
+            // Keep the scope of saved provider-only layouts until the user edits it.
             services.iter().map(|(_, view)| view).collect()
+        } else {
+            // Stable positions across refreshes, even for accounts sharing a mark.
+            views.sort_by_key(|v| (provider_rank(v.provider), v.account_id));
+            views.iter().collect()
         };
         let (cells, ids) = selected
             .into_iter()

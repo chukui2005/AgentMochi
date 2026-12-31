@@ -5,7 +5,7 @@ use crate::{
     ring::{Face, Readout},
 };
 use agentmochi_core::{
-    model::Provider,
+    model::Account,
     summary::{Cell, IndicatorStyle, ProviderLayout, ProviderMode, Tone},
 };
 use agentmochi_ui::egui::*;
@@ -16,9 +16,13 @@ const STYLES: [IndicatorStyle; 3] = [
     IndicatorStyle::Progress,
 ];
 
-/// Keep the all-enabled preference distinct from an explicit list of all
-/// current providers. The latter must not grow when a new account is added.
-pub(super) fn layout(ui: &mut Ui, en: bool, layout: &mut ProviderLayout, enabled: &[Provider]) {
+pub(super) fn layout(
+    ui: &mut Ui,
+    en: bool,
+    layout: &mut ProviderLayout,
+    accounts: &[Account],
+    private: bool,
+) {
     use crate::panels::{ROW, row_rule};
     let tr = |zh, eng| if en { eng } else { zh };
     ui.horizontal(|u| {
@@ -41,77 +45,95 @@ pub(super) fn layout(ui: &mut Ui, en: bool, layout: &mut ProviderLayout, enabled
         });
     });
     row_rule(ui);
-    ui.horizontal_top(|u| {
-        u.allocate_ui_with_layout(vec2(112., ROW), Layout::left_to_right(Align::Center), |u| {
-            u.set_min_width(112.);
-            u.label(tr("显示厂商", "Providers"));
-        });
-        if enabled.is_empty() && layout.providers.is_empty() {
-            u.allocate_ui_with_layout(
-                vec2(u.available_width(), ROW),
-                Layout::right_to_left(Align::Center),
-                |u| {
-                    u.label(RichText::new(tr("暂无启用的账号", "No enabled accounts")).color(SUB));
-                },
-            );
-            return;
-        }
-        u.vertical(|u| {
-            u.spacing_mut().item_spacing.x = 20.;
-            u.horizontal_wrapped(|u| {
-                let mut all = layout.providers.is_empty();
-                if check(
-                    u,
-                    &mut all,
-                    tr("全部（含新增）", "All, including new"),
-                    true,
+    ui.horizontal(|u| {
+        u.set_height(ROW);
+        u.label(tr("显示账号", "Accounts"));
+        u.with_layout(Layout::right_to_left(Align::Center), |u| {
+            if accounts.is_empty() && layout.follows_all() {
+                u.label(RichText::new(tr("暂无账号", "No accounts yet")).color(SUB));
+                return;
+            }
+            let all_label = tr("全部账号（含新增）", "All accounts, including new");
+            let name = |a: &Account| {
+                let mut text = if private || a.alias.is_empty() {
+                    let number = accounts
+                        .iter()
+                        .filter(|b| b.provider == a.provider && b.id <= a.id)
+                        .count();
+                    format!(
+                        "{} · {} {number}",
+                        super::service_name(a.provider),
+                        tr("账号", "Account")
+                    )
+                } else {
+                    super::account_label(a, accounts.iter(), en)
+                };
+                if !a.enabled {
+                    text.push_str(tr("（已停用）", " (disabled)"));
+                }
+                text
+            };
+            let selected: Vec<_> = accounts
+                .iter()
+                .filter(|a| layout.includes(a.provider, a.id))
+                .collect();
+            let summary = match selected.as_slice() {
+                _ if layout.follows_all() => all_label.to_owned(),
+                [] => tr("所选账号不可用", "Selection unavailable").into(),
+                _ if !layout.providers.is_empty() => tr(
+                    "沿用旧设置（每个服务一个账号）",
+                    "Previous selection (one per service)",
                 )
-                .changed()
-                {
-                    layout.providers = if all { Vec::new() } else { enabled.to_vec() };
-                }
-                for provider in Provider::ALL {
-                    let active = enabled.contains(&provider);
-                    let mut selected = layout.includes(provider);
-                    if !active && (!selected || layout.providers.is_empty()) {
-                        continue;
+                .into(),
+                [a] => name(a),
+                rows if en => format!("{} accounts selected", rows.len()),
+                rows => format!("已选 {} 个账号", rows.len()),
+            };
+            crate::panels::picker("taskbar-accounts", 320., 240.)
+                .truncate()
+                .selected_text(summary)
+                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .show_ui(u, |u| {
+                    let mut all = layout.follows_all();
+                    let can_follow_all = !all;
+                    if check(u, &mut all, all_label, can_follow_all).changed() {
+                        layout.account_ids = None;
+                        layout.providers.clear();
                     }
-                    let name = super::service_name(provider);
-                    let name = if active {
-                        name.to_owned()
-                    } else {
-                        format!("{name} · {}", tr("已停用", "inactive"))
-                    };
-                    // The last item cannot be cleared into the "all" sentinel.
-                    let count = if layout.providers.is_empty() {
-                        enabled.len()
-                    } else {
-                        layout.providers.len()
-                    };
-                    let editable = !selected || count > 1;
-                    if check(u, &mut selected, &name, editable).changed() {
-                        if layout.providers.is_empty() {
-                            layout.providers = enabled.to_vec();
-                        }
-                        if selected {
-                            layout.providers.push(provider);
-                            layout.providers.sort_unstable();
-                        } else {
-                            layout.providers.retain(|p| *p != provider);
+                    u.separator();
+                    for account in accounts {
+                        let mut on = layout.account_ids.is_some()
+                            && layout.includes(account.provider, account.id);
+                        let editable = !on || selected.len() > 1;
+                        let response =
+                            u.push_id(account.id, |u| check(u, &mut on, &name(account), editable));
+                        if response.inner.changed() {
+                            let mut ids = Vec::new();
+                            if layout.account_ids.is_some() {
+                                ids.extend(
+                                    selected.iter().map(|a| a.id).filter(|id| *id != account.id),
+                                );
+                            }
+                            if on {
+                                ids.push(account.id);
+                            }
+                            ids.sort_unstable();
+                            layout.account_ids = Some(ids);
+                            layout.providers.clear();
                         }
                     }
-                }
-            });
+                });
         });
     });
 }
 
 fn check(ui: &mut Ui, value: &mut bool, name: &str, editable: bool) -> Response {
-    let label = ui
-        .painter()
-        .layout_no_wrap(name.into(), FontId::proportional(14.), INK);
-    let (id, slot) = ui.allocate_space(vec2(23. + label.size().x, crate::panels::ROW));
-    let bounds = slot.shrink2(vec2(0., 7.));
+    let (id, bounds) = ui.allocate_space(vec2(ui.available_width(), 32.));
+    let mut job = text::LayoutJob::simple_singleline(name.into(), FontId::proportional(14.), INK);
+    job.wrap.max_rows = 1;
+    job.wrap.max_width = (bounds.width() - 28.).max(1.);
+    job.wrap.break_anywhere = true;
+    let label = ui.painter().layout_job(job);
     let mut res = ui.interact(
         bounds,
         id,
@@ -134,18 +156,18 @@ fn check(ui: &mut Ui, value: &mut bool, name: &str, editable: bool) -> Response 
         res.scroll_to_me(None);
     }
     let box_rect = Rect::from_center_size(bounds.left_center() + vec2(8., 0.), vec2(16., 16.));
+    if label.elided {
+        res = res.on_hover_text(name);
+    }
     let p = ui.painter();
+    if res.hovered() && editable {
+        p.rect_filled(bounds, 4., Color32::from_black_alpha(9));
+    }
     if *value {
         p.rect_filled(
             box_rect,
             4.,
-            if !editable {
-                SUB
-            } else if crate::glass::contrast() {
-                INK
-            } else {
-                FOCUS
-            },
+            if crate::glass::contrast() { INK } else { FOCUS },
         );
         let c = box_rect.center();
         let joint = c + vec2(-1., 3.);
@@ -169,7 +191,7 @@ fn check(ui: &mut Ui, value: &mut bool, name: &str, editable: bool) -> Response 
 }
 
 #[test]
-fn focused_provider_responds_to_space() {
+fn focused_account_responds_to_space() {
     let mut surface = agentmochi_ui::surface::Surface::default();
     let mut selected = false;
     surface.frame(240, 60, 1., |u| {
