@@ -33,11 +33,11 @@ python -B scripts/check.py
 
 ## CI 与覆盖率
 
-同一 PR 版本只运行一次 Windows 工作流。主分支和标签推送、手动验收各有独立运行。GitHub 要求 `check` 与 `package` 都通过。发布仍需单独授权。
+同一 PR 版本只运行一次 Windows 工作流。合入主分支或手动验收时独立运行。GitHub 要求 `check` 与 `package` 都通过。获准发布后，版本标签只触发[签名核验和交付](../.github/workflows/publish-release.yml)，复用主分支的已测文件。
 
 - `check` 对全量使用同一轮执行产生的 Rust 和 Python 覆盖数据。默认构建、CLI 子进程和文字图标使用各自的原始记录，合并后计算 Rust 行覆盖率。Python 汇总开发脚本和打包脚本。两种语言分别统计，不直接平均百分比。
 - 原有工作流没有数值门槛。需要复现已有团队标准时可传 `--min-rust-lines` 和 `--min-python-lines`，范围 0–100，按未四舍五入的合并结果判断。空报告、清单缺失或重复、命令失败均会中止检查。
-- `package` 在独立的 Windows 环境构建静态运行库版本，验证未签名安装包、便携包和 WinGet 清单。只有在主分支手动触发时才保留候选包，见[打包说明](../packaging/README.md)。
+- `package` 在独立的 Windows 环境构建静态运行库版本，验证未签名安装包、便携包和 WinGet 清单。主分支推送和主分支手动运行保留七天候选包。PR 产物不得进入签署步骤。详见[打包说明](../packaging/README.md)。
 
 需要在本机复现 CI 时运行以下命令。覆盖率命令已经包含全量测试，无需事先运行 `--all`。
 

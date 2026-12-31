@@ -1,8 +1,8 @@
 # AgentMochi 文档 · Documentation
 
-[中文首页](../README.zh-CN.md) · [English home](../README.md) · [Quick start in English](getting-started.md) · [Windows x64 downloads](https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.4)
+[中文首页](../README.zh-CN.md) · [English home](../README.md) · [Quick start in English](getting-started.md) · [Windows x64 downloads](https://github.com/chukui2005/AgentMochi/releases/latest)
 
-**v0.1.4 正式版 · Stable**
+**Windows x64 正式版 · Stable**
 
 第一次使用请看[图文上手指南](getting-started.zh-CN.md)。这里把当前操作说明、提供商核验、版本记录和早期设计分开，便于按问题查找。
 

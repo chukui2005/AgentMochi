@@ -3,13 +3,14 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess as sp
 import tempfile
 import zipfile
 
 import yaml
-from build_release import NAME, REPO, TAG, VERSION, checksum, run, sprite_files, verify_provider_icons
+from build_release import PORTABLE, REPO, SETUP, TAG, VERSION, WINGET, checksum, run, sprite_files, verify_provider_icons
 import sign_release
 
 
@@ -18,20 +19,14 @@ def require(condition, reason):
         raise RuntimeError(reason)
 
 
+def payloads(candidate):
+    return [PORTABLE, SETUP, *([] if candidate else sign_release.metadata(VERSION)), WINGET]
+
+
 def check(folder, trusted, previous):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        env = dict(os.environ, APPDATA=tmp, LOCALAPPDATA=tmp, TEMP=tmp, TMP=tmp)
-
-        def execute(binary, *argv, ok=True):
-            p = sp.run([binary, *argv], cwd=tmp, env=env, timeout=30, capture_output=True,
-                       creationflags=sp.CREATE_NO_WINDOW)
-            require((p.returncode == 0) == ok, 'unexpected CLI result ' + argv[0])
-            return p.stdout
-
-        portable, installer = NAME + '.zip', NAME + '-setup.exe'
-        winget = f'AgentMochi-{TAG}-winget.zip'
-        files = [portable, installer, *sign_release.metadata(VERSION), winget]
+        files = payloads(candidate=False)
         if TAG == 'v0.0.21' or any(folder.glob('*.pack')):
             packs = sprite_files(folder)
             require(set(folder.glob('*.pack')) == set(packs), 'unexpected sprite pack')
@@ -40,12 +35,11 @@ def check(folder, trusted, previous):
             f'{checksum(folder / name)}  {name}\n' for name in files), 'checksum list')
         verify_provider_icons(trusted)
         sign_release.verify(folder, VERSION)
-        execute(trusted, 'update', 'verify', folder)
-        with zipfile.ZipFile(folder / portable) as z:
+        with zipfile.ZipFile(folder / PORTABLE) as z:
             require(sorted(z.namelist()) == ['LICENSE', 'README.md', 'agentmochi.exe'], 'ZIP contents')
             require(hashlib.sha256(z.read('agentmochi.exe')).hexdigest() == checksum(trusted),
                     'ZIP binary differs from the release')
-        with zipfile.ZipFile(folder / winget) as z:
+        with zipfile.ZipFile(folder / WINGET) as z:
             out = root / 'winget'
             out.mkdir()
             require(len(z.infolist()) == 4, 'expected four WinGet manifests')
@@ -55,24 +49,52 @@ def check(folder, trusted, previous):
                 (out / info.filename).write_bytes(z.read(info))
             run('winget', 'validate', '--manifest', out, '--disable-interactivity')
             item = yaml.safe_load(next(out.glob('*.installer.yaml')).read_text('utf8'))['Installers'][0]
-            require(item['InstallerSha256'].lower() == checksum(folder / installer), 'WinGet hash')
-            require(item['InstallerUrl'] == f'{REPO}/releases/download/{TAG}/{installer}', 'WinGet URL')
-        print('PASS checksum set, Rust and Python verification, portable and WinGet contents')
+            require(item['InstallerSha256'].lower() == checksum(folder / SETUP), 'WinGet hash')
+            require(item['InstallerUrl'] == f'{REPO}/releases/download/{TAG}/{SETUP}', 'WinGet URL')
+        print('PASS checksum set, Python verification, portable and WinGet contents')
+    check_clients(folder, trusted, previous)
+
+
+def check_clients(folder, trusted, previous=()):
+    """Exercise only explicitly trusted clients against isolated copies of the signed files."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        env = dict(os.environ, APPDATA=tmp, LOCALAPPDATA=tmp, TEMP=tmp, TMP=tmp)
+
+        def execute(binary, *argv, rejection=None):
+            p = sp.run([binary, *argv], cwd=tmp, env=env, timeout=30, capture_output=True,
+                       creationflags=sp.CREATE_NO_WINDOW)
+            if rejection is None:
+                require(p.returncode == 0, 'unexpected CLI result ' + argv[0])
+            else:
+                require(p.returncode == 1 and p.stderr.strip() == rejection,
+                        'expected a specific client rejection for ' + argv[1])
+            return p.stdout
+
+        execute(trusted, 'update', 'verify', folder)
 
         changed = root / 'copies'
         changed.mkdir()
         stem = 'stable' if 'stable' in sign_release.channels(VERSION) else 'update'
-        signed = [portable, installer, stem + '.json', stem + '.sig']
+        signed = [PORTABLE, SETUP, stem + '.json', stem + '.sig']
         for name in signed:
-            (changed / name).write_bytes((folder / name).read_bytes())
+            shutil.copyfile(folder / name, changed / name)
         for name in signed:
-            data = bytearray((folder / name).read_bytes())
-            data[len(data) // 2] ^= 1
-            (changed / name).write_bytes(data)
-            execute(trusted, 'update', 'verify', changed, ok=False)
-            (changed / name).write_bytes((folder / name).read_bytes())
+            copy = changed / name
+            offset = copy.stat().st_size // 2
+            with copy.open('r+b') as file:
+                file.seek(offset)
+                original = file.read(1)
+                file.seek(offset)
+                file.write(bytes([original[0] ^ 1]))
+            error = (b'Package failed size or digest verification' if name in (PORTABLE, SETUP)
+                     else b'Invalid update signature')
+            execute(trusted, 'update', 'verify', changed, rejection=error)
+            with copy.open('r+b') as file:
+                file.seek(offset)
+                file.write(original)
         execute(trusted, 'update', 'verify', changed)
-        execute(trusted, 'update', 'download', VERSION, 'portable', ok=False)
+        execute(trusted, 'update', 'download', VERSION, 'portable', rejection=b'No signed release found')
         print('PASS one-bit changes in each signed artifact rejected, no unverified download')
 
         for old in previous:
