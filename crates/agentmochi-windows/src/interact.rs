@@ -310,6 +310,7 @@ mod tests {
             detail(4, Provider::Openrouter, "备用", false, true),
         ];
         Panel {
+            inactive_accounts: vec![],
             sprite_links: Default::default(),
             indicators: vec![Default::default()],
             summary: Summary::default(),

@@ -182,7 +182,8 @@ pub struct AlertSettings {
     pub character_enabled: bool,
     #[serde(default, skip_serializing_if = "AlertPosition::is_default")]
     pub position: AlertPosition,
-    pub cooldown_minutes: u32,
+    /// None limits each quota tier to one alert per metric and period.
+    pub cooldown_minutes: Option<u32>,
     pub quiet_hours: QuietHours,
     pub currency_thresholds: BTreeMap<String, CurrencyThreshold>,
     /// 旧版常驻静帧字段：仅保留 JSON 兼容；新版 5.5 已取消静帧/待机循环，
@@ -199,7 +200,7 @@ impl Default for AlertSettings {
             toast_enabled: true,
             character_enabled: true,
             position: AlertPosition::default(),
-            cooldown_minutes: DEFAULT_COOLDOWN_MINUTES,
+            cooldown_minutes: Some(DEFAULT_COOLDOWN_MINUTES),
             quiet_hours: QuietHours::default(),
             currency_thresholds: BTreeMap::new(),
             character_resident: false,
@@ -211,7 +212,9 @@ impl AlertSettings {
     pub fn validate(&self) -> bool {
         self.warning_percent <= 100
             && self.emergency_percent <= self.warning_percent
-            && self.cooldown_minutes <= MAX_COOLDOWN_MINUTES
+            && self
+                .cooldown_minutes
+                .is_none_or(|n| n <= MAX_COOLDOWN_MINUTES)
             && self.position.valid()
             && self.quiet_hours.validate()
             && self
@@ -370,7 +373,8 @@ pub struct SettingsForm {
     pub character_enabled: bool,
     #[serde(default)]
     pub alert_position: AlertPosition,
-    pub cooldown_minutes: u32,
+    /// None limits each quota tier to one alert per metric and period.
+    pub cooldown_minutes: Option<u32>,
     pub quiet_hours_enabled: bool,
     pub quiet_start_minute: u16,
     pub quiet_end_minute: u16,
@@ -421,7 +425,9 @@ impl SettingsForm {
     pub fn validate(&self) -> bool {
         self.warning_percent <= 100
             && self.emergency_percent <= self.warning_percent
-            && self.cooldown_minutes <= MAX_COOLDOWN_MINUTES
+            && self
+                .cooldown_minutes
+                .is_none_or(|n| n <= MAX_COOLDOWN_MINUTES)
             && self.alert_position.valid()
             && self.quiet_hours_start_end_valid()
             && (MIN_RETENTION_DAYS..=MAX_RETENTION_DAYS).contains(&self.history_retention_days)

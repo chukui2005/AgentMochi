@@ -5,6 +5,7 @@ use agentmochi_ui::egui::*;
 
 const WIDTH: f32 = 46.;
 const HEIGHT: f32 = 36.;
+pub(super) const BUTTONS_WIDTH: f32 = 2. * WIDTH;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -15,7 +16,7 @@ pub enum Action {
 pub(super) fn can_drag(width: f32, pt: Pos2) -> bool {
     (0.0..width).contains(&pt.x)
         && (0.0..46.0).contains(&pt.y)
-        && (pt.x < width - 2. * WIDTH || pt.y >= HEIGHT)
+        && (pt.x < width - BUTTONS_WIDTH || pt.y >= HEIGHT)
 }
 
 pub(super) fn buttons(ui: &mut Ui, en: bool) -> Option<Action> {

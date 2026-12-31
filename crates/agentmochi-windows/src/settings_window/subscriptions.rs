@@ -76,14 +76,7 @@ impl Form {
                 u.set_height(ROW);
                 u.label(t("账号", "Account"));
                 u.with_layout(Layout::right_to_left(Align::Center), |u| {
-                    let name = |a: &agentmochi_core::model::Account| {
-                        format!(
-                            "{}   {}   #{}",
-                            service_name(a.provider),
-                            a.alias.chars().take(16).collect::<String>(),
-                            a.id
-                        )
-                    };
+                    let name = |a: &Account| account_label(a, self.book.accounts.iter(), en);
                     let current = self
                         .book
                         .accounts
@@ -95,6 +88,7 @@ impl Form {
                         u.add(Label::new(current).truncate());
                     } else {
                         picker("plan-account", 286., 238.)
+                            .truncate()
                             .selected_text(current)
                             .show_ui(u, |u| {
                                 for a in &self.book.accounts {
@@ -237,7 +231,7 @@ impl Form {
                                 });
                             });
                             let alias = self.book.accounts.iter().find(|a| a.id == p.id).map(|a| a.alias.as_str()).unwrap_or("");
-                            u.add(Label::new(RichText::new(format!("{alias}  #{}    ·    {}    {due}", p.id, p.next)).size(13.).color(SUB)).truncate());
+                            u.add(Label::new(RichText::new(format!("{alias}  ·  {}  ·  {due}", p.next)).size(13.).color(SUB)).truncate());
                             u.add_space(8.);
                             u.horizontal(|u| {
                                 if u.button(t("编辑", "Edit")).clicked() {

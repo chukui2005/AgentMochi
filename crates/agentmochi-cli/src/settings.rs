@@ -274,6 +274,14 @@ pub fn run_command(
 
 fn format_settings_text(view: &SettingsView) -> String {
     let lang = view.language;
+    let cooldown = match view.alerts.cooldown_minutes {
+        Some(minutes) => localized(
+            lang,
+            &format!("同级冷却 {minutes} 分钟"),
+            &format!("cooldown {minutes} min"),
+        ),
+        None => localized(lang, "同一周期同级只提醒一次", "once per level per period"),
+    };
     format!(
         "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
         localized(lang, "AgentMochi 设置", "AgentMochi settings"),
@@ -301,16 +309,12 @@ fn format_settings_text(view: &SettingsView) -> String {
         localized(
             lang,
             &format!(
-                "提醒阈值：警告 ≤{}%，紧急 ≤{}%，同级冷却 {} 分钟",
-                view.alerts.warning_percent,
-                view.alerts.emergency_percent,
-                view.alerts.cooldown_minutes
+                "提醒阈值：警告 ≤{}%，紧急 ≤{}%，{cooldown}",
+                view.alerts.warning_percent, view.alerts.emergency_percent
             ),
             &format!(
-                "Alert thresholds: warning ≤{}%, emergency ≤{}%, cooldown {} min",
-                view.alerts.warning_percent,
-                view.alerts.emergency_percent,
-                view.alerts.cooldown_minutes
+                "Alert thresholds: warning ≤{}%, emergency ≤{}%, {cooldown}",
+                view.alerts.warning_percent, view.alerts.emergency_percent
             )
         ),
         localized(
@@ -483,7 +487,7 @@ fn set_value(
                 .parse::<u32>()
                 .map_err(|_| SettingsCommandError::Invalid("冷却时间应为分钟数"))?;
             settings_store
-                .update(|s| s.alerts.cooldown_minutes = minutes)
+                .update(|s| s.alerts.cooldown_minutes = Some(minutes))
                 .map_err(|_| SettingsCommandError::Invalid("冷却时间超出范围"))?;
             Ok(format!("同级提醒冷却已设为 {minutes} 分钟"))
         }
@@ -696,7 +700,23 @@ pub fn apply_import(
         if !next_settings.validate() {
             return Err(SettingsCommandError::Invalid("导入设置无效，保留原数据"));
         }
-        let next_prefs: Preferences = plan.preferences;
+        let mut next_prefs: Preferences = plan.preferences;
+        if let Some(selected) = plan.display_accounts {
+            let mut ids = Vec::new();
+            for entry in selected {
+                let mut matches = config
+                    .accounts
+                    .iter()
+                    .filter(|a| a.provider == entry.provider && a.alias == entry.alias);
+                let Some(account) = matches.next().filter(|_| matches.next().is_none()) else {
+                    return Err(SettingsCommandError::Invalid(
+                        "无法唯一识别任务栏账号，未导入",
+                    ));
+                };
+                ids.push(account.id);
+            }
+            next_prefs.provider_layout.account_ids = Some(ids);
+        }
         if !next_prefs.validate() {
             return Err(SettingsCommandError::Invalid(
                 "导入摘要设置无效，保留原数据",

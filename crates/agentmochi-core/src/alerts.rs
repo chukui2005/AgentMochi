@@ -238,7 +238,7 @@ impl Suppression {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AlertPolicy {
     pub now_unix: i64,
-    pub cooldown_seconds: i64,
+    pub cooldown_seconds: Option<i64>,
     pub suppression: Suppression,
 }
 
@@ -352,14 +352,14 @@ fn recently_notified(
     period_key: &str,
     tier: AlertTier,
     now_unix: i64,
-    cooldown_seconds: i64,
+    cooldown_seconds: Option<i64>,
 ) -> bool {
-    let cooldown = cooldown_seconds.max(0);
     record.notifications.iter().any(|stamp| {
         stamp.tier == tier
             && ((stamp.metric_key == metric_key && stamp.period_key == period_key)
                 || same_deepseek_emergency(record.provider, tier, &stamp.metric_key, metric_key))
-            && now_unix.saturating_sub(stamp.unix) < cooldown
+            && cooldown_seconds
+                .is_none_or(|seconds| now_unix.saturating_sub(stamp.unix) < seconds.max(0))
     })
 }
 
@@ -412,6 +412,11 @@ pub fn observe(
             return update;
         }
         update.supersedes_previous = true;
+        // A temporary query failure invalidates a queued reading, but is not
+        // actionable. Keep the last valid quota and do not consume an auth alert.
+        if error == ObservationError::Error {
+            return update;
+        }
         let kind = EventKind::Error;
         let metric_key = "error".to_owned();
         let period_key = String::new();
@@ -431,7 +436,7 @@ pub fn observe(
                 &period_key,
                 AlertTier::Error,
                 policy.now_unix,
-                policy.cooldown_seconds,
+                Some(policy.cooldown_seconds.unwrap_or(DEFAULT_COOLDOWN_SECONDS)),
             )
         {
             return update;
@@ -525,9 +530,9 @@ pub fn observe(
     // 同一级别或新指标/新周期进入时按对应键与级别检查冷却。
     let should_emit = if downgrade || ignored {
         false
-    } else if escalation {
+    } else if escalation && policy.cooldown_seconds.is_some() {
         true
-    } else if previous_tier.is_none() || key_changed {
+    } else if escalation || previous_tier.is_none() || key_changed {
         !recently_notified(
             record,
             &valid.metric_key,
@@ -778,7 +783,7 @@ mod tests {
     fn policy(now: i64) -> AlertPolicy {
         AlertPolicy {
             now_unix: now,
-            cooldown_seconds: DEFAULT_COOLDOWN_SECONDS,
+            cooldown_seconds: Some(DEFAULT_COOLDOWN_SECONDS),
             suppression: Suppression::default(),
         }
     }
@@ -886,6 +891,51 @@ mod tests {
     }
 
     #[test]
+    fn blank_interval_limits_each_tier_per_period_across_restarts() {
+        use RiskLevel::{Emergency, Normal, Warning};
+        let tmp = tempfile::tempdir().unwrap();
+        let sample = |now, level, reset, cooldown_seconds| {
+            AlertStore::new(tmp.path())
+                .observe(
+                    &at(valid(level, false, reset), now),
+                    &AlertPolicy {
+                        cooldown_seconds,
+                        ..policy(now)
+                    },
+                )
+                .unwrap()
+                .events
+        };
+        assert!(sample(100, Normal, 100_000, None).is_empty());
+        assert_eq!(
+            sample(200, Warning, 100_000, None)[0].kind,
+            EventKind::Sleepy
+        );
+        assert_eq!(
+            sample(300, Emergency, 100_000, None)[0].kind,
+            EventKind::Wilted
+        );
+        assert_eq!(
+            sample(400, Normal, 100_000, None)[0].kind,
+            EventKind::Recovered
+        );
+        assert!(sample(90_000, Warning, 100_000, None).is_empty());
+        assert!(sample(91_000, Emergency, 100_000, None).is_empty());
+        assert_eq!(
+            sample(101_000, Emergency, 200_000, None)[0].kind,
+            EventKind::Wilted
+        );
+        assert_eq!(
+            sample(101_100, Normal, 200_000, Some(0))[0].kind,
+            EventKind::Recovered
+        );
+        assert_eq!(
+            sample(101_101, Emergency, 200_000, Some(0))[0].kind,
+            EventKind::Wilted
+        );
+    }
+
+    #[test]
     fn prediction_panic_is_distinct_from_threshold_wilted() {
         let mut memory = AlertMemory::default();
         observe(
@@ -961,7 +1011,11 @@ mod tests {
             error: Some(ObservationError::Error),
         };
         let error_update = observe(&mut memory, &network, &policy(1_060));
-        assert_eq!(error_update.events[0].kind, EventKind::Error);
+        assert!(error_update.events.is_empty() && error_update.suppressed_events.is_empty());
+        assert!(error_update.supersedes_previous);
+        let record = memory.record(Provider::ClaudeCode, 1).unwrap();
+        assert_eq!(record.last_error, Some(ObservationError::Error));
+        assert!(record.notifications.is_empty());
         let update = observe(
             &mut memory,
             &at(valid(RiskLevel::Normal, false, 10_000), 1_120),
@@ -1168,7 +1222,7 @@ mod tests {
     }
 
     #[test]
-    fn ignored_network_error_does_not_hide_auth_failure_or_future_errors() {
+    fn legacy_ignored_network_error_does_not_hide_auth_failure() {
         let mut memory = AlertMemory::default();
         let provider = Provider::ClaudeCode;
         let warning = valid(RiskLevel::Warning, false, 10_000);
@@ -1180,7 +1234,21 @@ mod tests {
             valid: None,
             error: Some(ObservationError::Error),
         };
-        let event = &observe(&mut memory, &network, &policy(1_060)).events[0];
+        assert!(
+            observe(&mut memory, &network, &policy(1_060))
+                .events
+                .is_empty()
+        );
+        // An acknowledged network error can still be present after upgrading.
+        let event = &AlertEvent {
+            provider,
+            account_id: 1,
+            kind: EventKind::Error,
+            level: RiskLevel::Warning,
+            metric_key: "error".into(),
+            period_key: String::new(),
+            predicted_panic: false,
+        };
         acknowledge_current(&mut memory, provider, 2, event);
         assert!(memory.record(provider, 2).is_none());
         acknowledge_current(&mut memory, provider, 1, event);
@@ -1213,9 +1281,10 @@ mod tests {
                 .events
                 .is_empty()
         );
-        assert_eq!(
-            observe(&mut memory, &at(network, 3_000), &policy(3_000)).events[0].kind,
-            EventKind::Error
+        assert!(
+            observe(&mut memory, &at(network, 3_000), &policy(3_000))
+                .events
+                .is_empty()
         );
     }
 

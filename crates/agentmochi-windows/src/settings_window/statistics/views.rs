@@ -363,12 +363,8 @@ impl Form {
                         agentmochi_core::summary::provider_mark(account.provider),
                         crate::icon::logo,
                     );
-                    let title = format!(
-                        "{}   {}   #{}",
-                        service_name(account.provider),
-                        account.alias,
-                        account.id
-                    );
+                    let title =
+                        account_label(account, self.book.accounts.iter().map(|(a, _)| a), en);
                     u.allocate_ui_with_layout(
                         vec2(260., ROW),
                         Layout::left_to_right(Align::Center),

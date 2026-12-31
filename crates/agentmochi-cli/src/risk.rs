@@ -1465,7 +1465,10 @@ pub(crate) fn observe_account_alerts_with(
     };
     let policy = AlertPolicy {
         now_unix,
-        cooldown_seconds: i64::from(settings.alerts.cooldown_minutes).saturating_mul(60),
+        cooldown_seconds: settings
+            .alerts
+            .cooldown_minutes
+            .map(|minutes| i64::from(minutes) * 60),
         suppression,
     };
     let observation = AlertObservation {

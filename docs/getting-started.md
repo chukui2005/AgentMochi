@@ -83,7 +83,7 @@ Windows DPAPI protects the approved path and login fingerprint. Usage history st
 
 ## Read the dashboard
 
-In **Settings → Taskbar**, select providers, a display mode and a style, then click **Save**. **Auto** picks one provider. **Rotate · 10 s** cycles through your selection and pauses on hover. **Side by side** shows them together. If space runs low, AgentMochi switches to a row of rings, then a single rotating ring until the full row fits again.
+In **Settings → Taskbar**, choose one or more accounts under **Accounts**, select a display mode and a style, then click **Save**. **Auto** picks one account. **Rotate · 10 s** cycles through your selection and pauses on hover. **Side by side** shows them together. If space runs low, AgentMochi switches to a row of rings, then a single rotating ring until the full row fits again.
 
 **Usage ring** shows remaining quota around the service icon. **Single line** puts the percentage or balance beside it. **Progress bar** adds a line when the remaining percentage is known. For example, choose **Side by side** and **Single line** to see your Codex percentage and DeepSeek balance together.
 

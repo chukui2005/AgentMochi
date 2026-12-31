@@ -935,6 +935,71 @@ fn taskbar_layout_selects_one_account_per_provider_without_filtering_dashboard()
 }
 
 #[test]
+fn taskbar_account_selection_keeps_siblings_separate_and_does_not_expand_on_removal() {
+    use agentmochi_cli::panel::build_panel;
+    use agentmochi_core::summary::{IndicatorStyle, ProviderMode};
+    let dir = tempfile::tempdir().unwrap();
+    let (store, root) = store_with(
+        dir.path(),
+        vec![
+            account(7, Provider::Deepseek, "Work", true),
+            account(3, Provider::Deepseek, "Home", true),
+            account(5, Provider::Deepseek, "Old", false),
+        ],
+    );
+    let now = now_unix();
+    for (id, value) in [(7, "0"), (3, "22")] {
+        write_snapshot(
+            &root,
+            Provider::Deepseek,
+            id,
+            "ok",
+            Some(now),
+            &format!(r#"{{"kind":"balance","currency":"CNY","available":"{value}"}}"#),
+        );
+    }
+    let mut prefs = load_preferences(&root);
+    prefs.indicator_style = IndicatorStyle::Inline;
+    for mode in [ProviderMode::Rotate, ProviderMode::Parallel] {
+        prefs.provider_layout.mode = mode;
+        for scope in [None, Some(vec![7, 3])] {
+            prefs.provider_layout.account_ids = scope;
+            summary::save_preferences(&root, &prefs).unwrap();
+            let panel = build_panel(&root, now, "");
+            assert_eq!(panel.summary.cells.len(), 2);
+            assert_eq!(
+                [panel.account_at(0), panel.account_at(1)],
+                [Some(3), Some(7)]
+            );
+            assert_ne!(panel.indicators[0].amount, panel.indicators[1].amount);
+        }
+    }
+    for mode in [
+        ProviderMode::Auto,
+        ProviderMode::Rotate,
+        ProviderMode::Parallel,
+    ] {
+        prefs.provider_layout.mode = mode;
+        prefs.provider_layout.account_ids = Some(vec![3, 5]);
+        summary::save_preferences(&root, &prefs).unwrap();
+        let panel = build_panel(&root, now, "");
+        assert_eq!(panel.rows.len(), 2);
+        assert_eq!(panel.indicators.len(), 1);
+        assert_eq!(panel.account_at(0), Some(3));
+    }
+    store.update(|c| c.accounts.retain(|a| a.id != 3)).unwrap();
+    assert!(build_panel(&root, now, "").indicators.is_empty());
+    for invalid in [vec![0], vec![3, 3]] {
+        prefs.provider_layout.account_ids = Some(invalid);
+        assert!(summary::save_preferences(&root, &prefs).is_err());
+    }
+    assert_eq!(
+        load_preferences(&root).provider_layout.account_ids,
+        Some(vec![3, 5])
+    );
+}
+
+#[test]
 fn codex_session_is_ephemeral_and_resets_independently() {
     use agentmochi_cli::panel::build_panel;
     use agentmochi_windows::RingStyle;

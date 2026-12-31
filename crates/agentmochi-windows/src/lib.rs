@@ -118,6 +118,8 @@ pub struct Indicator {
 /// An immutable local snapshot shared by hit testing, hover and details.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Panel {
+    /// Settings lists disabled accounts too, without adding them to the dashboard.
+    pub inactive_accounts: Vec<agentmochi_core::model::Account>,
     pub sprite_links: agentmochi_core::sprites::Links,
     pub summary: Summary,
     pub indicators: Vec<Indicator>,
