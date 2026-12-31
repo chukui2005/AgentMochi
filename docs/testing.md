@@ -49,4 +49,8 @@ python -B scripts/check.py --coverage --staged-docs
 
 成功后在 Cargo 目标目录的 `checks/local/results.json` 或 `checks/coverage/results.json` 查看各阶段耗时、目标、特性、用例及忽略项。覆盖率目录还包含 `rust-lines.json` 和 `python.json`。PR 的报告在工作流页面保留七天。比较耗时应固定机器、代码、缓存和编译选项，避免把并行任务相加当成等待时长。
 
-实测基线、清单与故障验证见[测试流程验收](reviews/test-performance.md)。
+`rust-lines.json` 以仓库相对路径为键。`covered`、`count` 和 `percent` 沿用 LLVM 行统计。`missed_regions` 列出没有命中的代码区域。若同一源码位置编译成多个实例，其中只有部分命中，位置会列在 `partial_regions`。每项依次是起始行、起始列、结束行、结束列。比较同一源码、编译器和特性时，先核对用例清单和文件计数，再对照区域。同一行可含多个区域，不能用条数换算行覆盖率。
+
+多个工作树可以先后使用同一 Cargo 目标目录。覆盖率构建按工作树和编译包装器内容区分缓存，第三方依赖继续复用。每轮报告会写到同一个 `checks/coverage` 目录，跨工作树比对前先另存报告。
+
+实测基线与故障验证见[测试流程验收](reviews/test-performance.md)，异步分支复现见[覆盖率差异排查](reviews/async-coverage.md)。

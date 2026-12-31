@@ -447,9 +447,10 @@ mod tests {
 
     #[test]
     fn install_requires_a_separate_confirmation_and_cancel_does_nothing() {
+        use crate::settings_window::interaction::settle;
         use agentmochi_ui::egui::{Event, PointerButton, pos2};
         let mut draft = ready();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = sync_channel(0);
         draft.updates.service = Some(Arc::new(move |job, _| {
             tx.send(job).unwrap();
             Err(Issue::Installer)
@@ -481,13 +482,18 @@ mod tests {
         assert!(draft.updates.confirming);
         click(&mut draft, 345., 422., "");
         assert!(!draft.updates.confirming);
+        assert!(!draft.updates.installing());
         assert!(rx.try_recv().is_err());
         click(&mut draft, 270., 400., "");
         click(&mut draft, 270., 422., "");
+        assert!(draft.updates.installing());
         assert!(
             matches!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
             Job::Install{version} if version=="1.2.3")
         );
+        settle(&mut draft, &mut surface, |d| d.updates.pending.is_some());
+        assert_eq!(draft.updates.error, Some(Issue::Installer));
+        assert!(draft.updates.info.offer_install());
         assert!(rx.try_recv().is_err());
         draft.updates.finish();
     }
@@ -548,17 +554,25 @@ mod tests {
                 check_error: Some(issue),
                 ..Info::default()
             };
-            let (tx, rx) = std::sync::mpsc::channel();
-            draft.updates.service = Some(Arc::new(move |job, _| {
-                tx.send(job).unwrap();
+            let (tx, rx) = sync_channel(0);
+            draft.updates.service = Some(Arc::new(move |job, stop| {
+                tx.send((job, stop)).unwrap();
                 Ok(Info::default())
             }));
             let mut surface = Surface::default();
             frame(&mut draft, &mut surface, vec![]);
             save_settings_frame(&surface, name, 824, 574);
             click(&mut draft, &mut surface, 756., 542.);
-            draft.updates.finish();
-            assert_eq!(matches!(rx.try_recv(), Ok(Job::Check)), enabled, "{name}");
+            assert_eq!(draft.updates.pending.is_some(), enabled, "{name}");
+            if enabled {
+                let (job, stop) = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                assert!(matches!(job, Job::Check));
+                assert!(!stop.load(Ordering::Acquire));
+                draft.updates.finish();
+                assert!(stop.load(Ordering::Acquire));
+                assert!(draft.updates.pending.is_none());
+                assert_eq!(draft.updates.info.check_error, Some(issue));
+            }
             assert!(rx.try_recv().is_err());
         }
     }

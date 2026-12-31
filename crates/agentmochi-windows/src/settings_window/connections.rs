@@ -1132,7 +1132,7 @@ mod tests {
 
     #[test]
     fn selecting_oauth_and_cancelling_never_dispatches_a_job() {
-        use crate::settings_window::interaction::{click, frame};
+        use crate::settings_window::interaction::{click, frame, settle};
         let mut draft = Draft::new(
             SettingsForm::from_parts(&Settings::default(), &Preferences::default(), 180),
             "",
@@ -1140,7 +1140,8 @@ mod tests {
         draft.page = 5;
         draft.form.language = Language::ZhCn;
         draft.connections = runtime(Provider::Codex);
-        let (tx, rx) = std::sync::mpsc::channel();
+        // The worker cannot return its error until the pending frame is drawn.
+        let (tx, rx) = sync_channel(0);
         draft.connections.service = Some(std::sync::Arc::new(move |job| {
             tx.send(job).unwrap();
             Err(State::Failed)
@@ -1153,14 +1154,34 @@ mod tests {
         assert!(draft.connections.confirm == Some(Consent::Monitor));
         click(&mut draft, &mut surface, 379., 275.);
         assert!(draft.connections.confirm.is_none());
+        assert!(draft.connections.pending.is_none());
         assert!(rx.try_recv().is_err());
         click(&mut draft, &mut surface, 371., 251.);
         assert!(draft.connections.confirm == Some(Consent::Test));
+        assert!(draft.connections.pending.is_none());
         assert!(rx.try_recv().is_err());
         click(&mut draft, &mut surface, 274., 275.);
-        draft.connections.finish();
-        assert!(matches!(rx.try_recv(),Ok(Job::TestCodexOAuth(a)) if a.id==1));
+        assert!(draft.connections.pending.is_some());
+        let job = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(matches!(job, Job::TestCodexOAuth(a) if a.id == 1));
+        settle(&mut draft, &mut surface, |d| {
+            d.connections.pending.is_some()
+        });
+        assert_eq!(draft.connections.report.state, State::Failed);
         assert!(rx.try_recv().is_err());
+        draft.connections.finish();
+        assert_eq!(draft.connections.report.state, State::Failed);
+    }
+
+    #[test]
+    fn closing_drains_the_connection_without_publishing_a_late_result() {
+        let mut form = Form::default();
+        let (tx, rx) = sync_channel(1);
+        form.pending = Some(rx);
+        tx.send(Err(State::Failed)).unwrap();
+        form.finish();
+        assert!(form.pending.is_none());
+        assert_eq!(form.report.state, State::Ready);
     }
 
     #[test]

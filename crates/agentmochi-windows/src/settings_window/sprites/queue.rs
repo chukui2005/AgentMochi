@@ -360,33 +360,34 @@ mod tests {
     #[test]
     fn cancel_second_item_keeps_first_and_never_requests_last() {
         let (tx, rx) = mpsc::channel();
+        let timeout = std::time::Duration::from_secs(5);
         let mut q = Queue {
             ready: true,
             service: Some(Arc::new(move |_, p, t| {
-                tx.send(p).unwrap();
+                let (resume, paused) = mpsc::channel();
                 if p == Pack::Grok {
                     t.received.store(4096, Ordering::Release);
-                    while t.check().is_ok() {
-                        std::thread::yield_now();
-                    }
-                    return Err(Problem::Cancelled);
                 }
+                tx.send((p, resume)).unwrap();
+                paused.recv_timeout(timeout).unwrap();
+                t.check()?;
                 installed()
             })),
             ..Default::default()
         };
-        q.submit(Job::Install, [Pack::Claude, Pack::Grok, Pack::Gemini]);
-        assert_eq!(rx.recv().unwrap(), Pack::Claude);
-        assert_eq!(rx.recv().unwrap(), Pack::Grok);
+        assert!(q.submit(Job::Install, [Pack::Claude, Pack::Grok, Pack::Gemini]));
+        let (pack, first) = rx.recv_timeout(timeout).unwrap();
+        assert_eq!(pack, Pack::Claude);
+        assert_eq!(q.progress().unwrap().bytes, 0);
+        first.send(()).unwrap();
+        let (pack, second) = rx.recv_timeout(timeout).unwrap();
+        assert_eq!(pack, Pack::Grok);
         q.poll();
-        let limit = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while q.progress().unwrap().bytes == 0 {
-            assert!(std::time::Instant::now() < limit);
-            std::thread::yield_now();
-        }
+        assert_eq!(q.progress().unwrap().bytes, 4096);
         assert_eq!(q.progress().unwrap().current, 2);
         assert!(q.queued(Pack::Gemini));
         q.cancel();
+        second.send(()).unwrap();
         done(&mut q);
         assert_eq!(
             q.last_install,

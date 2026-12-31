@@ -1020,9 +1020,21 @@ mod interaction {
     pub(super) fn frame(draft: &mut Draft, s: &mut Surface, events: Vec<Event>) {
         s.input.events = events;
         for _ in 0..2 {
-            s.frame(824, 574, 1., |ui| {
-                assert!(draft.frame(ui).0.is_none());
-            });
+            draw_frame(draft, s);
+        }
+    }
+
+    fn draw_frame(draft: &mut Draft, s: &mut Surface) {
+        s.frame(824, 574, 1., |ui| {
+            assert!(draft.frame(ui).0.is_none());
+        });
+    }
+
+    pub(super) fn settle(d: &mut Draft, s: &mut Surface, pending: impl Fn(&Draft) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pending(d) {
+            assert!(std::time::Instant::now() < deadline, "job did not finish");
+            draw_frame(d, s);
         }
     }
 
