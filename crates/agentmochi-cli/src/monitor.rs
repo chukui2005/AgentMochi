@@ -1851,6 +1851,7 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(published);
+        service.summary_done.as_ref().unwrap().try_recv().unwrap();
         service.stop();
         service.stop();
         assert!(service.summary_handle.is_none() && service.summary_done.is_none());

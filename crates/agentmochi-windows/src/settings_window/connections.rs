@@ -1176,10 +1176,11 @@ mod tests {
     #[test]
     fn closing_drains_the_connection_without_publishing_a_late_result() {
         let mut form = Form::default();
-        let (tx, rx) = sync_channel(1);
+        let (tx, rx) = sync_channel(0);
         form.pending = Some(rx);
-        tx.send(Err(State::Failed)).unwrap();
+        let sender = std::thread::spawn(move || tx.send(Err(State::Failed)).unwrap());
         form.finish();
+        sender.join().unwrap();
         assert!(form.pending.is_none());
         assert_eq!(form.report.state, State::Ready);
     }

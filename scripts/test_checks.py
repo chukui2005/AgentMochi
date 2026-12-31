@@ -187,6 +187,7 @@ class ExecutionTests(unittest.TestCase):
 
     def test_missed_regions_locate_branches_without_recounting_lines(self):
         lines = dict(count=2, covered=1, percent=50)
+        # LLVM region fields: start line/column, end line/column, hits, file, expansion, kind.
         data = {
             'files': [{'filename': 'src/lib.rs', 'summary': {'lines': lines}}],
             'functions': [{'filenames': ['unrelated.rs', 'src/lib.rs'], 'regions': [

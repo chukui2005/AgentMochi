@@ -7,6 +7,8 @@ import sys
 
 from impact import PYTHON_SUITES, ROOT
 
+LLVM_CODE_REGION = 0
+
 
 def wrapper_path(source, target):
     # Cargo includes the wrapper path in the workspace artifact key. Instrumented
@@ -53,7 +55,7 @@ def rust_files(data):
     for function in data['functions']:
         sources = [regions.get(name) for name in function['filenames']]
         for line, col, end, end_col, hits, source, _, kind in function['regions']:
-            if kind == 0 and sources[source] is not None:
+            if kind == LLVM_CODE_REGION and sources[source] is not None:
                 missed, hit = sources[source]
                 (hit if hits else missed).add((line, col, end, end_col))
     files = {}
