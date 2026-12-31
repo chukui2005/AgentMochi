@@ -107,8 +107,8 @@ def main(args):
                                           '--format-version=1'], cwd=ROOT, env=env))
     packages = {p['name'].removeprefix(PREFIX): p for p in metadata['packages']}
     target = Path(metadata['target_directory'])
-    paths = [] if full else changes(args.base)
-    plan = select(packages, paths, args.extra, full)
+    paths, removed = (set(), set()) if full else changes(args.base)
+    plan = select(packages, paths, args.extra, full, removed)
     if args.staged_docs:
         plan.checks.add('docs')
     configurations = dict(plan.configurations())

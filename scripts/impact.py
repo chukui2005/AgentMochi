@@ -12,6 +12,8 @@ PREFIX = 'agentmochi-'
 # The update state tests share helpers with update::tests, and OAuth fixtures
 # are also imported by the monitor. Unlisted paths stay conservative.
 TEST_MODULES = {
+    ('adapters', 'src/update/fallback_tests.rs'): ('lib', 'update::fallback_tests::'),
+    ('cli', 'src/risk/forecast_history_tests.rs'): ('lib', 'risk::forecast_history_tests::'),
     ('core', 'src/update/tests.rs'): ('lib', 'update::'),
     ('core', 'src/sprites/store/tests.rs'): ('lib', 'sprites::store::'),
     ('ui', 'src/dashboard/tests.rs'): ('lib', 'dashboard::'),
@@ -34,16 +36,28 @@ def changes(base=None, root=ROOT):
                                  'refs/heads/main') if r in refs), None)
     if not base:
         raise ValueError('No main reference. Use --base REF or --all.')
+    # Each NUL-delimited v1 record has two status bytes and a space. With
+    # rename detection off both paths are present, including staged reversions.
+    status = git('--no-optional-locks', 'status', '--porcelain=v1', '-z', '--no-renames',
+                 '--untracked-files=all')
+    paths, removed = set(), set()
+    for entry in status.split('\0')[:-1]:
+        paths.add(entry[3:])
+        if 'D' in entry[:2]:
+            removed.add(entry[3:])
+    if base == 'HEAD':
+        print('Base HEAD')
+        return paths, removed
     commit = git('rev-parse', '--verify', '--end-of-options', base + '^{commit}').strip()
     start = git('merge-base', 'HEAD', commit).strip()
     print(f'Base {base} ({start[:10]})')
-    # Preserve both sides of a rename and local edits that cancel an indexed edit.
-    paths = set()
-    diff = ('diff', '--no-renames', '--name-only', '-z')
-    for result in (git(*diff, start, 'HEAD', '--'), git(*diff, '--cached', 'HEAD', '--'),
-                   git(*diff, '--'), git('ls-files', '--others', '--exclude-standard', '-z')):
-        paths.update(filter(None, result.split('\0')))
-    return paths
+    branch = git('diff', '--no-renames', '--name-status', '-z', start, 'HEAD', '--')
+    entries = iter(branch.split('\0')[:-1])
+    for code, path in zip(entries, entries, strict=True):
+        paths.add(path)
+        if code == 'D':
+            removed.add(path)
+    return paths, removed
 
 
 def target_name(target):
@@ -72,7 +86,7 @@ class Plan:
         return {s for p, t, s in self.extras if (p, t) == (pkg, target)}
 
 
-def select(packages, paths, extras=(), full=False):
+def select(packages, paths, extras=(), full=False, removed=()):
     plan = Plan()
 
     def everything(reason):
@@ -93,12 +107,14 @@ def select(packages, paths, extras=(), full=False):
         everything('--all')
         return plan
 
+    # Even case-only renames can invalidate a link in an unchanged document.
+    if removed:
+        plan.checks.add('docs')
     for name in sorted(paths):
         path = PurePosixPath(name)
         if name.startswith('openspec/'):
             plan.checks.update(('spec', 'docs'))
-        elif (name.startswith('docs/') or name == 'packaging/README.md'
-              or (len(path.parts) == 1 and path.suffix.lower() == '.md')):
+        elif name.startswith('docs/') or path.suffix.lower() == '.md':
             plan.checks.add('docs')
         elif name in ('scripts/check-doc-links.py', 'scripts/test_doc_links.py'):
             plan.checks.update(('docs', 'scripts'))
@@ -118,7 +134,7 @@ def select(packages, paths, extras=(), full=False):
             rel = '/'.join(path.parts[2:])
             targets = packages[pkg]['targets']
             module = TEST_MODULES.get((pkg, rel))
-            if module and (ROOT / name).is_file():
+            if module and name not in removed:
                 target, *filters = module
                 plan.extras.update((pkg, target, part) for part in filters)
                 continue
@@ -135,8 +151,6 @@ def select(packages, paths, extras=(), full=False):
                 plan.packages.update(('cli', 'windows'))
             if rel.startswith(('src/config', 'src/transfer', 'src/history', 'src/credentials')):
                 plan.packages.add('cli')
-            if path.suffix.lower() == '.md':
-                plan.checks.add('docs')
         else:
             everything(name)
             break

@@ -10,7 +10,7 @@ from unittest.mock import patch
 from coverage_report import check_lines, require_python_data
 from git_fixture import isolated_git_repo
 from impact import ROOT, changes, select
-from rust_tests import TestGroup, inventory, resource, results, test_output as run_binary
+from rust_tests import TestBinary, TestGroup, inventory, resource, results, test_output as run_binary
 
 
 def package(name, deps=(), tests=()):
@@ -44,12 +44,28 @@ class SelectionTests(unittest.TestCase):
                 select(PACKAGES, [], [arg])
 
     def test_private_unit_helpers_only_expand_to_their_consumers(self):
-        update = select(PACKAGES, ['crates/agentmochi-core/src/update/tests.rs'])
-        self.assertEqual(update.selected(), {'core'})
-        self.assertEqual(update.filters('core', 'lib'), {'update::'})
         oauth = select(PACKAGES, ['crates/agentmochi-cli/src/codex_oauth/tests.rs'])
         self.assertEqual(oauth.filters('cli', 'lib'), {'codex_oauth::', 'monitor::runtime::tests::oauth::'})
         self.assertFalse(oauth.filters('cli', 'balance'))
+        for name, pkg, part in [
+            ('src/update/tests.rs', 'core', 'update::'),
+            ('src/update/fallback_tests.rs', 'adapters', 'update::fallback_tests::'),
+            ('src/risk/forecast_history_tests.rs', 'cli', 'risk::forecast_history_tests::'),
+        ]:
+            plan = select(PACKAGES, [f'crates/agentmochi-{pkg}/{name}'])
+            self.assertEqual(plan.selected(), {pkg})
+            self.assertEqual(plan.filters(pkg, 'lib'), {part})
+
+    def test_links_cover_new_documents_and_removed_assets(self):
+        docs = select(PACKAGES, ['examples/skins/deepseek/README.md'])
+        self.assertEqual(docs.checks, {'docs'})
+        self.assertFalse(docs.selected())
+        path = 'examples/skins/deepseek/skin.json'
+        removed = select(PACKAGES, [path, 'examples/skins/deepseek/Skin.json'], removed={path})
+        self.assertIn('docs', removed.checks)
+        self.assertEqual(removed.packages, {'windows', 'cli'})
+        module = 'crates/agentmochi-adapters/src/update/fallback_tests.rs'
+        self.assertEqual(select(PACKAGES, [module], removed={module}).packages, {'adapters', 'cli'})
 
     def test_shared_inputs_include_consumers(self):
         plan = select(PACKAGES, ['crates/agentmochi-ui/src/brand_geometry.rs'])
@@ -99,7 +115,9 @@ class GitTests(unittest.TestCase):
             (self.root / file).write_text('test')
         self.git('add', 'staged.rs')
         (self.root / 'staged.rs').unlink()
-        self.assertEqual(changes(root=self.root), {'old.md', '中文 name.md', 'staged.rs', 'untracked.rs'})
+        paths, removed = changes(root=self.root)
+        self.assertEqual(paths, {'old.md', '中文 name.md', 'staged.rs', 'untracked.rs'})
+        self.assertEqual(removed, {'old.md', 'staged.rs'})
 
     def test_staged_revert_does_not_erase_a_branch_change_from_scope(self):
         self.git('switch', '-q', '-c', 'feature')
@@ -107,7 +125,18 @@ class GitTests(unittest.TestCase):
         self.git('commit', '-qam', 'branch edit')
         (self.root / 'old.md').write_text('initial\n')
         self.git('add', 'old.md')
-        self.assertEqual(changes(root=self.root), {'old.md'})
+        self.assertEqual(changes(root=self.root), ({'old.md'}, set()))
+
+    def test_head_uses_one_status_for_index_worktree_and_untracked(self):
+        self.git('mv', 'old.md', 'new name.md')
+        (self.root / 'new name.md').write_text('local edit\n')
+        (self.root / 'extra').mkdir()
+        (self.root / 'extra' / '文档.md').write_text('text')
+        with patch.object(sp, 'Popen', wraps=sp.Popen) as invoked:
+            paths, removed = changes('HEAD', self.root)
+            self.assertEqual(paths, {'old.md', 'new name.md', 'extra/文档.md'})
+            self.assertEqual(removed, {'old.md'})
+            self.assertEqual(invoked.call_count, 1)
 
 
 class ExecutionTests(unittest.TestCase):
@@ -126,8 +155,8 @@ class ExecutionTests(unittest.TestCase):
     def test_cli_coverage_needs_a_distinct_child_binary(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            job = TestGroup('default', 'cli', 'cli', 'integration', ['version'], work / 'test.exe',
-                            work, required_modules=2)
+            binary = TestBinary('cli', 'records_cli', work / 'test.exe', work)
+            job = TestGroup(binary, 'default', 'system', ['sqlite_failure'])
             with self.assertRaisesRegex(ValueError, 'Missing coverage'):
                 job.verify_profiles(work)
             for pid in (1, 2):

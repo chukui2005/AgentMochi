@@ -129,19 +129,27 @@ def isolated(env, tmp):
 
 
 @dataclass(frozen=True)
-class TestGroup:
-    feature: str
+class TestBinary:
     package: str
     target: str
-    group: str
-    names: list[str]
     exe: Path
     cwd: Path
-    required_modules: int = 1
+
+    @property
+    def required_modules(self):
+        return 2 if self.package == 'cli' and self.target in CLI_PROCESS_TARGETS else 1
+
+
+@dataclass(frozen=True)
+class TestGroup:
+    binary: TestBinary
+    feature: str
+    group: str
+    names: list[str]
 
     @property
     def prefix(self):
-        return f'{self.feature}-{self.package}-{self.target}-{self.group}-'
+        return f'{self.feature}-{self.binary.package}-{self.binary.target}-{self.group}-'
 
     def verify_profiles(self, profiles):
         # %m identifies an instrumented binary and %p a process. Several
@@ -150,7 +158,7 @@ class TestGroup:
         for path in profiles.glob(self.prefix + '*.profraw'):
             if path.stat().st_size:
                 modules.add(path.stem.rsplit('-', 1)[0])
-                if len(modules) >= self.required_modules:
+                if len(modules) >= self.binary.required_modules:
                     return
         if not modules:
             raise ValueError(f'Missing coverage: {self.prefix}')
@@ -158,6 +166,7 @@ class TestGroup:
 
 
 def run_group(job, env, threads):
+    binary = job.binary
     limit = threads if job.group == 'unit' else 1
     start = monotonic()
     with tempfile.TemporaryDirectory(prefix='mochi-case-') as tmp:
@@ -165,15 +174,16 @@ def run_group(job, env, threads):
         if 'LLVM_PROFILE_FILE' in env:
             profiles = Path(env['LLVM_PROFILE_FILE']).parent
             child['LLVM_PROFILE_FILE'] = str(profiles / (job.prefix + '%m-%p.profraw'))
-        output = test_output([job.exe, '--test-threads', str(limit), '--color', 'never',
-                              '--exact', *job.names], job.cwd, child)
+        output = test_output([binary.exe, '--test-threads', str(limit), '--color', 'never',
+                              '--exact', *job.names], binary.cwd, child)
         actual = results(output, job.names)
         if 'LLVM_PROFILE_FILE' in env:
             job.verify_profiles(profiles)
     duration = monotonic() - start
-    print(f'{job.feature} {job.package}:{job.target} {job.group} x{limit}: {len(job.names)} tests in {duration:.2f}s',
+    print(f'{job.feature} {binary.package}:{binary.target} {job.group} x{limit}: '
+          f'{len(job.names)} tests in {duration:.2f}s',
           flush=True)
-    return dict(feature=job.feature, package=job.package, target=job.target, group=job.group,
+    return dict(feature=job.feature, package=binary.package, target=binary.target, group=job.group,
                 seconds=duration, cases=actual)
 
 
@@ -186,11 +196,12 @@ def execute(plan, packages, env, threads, report, timed, feature):
           ThreadPoolExecutor(max_workers=min(threads, 4)) as pool):
         listing = isolated(env, tmp)
         listing['LLVM_PROFILE_FILE'] = str(Path(tmp) / 'list-%m-%p.profraw')
-        inventories = []
+        inventories = {}
         for (pkg, target), exe in binaries.items():
             cwd = Path(packages[pkg]['manifest_path']).parent
-            inventories.append((pkg, target, exe, cwd, pool.submit(inventory, exe, cwd, listing)))
-        for pkg, target, exe, cwd, future in inventories:
+            inventories[TestBinary(pkg, target, exe, cwd)] = pool.submit(inventory, exe, cwd, listing)
+        for binary, future in inventories.items():
+            pkg, target = binary.package, binary.target
             filters = plan.filters(pkg, target)
             groups = defaultdict(list)
             for name in future.result():
@@ -198,12 +209,10 @@ def execute(plan, packages, env, threads, report, timed, feature):
                     groups[resource(pkg, target, name)].append(name)
             if not groups:
                 raise ValueError(f'No matching tests: {pkg}:{target} {filters}')
-            objects.add(exe)
+            objects.add(binary.exe)
             for group, names in groups.items():
                 lane = group if group in ('unit', 'desktop') else 'io'
-                child = group == 'integration' and target in CLI_PROCESS_TARGETS
-                lanes[lane].append(TestGroup(feature, pkg, target, group, names, exe, cwd,
-                                             required_modules=2 if child else 1))
+                lanes[lane].append(TestGroup(binary, feature, group, names))
 
     # Database, Git and CLI processes share one slot. Native UI and browser
     # work has its own slot. Only the pure unit lane uses libtest threads.
@@ -216,10 +225,10 @@ def execute(plan, packages, env, threads, report, timed, feature):
     for batch in report['rust']:
         if batch['feature'] != feature:
             continue
-        for key in unmatched.copy():
-            if key[:2] == (batch['package'], batch['target']) and any(
-                    key[2] in n and outcome == 'ok' for n, outcome in batch['cases'].items()):
-                unmatched.remove(key)
+        for pkg, target, pattern in unmatched.copy():
+            if (pkg, target) == (batch['package'], batch['target']) and any(
+                    pattern in n and outcome == 'ok' for n, outcome in batch['cases'].items()):
+                unmatched.remove((pkg, target, pattern))
     if unmatched:
         raise ValueError(f'Extra tests not found or ignored: {sorted(unmatched)}')
     if plan.packages:
