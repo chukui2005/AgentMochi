@@ -1,6 +1,6 @@
 # Windows x64 分发与验证 / Distribution and verification
 
-[下载 v0.1.3 正式版](https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.3) · [精灵皮肤中心](v0.0.21.md) · [更新界面](v0.0.20.md) · [服务核验](../providers.md) · [维护者打包步骤](../../packaging/README.md)
+[下载 v0.1.4 正式版](https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.4) · [精灵皮肤中心](v0.0.21.md) · [更新界面](v0.0.20.md) · [服务核验](../providers.md) · [维护者打包步骤](../../packaging/README.md)
 
 ## 选择安装方式
 
@@ -14,7 +14,7 @@
 
 v0.0.20 首次提供安装器。v0.0.16–19 的 ZIP 没有安装回退记录。两个版本均按当前用户读取 `%APPDATA%\AgentMochi`，不把账号放进安装目录。回退仅替换应用程序。更换路径前先关闭旧路径的登录自启，再到新版「设置 → 通用」开启。程序不会接管其他路径的同名启动项。请单独备份自选皮肤、历史和配置。
 
-旧版无法使用 v0.1.3 的 Codex OAuth 授权。如果需要回退，请先在「设置 → 连接与授权」关闭 OAuth 监控，回到旧版后再确认本机程序连接。
+如果要回退到 v0.1.2 或更早版本，请先在「设置 → 连接与授权」关闭 Codex OAuth 监控，回退后重新确认本机程序连接。v0.1.3 起支持 Codex OAuth。
 
 ## 验证更新
 
@@ -22,11 +22,11 @@ v0.0.20 首次提供安装器。v0.0.16–19 的 ZIP 没有安装回退记录。
 2. 正式版验证 `stable.json` 原始字节的 Ed25519 签名、版本、通道和平台。签名在 `stable.sig`，信任的公钥随程序编译。更新记录保存在 `%APPDATA%\AgentMochi\updates.json`。检查失败时，旁边的 `updates-error.json` 只记录错误类型和时间，方便重开设置后查看，不含账号、凭据和响应内容。
 3. 选择安装包或便携包，文件先写入临时文件。长度和 SHA-256 通过后才保留到 `%LOCALAPPDATA%\AgentMochi\updates`。取消、断流或内容不符会终止本次下载。已存在的同名文件不被覆盖。若同名文件损坏，请先移到其他位置。
 4. 若看到「立即安装并重启」，请先保存设置，然后点击该按钮并选择「确认安装」。客户端复核新版签名、文件和安装位置，待安装器就绪后退出，升级成功再启动托盘。选择「取消」可继续使用当前版本。自动检查不会下载或安装文件。
-5. 手动升级时，选择「打开目录」，或在文件资源管理器打开 `%LOCALAPPDATA%\AgentMochi\updates`。安装版 v0.1.2 及更早版本请退出托盘程序，再运行新安装包。便携版请退出旧程序，解压到独立目录并保留旧版文件。
+5. 手动升级时，选择「打开目录」，或在文件资源管理器打开 `%LOCALAPPDATA%\AgentMochi\updates`。先退出托盘程序。安装版请运行安装包，便携版请将 ZIP 解压到新目录并保留旧目录。
 
 **检查更新时遇到限流**　同一出口 IP 上的程序共用 GitHub 匿名 API [请求限额](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)。v0.1.2 可能显示「无法连接 GitHub」，v0.1.3 会区分限流、拒绝访问和网络故障。可等到提示的本地时间再试，或直接从[正式发布页](https://github.com/chukui2005/AgentMochi/releases/latest)手动下载。无需向应用提供 GitHub 令牌。
 
-**备用入口（尚未发布）**　如果查询最新版时确认遇到限流，应用会自动从官方 Releases 定位同一版本的 `stable.json` 和 `stable.sig`。验签成功即显示检查结果，下载和安装仍由你决定。已知等待时间时，再次点击「检查更新」会直接重试备用入口，到期后恢复主通道。若备用连接失败，可手动重试。若下载服务也限流且给出重试时间，按钮会等到下载服务允许重试时恢复。检查失败会保留上次验证记录。
+**v0.1.4 起支持备用入口**　如果查询最新版时确认遇到限流，应用会自动从官方 Releases 定位同一版本的 `stable.json` 和 `stable.sig`。验签成功即显示检查结果，下载和安装仍由你决定。已知等待时间时，再次点击「检查更新」会直接重试备用入口，到期后恢复主通道。若备用连接失败，可手动重试。若下载服务也限流且给出重试时间，按钮会等到下载服务允许重试时恢复。检查失败会保留上次验证记录。
 
 若安装器未就绪，应用会继续运行。若已退出但升级失败，请关闭占用文件的其他实例，重新打开 AgentMochi 后重试。安装器在替换前后核验版本，替换失败尝试恢复原程序。若提示更新已安装但未能启动，请从开始菜单打开 AgentMochi。
 
@@ -34,15 +34,17 @@ v0.0.20 首次提供安装器。v0.0.16–19 的 ZIP 没有安装回退记录。
 
 ```powershell
 .\agentmochi.exe update check
-.\agentmochi.exe update download 0.1.3 portable
+.\agentmochi.exe update download 0.1.4 portable
 .\agentmochi.exe update verify .\release-files
 ```
 
-首次从发布页下载请核对仓库、版本和 [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.3/SHA256SUMS)。同一下载页面提供的摘要用于核对完整性。对来自网络的包使用另一个已信任的程序或公钥验证签名。Ed25519 签名覆盖两个包的摘要，不覆盖 WinGet ZIP。当前主程序与 NSIS 文件均无 Authenticode 证书。
+首次从发布页下载请核对仓库、版本和 [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.4/SHA256SUMS)。同一下载页面提供的摘要用于核对完整性。对来自网络的包使用另一个已信任的程序或公钥验证签名。Ed25519 签名覆盖两个包的摘要，不覆盖 WinGet ZIP。当前主程序与 NSIS 文件均无 Authenticode 证书。
 
 ## 精灵动画与发布验证
 
-从「设置 → 精灵」单独安装[八套动画](../skins.md)。更新客户端不会自动下载动画。v0.1.3 的 `SHA256SUMS` 列出七个文件的摘要。八个动画包仍从 v0.0.21 获取。正式版和旧 Beta 各有一份签名清单，均只覆盖相同的安装器和便携 ZIP。客户端通过随程序发布的固定目录验证每个动画包的大小和 SHA-256。
+从「设置 → 精灵」单独安装[八套动画](../skins.md)。更新客户端不会自动下载动画。v0.1.4 的 `SHA256SUMS` 列出七个文件的摘要。八个动画包仍从 v0.0.21 获取。正式版和旧 Beta 各有一份签名清单，均只覆盖相同的安装器和便携 ZIP。客户端通过随程序发布的固定目录验证每个动画包的大小和 SHA-256。
+
+[v0.1.4 更新说明](v0.1.4.md) · [安装、回退和公开附件验收](../reviews/v0.1.4.md) · [限流与取消检查](../reviews/update-fallback.md)
 
 [v0.1.3 更新说明](v0.1.3.md) · [安装、回退和公开附件验收](../reviews/v0.1.3.md) · [Codex OAuth](../reviews/codex-oauth.md)
 
@@ -69,7 +71,7 @@ v0.0.20 首次提供安装器。v0.0.16–19 的 ZIP 没有安装回退记录。
 | 配置 | 用 v0.0.16–19 各建两个虚构账号和 73 秒间隔。v0.0.20 只读打开时配置摘要不变，修改为 90 秒后旧版能重新读取。检查 `status --json` 顶层键 | 非空用户历史和真实服务，v0.1.0 的契约测试另见上方记录 |
 | 安装与回退 | 在当前 Windows 主机用隔离目录实跑。用旧版程序组装测试安装器，验证首次安装、同版修复、拒绝降级、锁定、强制失败恢复、一次回退和卸载。测试副本将菜单与注册表指向临时位置，确认同名外部启动项保留 | 干净 Windows 10/11 系统中的真实菜单、图形界面与卸载 |
 | 发布校验 | Rust 和 Python 分别验签。对两个包、清单和签名各翻转一位，四次均拒绝。单元测试覆盖中途取消、截断、越界及旧清单 | 其他机器上的实际升级 |
-| WinGet | 中英文清单经 `winget validate` 检查，逐项比对 URL 和安装器 SHA-256。[本地清单](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.3/AgentMochi-v0.1.3-winget.zip) | 未提交到公共源，不能按公共包名安装 |
+| WinGet | 中英文清单经 `winget validate` 检查，逐项比对 URL 和安装器 SHA-256。[本地清单](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.4/AgentMochi-v0.1.4-winget.zip) | 未提交到公共源，不能按公共包名安装 |
 | Windows 构建 | [v0.0.16](https://github.com/chukui2005/AgentMochi/actions/runs/52110359951) 暴露文件占用问题，[v0.0.17](https://github.com/chukui2005/AgentMochi/actions/runs/52112124189) 暴露高缩放图标断言问题。修复后 [v0.0.18](https://github.com/chukui2005/AgentMochi/actions/runs/52113933052) 与 [v0.0.19](https://github.com/chukui2005/AgentMochi/actions/runs/52115132289) 全流程通过 | 单屏环境未验证跨屏 DPI |
 
 ## English
@@ -78,10 +80,10 @@ Use the installer for a Start menu entry or extract the portable ZIP to a folder
 
 Open **Settings → Updates** to check for a new version. Daily checks are optional. GitHub limits anonymous API requests by public IP address. In v0.1.2 this can appear as “Could not reach GitHub.” In v0.1.3, wait until the retry time shown or download from the [release page](https://github.com/chukui2005/AgentMochi/releases/latest). No GitHub sign-in is required.
 
-**Fallback for rate limits (unreleased)** — When GitHub limits the latest release API, AgentMochi gets the manifest and signature from the same version on GitHub Releases. Until the API retry time, **Check for updates** retries this route directly. If the download service also reports a retry time, the button is available again at that time. A failed check keeps the last verified release. You still decide when to download and install.
+**Rate limits in v0.1.4 and later** — When GitHub limits the latest release API, AgentMochi gets the manifest and signature from the same version on GitHub Releases. Until the API retry time, **Check for updates** retries this route directly. If the download service also reports a retry time, the button is available again at that time. A failed check keeps the last verified release. You still decide when to download and install.
 
 - **Installed v0.1.3 or later** offers **Install and restart** once the new installer has been verified. Save your settings and confirm when ready.
-- **Installed v0.1.2 or earlier** requires a manual upgrade. Open the download folder, quit the tray app and run the installer.
+- **Manual upgrade** — Quit the tray app before running an installer from the release page. This is also how to upgrade from v0.1.2 or earlier.
 - **Portable ZIP** users should quit the old copy, extract the new ZIP to a separate folder and keep the old folder for rollback.
 
 For an installed upgrade, use **Restore previous version** in Start to roll back once. Before returning to a version without [Codex OAuth](../getting-started.md#codex-oauth), stop OAuth monitoring. You can reconnect through the local Codex app on the older version.
@@ -92,4 +94,4 @@ Stable clients check GitHub Latest and verify `stable.json` with `stable.sig` ag
 
 The three CLI examples above check for updates, download a verified ZIP and verify both packages offline with a trusted client. Use `installer` in the download command for Setup. WinGet manifests have been validated locally and are not in the public catalog. Download optional animations in [Settings → Sprites](../getting-started.md#try-a-sprite).
 
-The [v0.1.3 checks](../reviews/v0.1.3.md) used isolated directories on Windows 11. Live quota comparisons cover the local Codex app and DeepSeek. Codex OAuth was tested with simulated responses. This release was not tested on a clean Windows installation or with mixed display scaling.
+The [v0.1.4 checks](../reviews/v0.1.4.md) used isolated directories on Windows 11. Live quota comparisons cover the local Codex app and DeepSeek. Codex OAuth was tested with simulated responses. This release was not tested on a clean Windows installation or with mixed display scaling.

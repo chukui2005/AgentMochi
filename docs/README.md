@@ -1,8 +1,8 @@
 # AgentMochi 文档 · Documentation
 
-[中文首页](../README.zh-CN.md) · [English home](../README.md) · [Quick start in English](getting-started.md) · [Windows x64 downloads](https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.3)
+[中文首页](../README.zh-CN.md) · [English home](../README.md) · [Quick start in English](getting-started.md) · [Windows x64 downloads](https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.4)
 
-**v0.1.3 正式版 · Stable**
+**v0.1.4 正式版 · Stable**
 
 第一次使用请看[图文上手指南](getting-started.zh-CN.md)。这里把当前操作说明、提供商核验、版本记录和早期设计分开，便于按问题查找。
 
@@ -29,6 +29,7 @@
 
 | 版本 | 变化 | 验收范围 |
 | --- | --- | --- |
+| [v0.1.4](releases/v0.1.4.md) | 更新检查限流时自动切换到 GitHub Releases · Update checks during GitHub API rate limits | [更新说明](releases/distribution.md) · [发行验证](reviews/v0.1.4.md) |
 | [v0.1.3](releases/v0.1.3.md) | Codex OAuth、提醒位置、消耗速度、安装并重启 · Codex OAuth, alert placement and updates | [OAuth](reviews/codex-oauth.md) · [发行验证](reviews/v0.1.3.md) |
 | [v0.1.2](releases/v0.1.2.md) | 隐藏图标悬停与仪表盘切页修复 · Taskbar and dashboard fixes | [任务栏](../openspec/changes/isolate-taskbar-popup-measurement/verification.md) · [仪表盘](../openspec/changes/stabilize-dashboard-switching/verification.md) |
 | [v0.1.1](releases/v0.1.1.md) | 多厂商任务栏与精灵预警去重 · Taskbar layouts and sprite alerts | [多厂商](reviews/taskbar-provider-layouts.md) · [精灵提醒](../openspec/changes/prefer-sprite-alerts/verification.md) |
