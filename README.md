@@ -11,9 +11,9 @@
 <p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.3/AgentMochi-v0.1.3-windows-x64-setup.exe"><strong>Windows x64 installer</strong></a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.3/AgentMochi-v0.1.3-windows-x64.zip">Portable ZIP</a>
-  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.3">v0.1.3 Stable</a>
+  <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.4/AgentMochi-v0.1.4-windows-x64-setup.exe"><strong>Windows x64 installer</strong></a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/download/v0.1.4/AgentMochi-v0.1.4-windows-x64.zip">Portable ZIP</a>
+  · <a href="https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.4">v0.1.4 Stable</a>
   · <a href="docs/getting-started.md">User guide</a>
 </p>
 
@@ -39,9 +39,9 @@
 
 ## Download and install
 
-On Windows x64, run the [installer](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.3/AgentMochi-v0.1.3-windows-x64-setup.exe) and open AgentMochi from Start. For the [portable version](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.3/AgentMochi-v0.1.3-windows-x64.zip), extract the ZIP and double-click `agentmochi.exe`.
+Choose a [Windows x64 download](https://github.com/chukui2005/AgentMochi/releases/latest). After running the installer, open AgentMochi from Start. For the portable version, extract the ZIP and double-click `agentmochi.exe`.
 
-Upgrading? Download the stable release in **Settings → Updates**. If you installed v0.1.2 or earlier, quit the tray app and run the new installer. For a portable copy, quit the app and extract the ZIP to a new folder. [Upgrade and rollback](docs/releases/distribution.md#english)
+Upgrading? Open **Settings → Updates**. If GitHub limits the check, use the links above. Quit the tray app before running a manually downloaded installer or extracting the portable ZIP to a new folder. [Upgrade and rollback](docs/releases/distribution.md#english)
 
 Windows may show an “Unknown publisher” warning because the installer and app have no Authenticode certificate. [Verify your download](docs/getting-started.md#verify-a-download).
 

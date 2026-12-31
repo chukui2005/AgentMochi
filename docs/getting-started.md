@@ -1,15 +1,15 @@
 # AgentMochi for Windows
 
-[Home](../README.md) · [简体中文](getting-started.zh-CN.md) · [All documentation](README.md) · [Download v0.1.3](https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.3)
+[Home](../README.md) · [简体中文](getting-started.zh-CN.md) · [All documentation](README.md) · [Download v0.1.4](https://github.com/chukui2005/AgentMochi/releases/tag/v0.1.4)
 
-**AgentMochi v0.1.3** is a stable release for Windows x64, tested on Windows 11. Use the provider's own account page to confirm a reading before making a purchase or planning a large job.
+**AgentMochi v0.1.4** is a stable release for Windows x64, tested on Windows 11. Use the provider's own account page to confirm a reading before making a purchase or planning a large job.
 
 ## Install and open
 
 | Choose | Start here | Keep in mind |
 | --- | --- | --- |
-| [Setup](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.3/AgentMochi-v0.1.3-windows-x64-setup.exe) | Install for your Windows user and open **AgentMochi** from Start | Includes an uninstaller |
-| [Portable ZIP](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.3/AgentMochi-v0.1.3-windows-x64.zip) | Extract to its own folder and double-click `agentmochi.exe` | Keep this folder in place if you enable sign-in startup |
+| [Setup](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.4/AgentMochi-v0.1.4-windows-x64-setup.exe) | Install for your Windows user and open **AgentMochi** from Start | Includes an uninstaller |
+| [Portable ZIP](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.4/AgentMochi-v0.1.4-windows-x64.zip) | Extract to its own folder and double-click `agentmochi.exe` | Keep this folder in place if you enable sign-in startup |
 
 Both editions read the same Windows user profile. Quit an older copy from its right-click menu before switching. Reopening the program brings the dashboard forward. Closing the dashboard leaves the tray app running.
 
@@ -111,10 +111,10 @@ Windows DPAPI protects stored service and relay keys for the current user. Setti
 
 ## Verify a download
 
-Windows may show an unknown publisher because these files have no Authenticode certificate. Download [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.3/SHA256SUMS) alongside the file you chose. In PowerShell in that folder, run the commands below, replacing the filename for the ZIP.
+Windows may show an unknown publisher because these files have no Authenticode certificate. Download [SHA256SUMS](https://github.com/chukui2005/AgentMochi/releases/download/v0.1.4/SHA256SUMS) alongside the file you chose. In PowerShell in that folder, run the commands below, replacing the filename for the ZIP.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\AgentMochi-v0.1.3-windows-x64-setup.exe
+Get-FileHash -Algorithm SHA256 -LiteralPath .\AgentMochi-v0.1.4-windows-x64-setup.exe
 Get-Content -LiteralPath .\SHA256SUMS
 ```
 
@@ -122,12 +122,12 @@ Compare all 64 hexadecimal characters with the entry for that exact filename. St
 
 ## Update or go back
 
-Open **Settings → Updates → Check for updates**. Daily checks are off by default. The Beta can download v0.1.3 directly. Stable builds offer stable updates only. The app verifies the signed update manifest, file size and SHA-256. You decide when to download and install.
+Open **Settings → Updates → Check for updates**. Daily checks are off by default. The Beta can download v0.1.4 directly. Stable builds offer stable updates only. The app verifies the signed update manifest, file size and SHA-256. You decide when to download and install.
 
 - **Installed app** — If **Install and restart** appears, save your settings and confirm the installation. For an installed copy of v0.1.2 or earlier, quit the tray app and run the downloaded installer. After upgrading, use **Restore previous version** in Start to roll back once.
 - **Portable ZIP** — If you start AgentMochi at sign-in, turn that option off first. Quit the app, extract the ZIP to a new folder and keep the old folder for rollback. Open the new copy and turn sign-in startup back on if needed.
 
-If the folder button fails, open `%LOCALAPPDATA%\AgentMochi\updates` in File Explorer. If GitHub limits requests, wait until the retry time shown in Settings or [download the release directly](https://github.com/chukui2005/AgentMochi/releases/latest). [Troubleshoot updates](releases/distribution.md#english).
+Starting with v0.1.4, AgentMochi switches to GitHub Releases if the GitHub API rate limit is reached. If your current version cannot check for updates, [download the release directly](https://github.com/chukui2005/AgentMochi/releases/latest). If the folder button fails, open `%LOCALAPPDATA%\AgentMochi\updates` in File Explorer. [Troubleshoot updates](releases/distribution.md#english).
 
 ## If something looks wrong
 
