@@ -39,7 +39,7 @@
 
 在[正式发布页](https://github.com/chukui2005/AgentMochi/releases/latest)选择 Windows x64 安装版或便携版。安装完成后从开始菜单打开 AgentMochi。使用便携版时，解压 ZIP 后双击 `agentmochi.exe`。本版已在 Windows 11 上验证。
 
-已有旧版？在「设置 → 更新」检查更新。如果提示限流，可直接使用上面的下载链接。手动升级时，请先退出托盘程序，再运行安装包或把便携版 ZIP 解压到新目录。[升级与回退](docs/releases/distribution.md)
+安装版从 v0.1.5 起默认在后台准备更新，保留已有开关。设置侧栏出现红点后，点「更新 → 重启并更新」。旧版本和便携版请参阅[升级与回退](docs/releases/distribution.md)。
 
 安装文件没有 Windows 发布者证书，可能提示「未知发布者」。可按[校验步骤](docs/getting-started.zh-CN.md#校验下载文件)核对下载文件。
 

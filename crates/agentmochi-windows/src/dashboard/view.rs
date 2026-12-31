@@ -121,6 +121,7 @@ mod tests {
             exhaustion: Some(at + 3375),
         }];
         Board {
+            update_ready: false,
             entries: vec![
                 Entry {
                     id: 1,

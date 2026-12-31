@@ -16,7 +16,7 @@ const TERMS: [&str; PAGES.len()] = [
     "自定义 站点 中转 密钥 余额 custom site key balance relay",
     "续费 账单 费用 套餐 billing plan cost renewal",
     "日报 统计 导入 服务状态 token report import status",
-    "检查更新 自动更新 版本 下载 check version download",
+    "检查更新 自动更新 版本 下载 重启 安装 check version download restart install",
 ];
 
 fn matches(page: usize, query: &str) -> bool {

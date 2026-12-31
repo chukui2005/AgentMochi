@@ -26,6 +26,7 @@ fn context() -> Context {
 pub type Loader = Box<dyn Fn() -> Board + Send>;
 #[derive(Default)]
 pub struct Board {
+    pub update_ready: bool,
     pub entries: Vec<Entry>,
 }
 #[derive(Default)]
@@ -403,6 +404,7 @@ mod tests {
     #[test]
     fn ordered_timeline_excludes_unknown_past_and_beyond_24h() {
         let board = Board {
+            update_ready: false,
             entries: vec![
                 Entry {
                     id: 1,

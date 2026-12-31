@@ -117,6 +117,31 @@ fn guard(path: &Path, directory: bool) -> Result<File> {
     Ok(file)
 }
 
+/// Only on a user-requested retry. Preserve a damaged file under a unique
+/// non-executable name, never follow a link or overwrite another file.
+pub fn isolate_damaged(package: &Release, dir: &Path, cancel: &AtomicBool) -> Result<()> {
+    if !dir.try_exists().map_err(|_| Issue::Storage)? {
+        return Ok(());
+    }
+    let _parent = guard(dir.parent().ok_or(Issue::Storage)?, true)?;
+    let _directory = guard(dir, true)?;
+    match package.cached_installer(dir, cancel) {
+        Err(Issue::Package) => {}
+        result => return result.map(|_| ()),
+    }
+    let file = dir.join(package.name(Artifact::Installer)?);
+    let _image = guard(&file, false)?;
+    cancelled(cancel)?;
+    let rejected = tempfile::Builder::new()
+        .prefix("invalid-")
+        .tempdir_in(dir)
+        .map_err(|_| Issue::Storage)?;
+    drop(_image);
+    std::fs::rename(file, rejected.path().join("installer.invalid")).map_err(|_| Issue::Storage)?;
+    let _ = rejected.keep();
+    Ok(())
+}
+
 pub fn start(package: &Release, dir: &Path, cancel: &AtomicBool) -> Result<()> {
     if version(package.version())? <= version(CURRENT)? {
         return Err(Issue::Downgrade);

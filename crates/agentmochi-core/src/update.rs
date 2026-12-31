@@ -10,8 +10,8 @@ use std::{
 };
 mod state;
 pub use state::{
-    Download, Info, Job, Policy, automatic_due, check, load, query_release_tag, selected,
-    set_automatic,
+    Download, Info, Job, Policy, automatic_due, check, download_lock, initialize_managed, load,
+    query_release_tag, selected, set_automatic,
 };
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -316,6 +316,21 @@ impl Release {
         }
         let input = fs::File::open(file).map_err(|_| Issue::Storage)?;
         self.transfer(kind, input, io::sink(), cancel)
+    }
+    /// Restore only a newer installer derived from this verified manifest.
+    /// A cached path, a previous UI flag or a ZIP is never evidence of readiness.
+    pub fn cached_installer(&self, dir: &Path, cancel: &AtomicBool) -> Result<Option<Download>> {
+        cancelled(cancel)?;
+        if version(self.version())? <= version(CURRENT)? {
+            return Ok(None);
+        }
+        let kind = Artifact::Installer;
+        let path = dir.join(self.name(kind)?);
+        if !path.try_exists().map_err(|_| Issue::Storage)? {
+            return Ok(None);
+        }
+        self.verify_file(kind, &path, cancel)?;
+        Ok(Some(Download { path, kind }))
     }
     pub fn stage(
         &self,

@@ -35,6 +35,7 @@ fn desktop_dashboard_switching() {
             ..Default::default()
         };
         Board {
+            update_ready: false,
             entries: vec![
                 Entry {
                     id: 1,
@@ -327,6 +328,7 @@ fn desktop_dashboard_accessibility() {
     let transparent = crate::icon::preference("EnableTransparency");
     eprintln!("high={high} transparent={transparent}");
     let data = || Board {
+        update_ready: false,
         entries: vec![Entry {
             id: 1,
             provider: "Claude Code",

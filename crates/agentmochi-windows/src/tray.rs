@@ -644,7 +644,11 @@ fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
                     let snapshot = service.snapshot();
                     (
                         snapshot.panel,
-                        Some((snapshot.settings, service.take_events())),
+                        Some((
+                            snapshot.settings,
+                            snapshot.refresh_seconds,
+                            service.take_events(),
+                        )),
                     )
                 }
             }
@@ -663,7 +667,7 @@ fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
     }
     let privacy_changed = updates
         .as_ref()
-        .is_some_and(|(settings, _)| settings.privacy != runtime.private.get());
+        .is_some_and(|(settings, _, _)| settings.privacy != runtime.private.get());
     if privacy_changed {
         cancel_privacy_menu(runtime);
     }
@@ -713,7 +717,7 @@ fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
             window.show_shell_tip(anchor, &panel, shows_account.then_some(page));
         }
     }
-    let Some((settings, ui_events)) = updates else {
+    let Some((settings, refresh_seconds, ui_events)) = updates else {
         return;
     };
     let details = runtime.details.borrow().clone();
@@ -724,7 +728,7 @@ fn refresh_once(runtime: &TrayRuntime, cause: Refresh) {
         }
     }
     if let Some(client) = runtime.settings_window.borrow_mut().as_mut() {
-        client.update(&panel, settings.privacy);
+        client.update(&panel, &settings, refresh_seconds);
     }
     let quiet = settings.alerts.quiet_hours.enabled
         && settings
@@ -1049,6 +1053,9 @@ fn save_settings(runtime: &TrayRuntime, mut form: agentmochi_core::settings::Set
                 return;
             }
         }
+    }
+    if let Some(client) = runtime.settings_window.borrow_mut().as_mut() {
+        client.expect_save(form.clone());
     }
     let accepted = dispatch(runtime, Action::ApplySettings(Box::new(form)));
     if !accepted && let Some(client) = runtime.settings_window.borrow().as_ref() {

@@ -29,6 +29,7 @@
 
 | 版本 | 变化 | 验收范围 |
 | --- | --- | --- |
+| [v0.1.5](releases/v0.1.5.md) | 后台准备更新、任务栏账号多选、提醒优化 · Background updates and account selection | [更新与回退](releases/distribution.md) · [更新验收](reviews/ready-update.md) |
 | [v0.1.4](releases/v0.1.4.md) | 更新检查限流时自动切换到 GitHub Releases · Update checks during GitHub API rate limits | [更新说明](releases/distribution.md) · [发行验证](reviews/v0.1.4.md) |
 | [v0.1.3](releases/v0.1.3.md) | Codex OAuth、提醒位置、消耗速度、安装并重启 · Codex OAuth, alert placement and updates | [OAuth](reviews/codex-oauth.md) · [发行验证](reviews/v0.1.3.md) |
 | [v0.1.2](releases/v0.1.2.md) | 隐藏图标悬停与仪表盘切页修复 · Taskbar and dashboard fixes | [任务栏](../openspec/changes/isolate-taskbar-popup-measurement/verification.md) · [仪表盘](../openspec/changes/stabilize-dashboard-switching/verification.md) |

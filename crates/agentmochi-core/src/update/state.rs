@@ -24,6 +24,9 @@ pub enum Job {
     View,
     SetAutomatic(bool),
     Check,
+    Prepare {
+        version: String,
+    },
     Download {
         version: String,
         kind: Artifact,
@@ -36,6 +39,10 @@ pub enum Job {
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Info {
     pub automatic: bool,
+    /// Derived from this process and Windows registration, never from a file.
+    pub managed: bool,
+    pub preparing: bool,
+    pub package_error: Option<Issue>,
     pub checked: Option<i64>,
     // Scheduling reserves a daily slot before fetching. Only a matching
     // diagnostic establishes failure, as the attempt might be cancelled.
@@ -50,18 +57,21 @@ pub struct Info {
 pub struct Download {
     pub path: PathBuf,
     pub kind: Artifact,
-    pub managed: bool,
 }
 impl Info {
+    pub fn should_prepare(&self) -> bool {
+        self.managed && self.automatic && self.newer() && !self.preparing && !self.offer_install()
+    }
     pub fn offer_install(&self) -> bool {
-        matches!(
-            self.downloaded,
-            Some(Download {
-                kind: Artifact::Installer,
-                managed: true,
-                ..
-            })
-        ) && self.newer()
+        self.managed
+            && matches!(
+                self.downloaded,
+                Some(Download {
+                    kind: Artifact::Installer,
+                    ..
+                })
+            )
+            && self.newer()
     }
     pub fn newer(&self) -> bool {
         self.latest
@@ -140,6 +150,30 @@ fn edit(root: &Path, f: impl FnOnce(&mut State) -> Result<()>) -> Result<(State,
 pub fn load(root: &Path) -> Result<Info> {
     let state = read(root)?;
     Ok(with_error(root, &state, info(&state)?))
+}
+
+/// Only the registered desktop app calls this. A previous "off" or unreadable
+/// preference must never be interpreted as consent to download.
+pub fn initialize_managed(root: &Path) -> Result<()> {
+    let path = root.join(PREFS);
+    if path.try_exists().map_err(|_| Issue::Storage)? {
+        return Ok(());
+    }
+    let _guard = lock(root, "updates.lock")?;
+    if !path.try_exists().map_err(|_| Issue::Storage)? {
+        let state = State {
+            automatic: true,
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec(&state).map_err(|_| Issue::Storage)?;
+        crate::config::atomic_write(&path, &bytes).map_err(|_| Issue::Storage)?;
+    }
+    Ok(())
+}
+
+/// The tray and the settings process share a single writer for the package.
+pub fn download_lock(root: &Path) -> Result<fs::File> {
+    lock(root, "updates-download.lock")
 }
 fn with_error(root: &Path, state: &State, mut view: Info) -> Info {
     // Keep diagnostics separate from the strictly versioned, signed update cache.

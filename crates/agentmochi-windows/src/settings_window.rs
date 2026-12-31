@@ -115,8 +115,8 @@ const PAGES: [(&str, &str, &str, &str); 10] = [
     (
         "更新",
         "Updates",
-        "检查新版本并下载已验证的 Windows 安装包或便携包。",
-        "Check and download verified Windows releases.",
+        "查看新版本，选择何时更新。",
+        "Check for a new version and choose when to update.",
     ),
 ];
 
@@ -208,6 +208,7 @@ fn parse_minutes(raw: &str) -> Option<u16> {
 
 pub type SettingsWindow = Window<Draft>;
 pub struct Draft {
+    saved_form: SettingsForm,
     taskbar_accounts: Vec<Account>,
     account: onboarding::Form,
     saved_privacy: bool,
@@ -281,6 +282,7 @@ impl Draft {
     fn sync_privacy(&mut self, enabled: bool) {
         self.restore = None;
         self.saved_privacy = enabled;
+        self.saved_form.privacy = enabled;
         // Also update the editable copy: saving an unrelated field must
         // not undo privacy enabled from a different window.
         self.form.privacy = enabled;
@@ -321,6 +323,7 @@ impl Draft {
     fn new(mut f: SettingsForm, notice: &str) -> Self {
         f.summary_mode = SummaryMode::Ball;
         Self {
+            saved_form: f.clone(),
             taskbar_accounts: Vec::new(),
             account: Default::default(),
             saved_privacy: f.privacy,
@@ -509,6 +512,10 @@ impl SettingsWindow {
     }
     pub fn update_links(&self, links: agentmochi_core::sprites::Links) {
         self.state.borrow_mut().sprites.update_links(links);
+        self.redraw();
+    }
+    pub fn update_saved(&self, form: SettingsForm) {
+        self.state.borrow_mut().saved_form = form;
         self.redraw();
     }
     pub fn update_privacy(&self, enabled: bool) {
@@ -743,7 +750,9 @@ impl Content for Draft {
                 Symbol::Relay,
                 Symbol::Calendar,
                 Symbol::Stats,
-                Symbol::Updates,
+                Symbol::Updates {
+                    ready: self.updates.info.offer_install(),
+                },
             ];
             for (i, ((zh, eng, ..), symbol)) in PAGES.iter().zip(symbols).enumerate() {
                 if !results.visible[i] {
@@ -763,6 +772,12 @@ impl Content for Draft {
                 let title = if i == 3 && recommendations > 0 {
                     badge = format!("{} · {recommendations}", if en { eng } else { zh });
                     &badge
+                } else if i == 9 && self.updates.info.offer_install() {
+                    if en {
+                        "Update ready"
+                    } else {
+                        "更新已就绪"
+                    }
                 } else if i == 9 && self.updates.info.newer() {
                     if en {
                         "Update available"
@@ -783,7 +798,6 @@ impl Content for Draft {
                     if self.page == i {
                         continue;
                     }
-                    self.updates.confirming = false;
                     self.account.clear_key();
                     if self.page == 5 {
                         self.connections.clear_key();
@@ -852,7 +866,11 @@ impl Content for Draft {
             return self.connections.draw(ui, en, &mut self.sprites);
         }
         if self.page == 9 {
-            return self.updates.draw(ui, en, self.sprites.transferring());
+            let unsaved = self.updates.info.offer_install()
+                && self.validated().as_ref().ok() != Some(&self.saved_form);
+            return self
+                .updates
+                .draw(ui, en, self.sprites.transferring(), unsaved);
         }
         if self.page == 8 {
             return self.statistics.draw(ui, en);
