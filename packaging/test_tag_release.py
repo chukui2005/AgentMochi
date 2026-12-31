@@ -154,7 +154,8 @@ class PublicationTests(BetaFixture):
                 with self.assertRaisesRegex(RuntimeError, 'specific client rejection'):
                     self.prepare_cli()
                 self.assertEqual(self.command.call_count, 2)
-                self.assertTrue(all(c.args[0][0] == self.trusted for c in self.command.call_args_list))
+                for call in self.command.call_args_list:
+                    self.assertTrue(self.trusted.samefile(call.args[0][0]))
         self.assertFalse(self.writes)
 
     def test_old_latest_cannot_hide_a_higher_stable_version(self):
