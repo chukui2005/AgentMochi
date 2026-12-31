@@ -77,7 +77,7 @@ v0.1.0 起正式版共八项。新增 `stable.json` 和 `stable.sig`，签名清
 
 ## 持续集成与正式版交付
 
-[Windows 工作流](../.github/workflows/windows.yml) 在主分支或标签推送、拉取请求和手动运行时并行进行测试和独立的 Windows 打包验证，两项都需通过。普通贡献分支由 PR 触发一轮全量及覆盖率。上方全量命令供独立发布预检使用，日常开发用[快速检查](../docs/testing.md)。只在主分支手动运行时保存短期候选包，保留七天。公开下载页仍指向最近一次已发布版本。参见 [GitHub 手动运行说明](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)。
+[Windows 工作流](../.github/workflows/windows.yml) 处理 PR、主分支推送和手动运行。每次并行跑 `check` 和 `package`，两项必须通过。只有 main 的推送或手动运行才保留七天候选包。普通合并不会发版。用例和覆盖率见[测试说明](../docs/testing.md)。
 
 ### 离线检查
 
@@ -95,25 +95,32 @@ openspec validate --all --strict
 
 候选包只有安装器、便携 ZIP、WinGet ZIP 和 SHA256SUMS。任何额外文件、错误摘要、版本、内嵌主程序、说明或清单差异都会导致失败。候选结果用于评审，无权写入 Releases。CI 不访问本机签名材料。
 
-### 创建草稿与发布
+### 推送版本标签后自动发布正式版
 
-以下操作仅供获得相应授权的维护者使用。先确认可信提交的 CI、Windows 本机测试和版本说明通过。在干净的源码检出中，从已审查的静态构建开始，在独立空目录按上文使用 `--sign` 生成八个附件。将 `$signed` 设为该目录，先离线检查。本流程不含精灵附件，也不接受混入的旧文件。
+维护者在 Windows 上使用已有的 DPAPI 签名环境、Python 3.11+、Git、WinGet 和已登录的 [GitHub CLI](https://cli.github.com/)。在本机使用浏览器登录 `gh auth login` 即可，确认有权读取本仓库的 Actions 产物，并使用现有 Git 身份推送标签。工作流使用短期 `GITHUB_TOKEN`，无需新增个人访问令牌或上传私钥。限制版本标签的推送权限，仅允许可信发布者操作。
 
-~~~powershell
-python -B packaging/beta.py --folder $signed --trusted $binary
-~~~
-
-远端操作需要已登录的 GitHub CLI，仓库固定为 chukui2005/AgentMochi。版本号取自 Cargo.toml。另行授权创建并推送同版本的 Git 标签后，核对已批准的完整提交 SHA。工具不会自行创建标签。获得草稿授权后，只执行下列命令。
+1. 发布经确认后，在一个 PR 中准备改动、Cargo 版本和锁文件、CHANGELOG 与 `docs/releases/vX.Y.Z.md`。发行说明会进入便携包和 GitHub Release。合并后在 [Windows](https://github.com/chukui2005/AgentMochi/actions/workflows/windows.yml) 选择对应 main 提交的成功运行，记下 URL 中的运行编号。PR 的编号或运行不能替代它。
+2. 完成该版本的升级、回退等实机验收。在干净的可信工作树中检出该次 main 提交，确认下列完整 SHA 与已审查提交一致。将 `$runId` 设为上述运行编号，`$trusted` 设为此前验证过的正式版 `agentmochi.exe` 的绝对路径。请勿使用刚下载的未签名程序。
 
 ~~~powershell
 $commit = git rev-parse HEAD
-python -B packaging/beta.py --folder $signed --trusted $binary --stable --create-draft --commit $commit
+python -B packaging/tag_release.py prepare --commit $commit --run $runId --trusted $trusted
+if ($LASTEXITCODE) { throw '未生成可发布的标签' }
 ~~~
 
-核对草稿 ID、标题、版本说明、八个附件和 GitHub 返回的摘要。取得本次公开发布授权后，把该正整数 ID 填入 `$draftId`，从相同可信检出执行下列命令。
+脚本检查本地检出、远端 main、已公开正式版的最高版本和 Windows 两项作业，下载指定尝试唯一的四项候选，核对 GitHub 摘要和原生 WinGet 清单。在临时目录签署 stable 与 development，调用可信客户端离线验签，并验证包、清单或签名被修改及未验证下载均被拒绝。本地附注标签只带候选来源和公开签名，更新私钥留在本机。命令不会推送或创建草稿。
+
+3. **以下推送会公开正式版。** 获准发布后，将 `$tag` 设为前一步输出的精确版本（含 v）。再次核对标签和提交，只推送这一条。
 
 ~~~powershell
-python -B packaging/beta.py --folder $signed --trusted $binary --stable --publish-draft $draftId --commit $commit
+git show --no-patch $tag
+git push origin "refs/tags/$tag"
 ~~~
 
-仅对指定草稿提交一次发布请求，正式版明确传入 `prerelease=false` 和 `make_latest=true`，发布后复查 Latest。工具保留历史文件名 beta.py，正式版远端操作未指定 `--stable` 时拒绝执行。请求超时、验证错误或部分上传后先检查远端实际状态。工具不会自动重试、覆盖或删除资产。若远端已公开而后置核验失败，应立即核查公开页面。在确认可公开下载后，按授权范围更新中英文入口。参见 [GitHub CLI 创建草稿](https://cli.github.com/manual/gh_release_create) 和 [Releases 接口](https://docs.github.com/en/rest/releases/releases)。
+[发布工作流](../.github/workflows/publish-release.yml) 从 main 读取脚本，只读作业核对新标签事件、来源签名、候选摘要与双通道签名。发布作业使用同一份已核验的源码，复核标签对象及候选，先创建草稿并上传。核对远端标题、说明、八项附件的名称、状态、字节数与 SHA-256，再次读取草稿后复查正式版最高版本、main 及标签，才会公开并复核 Latest。两阶段均不执行下载的二进制文件。推送完成后检查[最新正式版](https://github.com/chukui2005/AgentMochi/releases/latest)、固定附件链接和应用内更新。安装包和 ZIP 使用带版本的文件名，首页统一链接到最新正式版的 Assets。
+
+### 失败处置
+
+- 候选缺失、已过期或只重跑失败作业时，在 main [手动运行完整 Windows 工作流](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)，重新核对提交与签署条件。不要临时编译另一份安装器替代。主分支向前移动时重新审查。
+- 同版本、已存在的草稿、轻量或移动的标签、元数据不符均会停止。中断时先检查 Release 和草稿。只读请求可有限重试，创建、上传和公开失败不会自动重试。不要强推、删除标签或覆盖附件。仅在确认无写入且候选仍有效时重跑失败的发布作业。
+- 若草稿已经创建，先由维护者独立核查远端状态、失败原因和所有文件。若已公开但复查失败，先核查 Latest 和签名，必要时用更高版本修正。历史 Beta 和手动恢复工具 `beta.py` 仍需独立授权，禁止与自动工作流同时操作同一版本。

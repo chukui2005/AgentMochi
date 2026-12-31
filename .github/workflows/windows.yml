@@ -2,7 +2,6 @@ name: Windows
 on:
   push:
     branches: [main]
-    tags: ['**']
   pull_request:
   workflow_dispatch:
 
@@ -82,8 +81,8 @@ jobs:
       - name: Build and check an unsigned candidate
         run: |
           ./packaging/Test-Candidate.ps1 -OutputDir "$env:RUNNER_TEMP\mochi-candidate"
-      - name: Keep a manually requested candidate for seven days
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+      - name: Keep the verified main candidate for seven days
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-candidate-${{ github.sha }}-${{ github.run_attempt }}

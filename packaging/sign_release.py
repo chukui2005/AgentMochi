@@ -81,10 +81,19 @@ def metadata(version: str) -> list[str]:
     return [stem + suffix for stem in channels(version) for suffix in ('.json', '.sig')]
 
 
-def release_data(folder: Path, version: str, channel: str) -> bytes:
+def json_bytes(value: dict) -> bytes:
+    return json.dumps(value, separators=(',', ':'), sort_keys=True).encode('ascii')
+
+
+def approval(source: dict) -> bytes:
+    # Bind the complete CI archive and commit without changing client manifests.
+    return b'AgentMochi release v1\n' + json_bytes(source)
+
+
+def release_manifests(folder: Path, version: str) -> dict[str, bytes]:
     if not re.fullmatch(r'(0|[1-9][0-9]{0,5})(\.(0|[1-9][0-9]{0,5})){2}', version):
         raise ValueError('Invalid version')
-    payload = dict(schema=1, version=version, platform='windows-x64', channel=channel)
+    payload = dict(schema=1, version=version, platform='windows-x64')
     for field, suffix in [('portable', '.zip'), ('installer', '-setup.exe')]:
         path = folder / f'AgentMochi-v{version}-windows-x64{suffix}'
         if path.is_symlink() or not path.is_file() or not 100000 <= path.stat().st_size <= 64000000:
@@ -92,34 +101,50 @@ def release_data(folder: Path, version: str, channel: str) -> bytes:
         with path.open('rb') as file:
             digest = hashlib.file_digest(file, 'sha256').hexdigest()
         payload[field] = dict(size=path.stat().st_size, sha256=digest)
-    return (json.dumps(payload, separators=(',', ':'), sort_keys=True) + '\n').encode('ascii')
+    return {stem: json_bytes(dict(payload, channel=channel)) + b'\n'
+            for stem, channel in channels(version).items()}
+
+
+def public_key() -> Ed25519PublicKey:
+    return Ed25519PublicKey.from_public_bytes(bytes.fromhex(PIN.read_text('ascii').strip()))
 
 
 def verify(folder: Path, version: str) -> None:
-    pin = Ed25519PublicKey.from_public_bytes(bytes.fromhex(PIN.read_text('ascii').strip()))
-    for stem, channel in channels(version).items():
+    pin = public_key()
+    for stem, expected in release_manifests(folder, version).items():
         raw = (folder / f'{stem}.json').read_bytes()
         pin.verify((folder / f'{stem}.sig').read_bytes(), raw)
-        if raw != release_data(folder, version, channel):
+        if raw != expected:
             raise ValueError('Artifacts, channel or version changed since signing')
     print('Verified Ed25519 manifest and both Windows packages for', version)
 
 
-def sign(folder: Path, version: str) -> None:
+def signing_key() -> Ed25519PrivateKey:
+    key = Ed25519PrivateKey.from_private_bytes(dpapi(local_key().read_bytes(), False))
+    if key.public_key() != public_key():
+        raise ValueError('Key mismatch')
+    return key
+
+
+def write_manifests(folder: Path, version: str, signature_for) -> None:
+    pin = public_key()
+    for stem, raw in release_manifests(folder, version).items():
+        signed = signature_for(stem, raw)
+        pin.verify(signed, raw)
+        (folder / f'{stem}.json').write_bytes(raw)
+        (folder / f'{stem}.sig').write_bytes(signed)
+    verify(folder, version)
+
+
+def sign(folder: Path, version: str, *, source: dict | None = None) -> bytes | None:
     import tomllib
     manifest = tomllib.loads((ROOT / 'Cargo.toml').read_text('utf8'))
     if manifest['workspace']['package']['version'] != version:
         raise ValueError('Release does not match the source version')
-    key = Ed25519PrivateKey.from_private_bytes(dpapi(local_key().read_bytes(), False))
-    if key.public_key().public_bytes_raw().hex() != PIN.read_text('ascii').strip():
-        raise ValueError('Key mismatch')
-    for stem, channel in channels(version).items():
-        raw = release_data(folder, version, channel)
-        signed = key.sign(raw)
-        key.public_key().verify(signed, raw)
-        (folder / f'{stem}.json').write_bytes(raw)
-        (folder / f'{stem}.sig').write_bytes(signed)
-    verify(folder, version)
+    key = signing_key()
+    write_manifests(folder, version, lambda _, raw: key.sign(raw))
+    if source is not None:
+        return key.sign(approval(source))
 
 
 if __name__ == '__main__':

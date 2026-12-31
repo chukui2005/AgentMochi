@@ -68,6 +68,8 @@ git push -u origin docs/clarify-setup
 3. GitHub 要求经过 PR，当前要求的批准数为 0。[必需检查规则](https://github.com/chukui2005/AgentMochi/rules/30880490)要求 GitHub Actions 的 `check` 和 `package` 通过。维护者仍需审查并选择合并。
 4. 用户可见的变化记录在[变更日志](CHANGELOG.md)的未发布部分。普通 PR 保持版本号不变，不打标签、不签署更新清单、不创建 Release。发布另行确认，见[分发流程](packaging/README.md)。
 
+已明确安排发布的 PR 可同时准备版本号、变更日志和发行说明。合入后等待 main 的 Windows 两项检查完成。维护者在本机签署该次构建，确认发布后只推送对应的附注标签。[发布工作流](.github/workflows/publish-release.yml)会自动创建草稿、核对附件并公开。请勿对正式版使用轻量标签或批量推送标签。
+
 自动化代理遵循相同的分支规则。开始前核对仓库、分支与已有修改，交付时说明提交、测试和局限。未经授权不推送或合并，协作分工见[开发约定](AGENTS.md)。
 
 ## English quick start
