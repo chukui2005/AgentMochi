@@ -57,10 +57,7 @@ class BetaFixture(unittest.TestCase):
 
     def signed(self):
         key = self.fixture_key()
-        for stem, channel in sign_release.channels(beta.VERSION).items():
-            data = sign_release.release_data(self.folder, beta.VERSION, channel)
-            (self.folder / f'{stem}.json').write_bytes(data)
-            (self.folder / f'{stem}.sig').write_bytes(key.sign(data))
+        sign_release.write_manifests(self.folder, beta.VERSION, lambda _, raw: key.sign(raw))
         self.sums(False)
         # Only the production executable knows the fixed production key.
         # Use a one-time test key here and run real client verification separately.
@@ -207,13 +204,13 @@ class BetaTests(BetaFixture):
         for end in [dict(draft, draft=False), OSError('offline')]:
             self.gh_api.reset_mock()
             self.gh_api.side_effect = [dict(object=dict(type='commit', sha=self.commit)),
-                                       copy.deepcopy(draft), end, end]
+                                       copy.deepcopy(draft), dict(object=dict(type='commit', sha=self.commit)), end, end]
             if isinstance(end, OSError):
                 with self.assertRaises(OSError):
                     self.deliver(publish=42, commit=self.commit)
             else:
                 self.deliver(publish=42, commit=self.commit)
-            self.assertEqual(self.gh_api.call_count, 3 if isinstance(end, OSError) else 4)
+            self.assertEqual(self.gh_api.call_count, 4 if isinstance(end, OSError) else 5)
             self.gh_api.assert_any_call('releases/42', body={
                 'draft': False, 'prerelease': False, 'make_latest': 'true'})
             if not isinstance(end, OSError):

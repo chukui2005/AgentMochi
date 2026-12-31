@@ -108,7 +108,7 @@ python -B packaging/tag_release.py prepare --commit $commit --run $runId --trust
 if ($LASTEXITCODE) { throw '未生成可发布的标签' }
 ~~~
 
-脚本检查本地检出、远端 main、最新正式版和 Windows 两项作业，下载指定尝试唯一的四项候选，核对 GitHub 摘要和原生 WinGet 清单。在临时目录签署 stable 与 development，调用可信客户端离线验签。本地附注标签只带候选来源和公开签名，更新私钥留在本机。命令不会推送或创建草稿。
+脚本检查本地检出、远端 main、已公开正式版的最高版本和 Windows 两项作业，下载指定尝试唯一的四项候选，核对 GitHub 摘要和原生 WinGet 清单。在临时目录签署 stable 与 development，调用可信客户端离线验签，并验证包、清单或签名被修改及未验证下载均被拒绝。本地附注标签只带候选来源和公开签名，更新私钥留在本机。命令不会推送或创建草稿。
 
 3. **以下推送会公开正式版。** 获准发布后，将 `$tag` 设为前一步输出的精确版本（含 v）。再次核对标签和提交，只推送这一条。
 
@@ -117,7 +117,7 @@ git show --no-patch $tag
 git push origin "refs/tags/$tag"
 ~~~
 
-[发布工作流](../.github/workflows/publish-release.yml) 从 main 读取脚本，只读作业核对新标签事件、来源签名、候选摘要与双通道签名。发布作业使用同一份已核验的源码，复核标签对象及候选，先创建草稿并上传。远端标题、说明、八项附件的名称、状态、字节数与 SHA-256 全部一致，且目标仍未变更时才会公开并复核 Latest。两阶段均不执行下载的二进制文件。推送完成后检查[最新正式版](https://github.com/chukui2005/AgentMochi/releases/latest)、固定附件链接和应用内更新。安装包和 ZIP 使用带版本的文件名，首页统一链接到最新正式版的 Assets。
+[发布工作流](../.github/workflows/publish-release.yml) 从 main 读取脚本，只读作业核对新标签事件、来源签名、候选摘要与双通道签名。发布作业使用同一份已核验的源码，复核标签对象及候选，先创建草稿并上传。核对远端标题、说明、八项附件的名称、状态、字节数与 SHA-256，再次读取草稿后复查正式版最高版本、main 及标签，才会公开并复核 Latest。两阶段均不执行下载的二进制文件。推送完成后检查[最新正式版](https://github.com/chukui2005/AgentMochi/releases/latest)、固定附件链接和应用内更新。安装包和 ZIP 使用带版本的文件名，首页统一链接到最新正式版的 Assets。
 
 ### 失败处置
 

@@ -13,17 +13,21 @@ import zipfile
 import beta
 from beta import REPOSITORY, ROOT, TAG, VERSION, require
 from build_release import write_checksums
+from check_artifacts import check_clients
 import sign_release
 
 
-def check_target(commit):
+def check_target(commit, oid=None):
     beta.check_checkout(commit)
+    # Latest can be manually assigned to an older release.
+    versions = [tuple(map(int, r['tag_name'][1:].split('.'))) for r in beta.releases()
+                if not r['draft'] and not r['prerelease'] and re.fullmatch(r'v\d+\.\d+\.\d+', r['tag_name'])]
+    require(beta.STABLE and versions and tuple(map(int, VERSION.split('.'))) > max(versions),
+            'expected a new stable version')
     main = beta.api('git/ref/heads/main')['object']
     require(main['type'] == 'commit' and main['sha'] == commit, 'expected current main')
-    latest = beta.api('releases/latest')['tag_name']
-    require(beta.STABLE and re.fullmatch(r'v\d+\.\d+\.\d+', latest)
-            and tuple(map(int, VERSION.split('.'))) > tuple(map(int, latest[1:].split('.'))),
-            'expected a new stable version')
+    if oid is not None:
+        require(tag_object() == oid, 'tag moved before publication')
 
 
 def candidate(run_id, commit):
@@ -65,6 +69,7 @@ def download(source, folder, *, native=False):
                 with z.open(name) as src, (folder / name).open('xb') as out:
                     shutil.copyfileobj(src, out)
     beta.check_files(folder, True)
+    beta.check_portable(folder)
     beta.check_winget(folder, native=native)
 
 
@@ -79,7 +84,7 @@ def prepare(commit, run_id, trusted, folder):
     download(source, folder, native=True)
     seal = sign_release.sign(folder, VERSION, source=source)
     finalize(folder)
-    beta.run(trusted, 'update', 'verify', folder)
+    check_clients(folder, trusted)
     proof = dict(source=source, seal=seal.hex(),
                  signatures={stem: (folder / f'{stem}.sig').read_bytes().hex()
                              for stem in sign_release.channels(VERSION)})
@@ -112,10 +117,7 @@ def verify_tag(folder, expected_oid=None):
     sign_release.public_key().verify(bytes.fromhex(proof['seal']), sign_release.approval(source))
     require(source == candidate(source['run'], commit), 'signed source changed')
     download(source, folder)
-    for stem, channel in sign_release.channels(VERSION).items():
-        (folder / f'{stem}.json').write_bytes(sign_release.release_data(folder, VERSION, channel))
-        (folder / f'{stem}.sig').write_bytes(bytes.fromhex(proof['signatures'][stem]))
-    sign_release.verify(folder, VERSION)
+    sign_release.write_manifests(folder, VERSION, lambda stem, _: bytes.fromhex(proof['signatures'][stem]))
     return oid, commit, finalize(folder)
 
 
@@ -127,9 +129,7 @@ def deliver(folder, expected_oid):
         print('Verified', TAG, commit, len(assets), 'files. Read only.')
         return
     draft = beta.create_draft(folder, assets)
-    check_target(commit)
-    require(tag_object() == oid, 'tag moved before publication')
-    beta.publish_draft(draft, assets)
+    beta.publish_draft(draft, assets, before_publish=lambda: check_target(commit, oid))
 
 
 def main():

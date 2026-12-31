@@ -13,16 +13,13 @@ import zipfile
 from sign_release import metadata
 from build_release import (
     STABLE,
-    NAME, ROOT, TAG, VERSION, checksum, check_binary, entry_bytes, manifest, run, verify_provider_icons,
+    PORTABLE, ROOT, SETUP, TAG, VERSION, WINGET, checksum, check_binary, entry_bytes, manifest, run, verify_provider_icons,
 )
 from check_artifacts import check as check_signed, require
 
 REPOSITORY = 'chukui2005/AgentMochi'
 NOTES = ROOT / 'docs' / 'releases' / (TAG + '.md')
 TITLE = 'AgentMochi ' + TAG + ('' if STABLE else ' Beta')
-PORTABLE = NAME + '.zip'
-SETUP = NAME + '-setup.exe'
-WINGET = 'AgentMochi-' + TAG + '-winget.zip'
 SUMS = 'SHA256SUMS'
 
 
@@ -34,7 +31,11 @@ def check_zip(path, contents):
     with zipfile.ZipFile(path) as z:
         require(sorted(z.namelist()) == sorted(contents), 'unexpected ZIP contents')
         for info in z.infolist():
-            original = entry_bytes(info.filename, contents[info.filename])
+            expected_entry = contents[info.filename]
+            if isinstance(expected_entry, range):
+                require(info.file_size in expected_entry, 'invalid ZIP entry size')
+                continue
+            original = entry_bytes(info.filename, expected_entry)
             require(info.file_size == len(original) and z.read(info) == original,
                     'ZIP mismatch: ' + info.filename)
 
@@ -64,6 +65,14 @@ def check_files(folder, candidate):
     return assets
 
 
+def check_portable(folder, trusted=None):
+    # After CI, the approved archive digest binds the executable checked by the builder.
+    client = trusted if trusted is not None else range(100_000, 64_000_001)
+    check_zip(folder / PORTABLE, {
+        'LICENSE': ROOT / 'LICENSE', 'README.md': NOTES, 'agentmochi.exe': client,
+    })
+
+
 def check_winget(folder, *, native=False):
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / 'manifests'
@@ -78,9 +87,7 @@ def verify(folder, trusted, candidate=False):
     verify_provider_icons(trusted)
     require(run(trusted, '--version').strip() == f'AgentMochi {VERSION}'.encode(),
             'unexpected application version')
-    check_zip(folder / PORTABLE, {
-        'LICENSE': ROOT / 'LICENSE', 'README.md': NOTES, 'agentmochi.exe': trusted,
-    })
+    check_portable(folder, trusted)
     # Compare all four manifests to independently generated expected files before
     # handing them to native WinGet in the signed path. Do not extract the ZIP.
     check_winget(folder)
@@ -169,18 +176,20 @@ def deliver(folder, trusted, *, candidate=False, create=False, publish=None, com
     if create:
         create_draft(folder, assets)
     else:
-        publish_draft(publish, assets)
+        publish_draft(publish, assets, before_publish=lambda: check_tag(commit))
+
+
+def releases():
+    pages = api('releases?per_page=100', pages=True)
+    return [r for page in pages for r in page]
 
 
 def create_draft(folder, assets):
-    pages = api('releases?per_page=100', pages=True)
-    require(not any(r['tag_name'] == TAG for page in pages for r in page),
-            'release or draft already exists')
+    require(not any(r['tag_name'] == TAG for r in releases()), 'release or draft already exists')
     gh('release', 'create', TAG, '--repo', REPOSITORY, '--draft', *([] if STABLE else ['--prerelease']),
        '--latest=false', '--verify-tag', '--title', TITLE, '--notes-file', str(NOTES),
        *(str(folder / n) for n in assets))
-    pages = api('releases?per_page=100', pages=True)
-    records = [r for page in pages for r in page if r['tag_name'] == TAG]
+    records = [r for r in releases() if r['tag_name'] == TAG]
     require(len(records) == 1, 'inspect draft manually, do not retry automatically')
     record = records[0]
     check_remote(record, assets, record['id'], draft=True)
@@ -188,9 +197,10 @@ def create_draft(folder, assets):
     return record['id']
 
 
-def publish_draft(publish, assets):
+def publish_draft(publish, assets, *, before_publish):
     path = 'releases/' + str(publish)
     check_remote(api(path), assets, publish, draft=True)
+    before_publish()
     result = api(path, body={'draft': False, 'prerelease': not STABLE, 'make_latest': 'true' if STABLE else 'false'})
     check_remote(result, assets, publish, draft=False)
     if STABLE:

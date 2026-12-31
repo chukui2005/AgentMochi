@@ -90,10 +90,10 @@ def approval(source: dict) -> bytes:
     return b'AgentMochi release v1\n' + json_bytes(source)
 
 
-def release_data(folder: Path, version: str, channel: str) -> bytes:
+def release_manifests(folder: Path, version: str) -> dict[str, bytes]:
     if not re.fullmatch(r'(0|[1-9][0-9]{0,5})(\.(0|[1-9][0-9]{0,5})){2}', version):
         raise ValueError('Invalid version')
-    payload = dict(schema=1, version=version, platform='windows-x64', channel=channel)
+    payload = dict(schema=1, version=version, platform='windows-x64')
     for field, suffix in [('portable', '.zip'), ('installer', '-setup.exe')]:
         path = folder / f'AgentMochi-v{version}-windows-x64{suffix}'
         if path.is_symlink() or not path.is_file() or not 100000 <= path.stat().st_size <= 64000000:
@@ -101,7 +101,8 @@ def release_data(folder: Path, version: str, channel: str) -> bytes:
         with path.open('rb') as file:
             digest = hashlib.file_digest(file, 'sha256').hexdigest()
         payload[field] = dict(size=path.stat().st_size, sha256=digest)
-    return json_bytes(payload) + b'\n'
+    return {stem: json_bytes(dict(payload, channel=channel)) + b'\n'
+            for stem, channel in channels(version).items()}
 
 
 def public_key() -> Ed25519PublicKey:
@@ -110,10 +111,10 @@ def public_key() -> Ed25519PublicKey:
 
 def verify(folder: Path, version: str) -> None:
     pin = public_key()
-    for stem, channel in channels(version).items():
+    for stem, expected in release_manifests(folder, version).items():
         raw = (folder / f'{stem}.json').read_bytes()
         pin.verify((folder / f'{stem}.sig').read_bytes(), raw)
-        if raw != release_data(folder, version, channel):
+        if raw != expected:
             raise ValueError('Artifacts, channel or version changed since signing')
     print('Verified Ed25519 manifest and both Windows packages for', version)
 
@@ -125,19 +126,23 @@ def signing_key() -> Ed25519PrivateKey:
     return key
 
 
+def write_manifests(folder: Path, version: str, signature_for) -> None:
+    pin = public_key()
+    for stem, raw in release_manifests(folder, version).items():
+        signed = signature_for(stem, raw)
+        pin.verify(signed, raw)
+        (folder / f'{stem}.json').write_bytes(raw)
+        (folder / f'{stem}.sig').write_bytes(signed)
+    verify(folder, version)
+
+
 def sign(folder: Path, version: str, *, source: dict | None = None) -> bytes | None:
     import tomllib
     manifest = tomllib.loads((ROOT / 'Cargo.toml').read_text('utf8'))
     if manifest['workspace']['package']['version'] != version:
         raise ValueError('Release does not match the source version')
     key = signing_key()
-    for stem, channel in channels(version).items():
-        raw = release_data(folder, version, channel)
-        signed = key.sign(raw)
-        key.public_key().verify(signed, raw)
-        (folder / f'{stem}.json').write_bytes(raw)
-        (folder / f'{stem}.sig').write_bytes(signed)
-    verify(folder, version)
+    write_manifests(folder, version, lambda _, raw: key.sign(raw))
     if source is not None:
         return key.sign(approval(source))
 

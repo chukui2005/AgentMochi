@@ -17,6 +17,9 @@ ROOT = Path(__file__).resolve().parents[1]
 VERSION = tomllib.loads((ROOT / 'Cargo.toml').read_text('utf8'))['workspace']['package']['version']
 TAG = 'v' + VERSION
 NAME = f'AgentMochi-{TAG}-windows-x64'
+PORTABLE = NAME + '.zip'
+SETUP = NAME + '-setup.exe'
+WINGET = f'AgentMochi-{TAG}-winget.zip'
 REPO = 'https://github.com/chukui2005/AgentMochi'
 RELEASE = f'{REPO}/releases/tag/{TAG}'
 STABLE = 'stable' in sign_release.channels(VERSION)
@@ -159,9 +162,9 @@ def build(args):
     notes = ROOT / 'docs' / 'releases' / (TAG + '.md')
     with tempfile.TemporaryDirectory(dir=folder, prefix='package-') as tmp:
         tmp = Path(tmp)
-        installer = tmp / (NAME + '-setup.exe')
-        portable = tmp / (NAME + '.zip')
-        winget = tmp / f'AgentMochi-{TAG}-winget.zip'
+        installer = tmp / SETUP
+        portable = tmp / PORTABLE
+        winget = tmp / WINGET
         compile_installer(compiler, icon, binary, installer, VERSION)
         archive(portable, [('agentmochi.exe', binary), ('LICENSE', ROOT / 'LICENSE'),
                            ('README.md', notes)])

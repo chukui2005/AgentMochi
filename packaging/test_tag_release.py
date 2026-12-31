@@ -27,6 +27,7 @@ class PublicationTests(BetaFixture):
         super().setUp()
         self.signer = self.enterContext(patch.object(sign_release, 'signing_key', return_value=self.fixture_key()))
         self.command = self.enterContext(patch.object(subprocess, 'run'))
+        self.clients = self.enterContext(patch.object(release, 'check_clients'))
         self.winget = self.enterContext(patch.object(build_release, 'run'))
         self.event = self.root / 'event.json'
         self.output = self.root / 'output'
@@ -56,6 +57,7 @@ class PublicationTests(BetaFixture):
             'releases/latest': dict(tag_name='v0.0.24'),
         }
         self.drafts = []
+        self.public = [dict(tag_name='v0.1.0', draft=False, prerelease=False)]
         self.writes = []
         self.gh_api.side_effect = self.api
         self.shell.side_effect = self.gh
@@ -81,7 +83,7 @@ class PublicationTests(BetaFixture):
             return
         if path == 'releases?per_page=100':
             self.assertTrue(pages)
-            return [self.drafts]
+            return [self.public, self.drafts]
         if path == 'releases/42':
             if body:
                 self.writes.append('publish')
@@ -120,20 +122,40 @@ class PublicationTests(BetaFixture):
         with patch.object(sys, 'argv', ['tag_release.py', *args]):
             release.main()
 
+    def prepare_cli(self):
+        self.cli('prepare', '--run', '23', '--commit', self.commit, '--trusted', str(self.trusted))
+
+    def publish_cli(self):
+        self.cli('publish', '--verified-object', self.oid)
+
     def test_prepare_verify_then_publish_exact_same_bytes(self):
         self.approve()
         self.winget.assert_called_once()
-        self.assertEqual(self.version.call_args.args[:3], (self.trusted, 'update', 'verify'))
+        self.clients.assert_called_once_with(self.root / 'signed', self.trusted)
         self.cli('verify')
         self.assertEqual(self.output.read_text('ascii'), f'object={self.oid}\n')
         self.assertFalse(self.writes)
-        self.cli('publish', '--verified-object', self.oid)
+        self.publish_cli()
         self.assertEqual(self.writes, ['draft', 'publish'])
         with self.assertRaisesRegex(RuntimeError, 'new stable'):
-            self.cli('publish', '--verified-object', self.oid)
+            self.publish_cli()
         self.assertEqual(self.writes, ['draft', 'publish'])
         self.command.assert_called_once()
-        self.version.assert_called_once()
+        self.clients.assert_called_once()
+
+    def test_client_rejection_checks_gate_local_tag(self):
+        self.clients.side_effect = RuntimeError('negative client test failed')
+        with self.assertRaisesRegex(RuntimeError, 'negative client'):
+            self.prepare_cli()
+        self.command.assert_not_called()
+        self.assertFalse(self.writes)
+
+    def test_old_latest_cannot_hide_a_higher_stable_version(self):
+        self.public.append(dict(tag_name='v9.9.9', draft=False, prerelease=False))
+        with self.assertRaisesRegex(RuntimeError, 'new stable'):
+            self.prepare_cli()
+        self.signer.assert_not_called()
+        self.command.assert_not_called()
 
     def test_reject_untrusted_runs_and_partial_reruns_before_signing(self):
         jobs = self.records['actions/runs/23/attempts/2/jobs']['jobs']
@@ -147,7 +169,7 @@ class PublicationTests(BetaFixture):
             (self.item, dict(digest='sha256:bad')), (self.item, dict(workflow_run=dict(id=4))),
         ]:
             with self.subTest(changes=changes), patch.dict(record, changes), self.assertRaises(RuntimeError):
-                self.cli('prepare', '--run', '23', '--commit', self.commit, '--trusted', str(self.trusted))
+                self.prepare_cli()
         self.signer.assert_not_called()
         self.command.assert_not_called()
 
@@ -163,6 +185,15 @@ class PublicationTests(BetaFixture):
         self.bundle()
         with self.assertRaisesRegex(RuntimeError, 'checksum'):
             release.download(self.item | source, out)
+
+    def test_reject_extra_portable_files_even_with_matching_outer_digest(self):
+        with zipfile.ZipFile(self.folder / beta.PORTABLE, 'a') as z:
+            z.writestr('extra.txt', b'unexpected')
+        self.sums(True)
+        self.bundle()
+        with self.assertRaisesRegex(RuntimeError, 'ZIP contents'):
+            self.prepare_cli()
+        self.signer.assert_not_called()
 
     def test_reject_moved_lightweight_or_unrelated_tag(self):
         self.approve()
@@ -184,17 +215,17 @@ class PublicationTests(BetaFixture):
             proof = json.loads(self.tag['message'])
             proof[part][key] = '00' * 64
             with self.subTest(key=key), patch.dict(self.tag, message=json.dumps(proof)), self.assertRaises(InvalidSignature):
-                self.cli('publish', '--verified-object', self.oid)
+                self.publish_cli()
         self.item['id'] += 1
         with self.assertRaisesRegex(RuntimeError, 'source changed'):
-            self.cli('publish', '--verified-object', self.oid)
+            self.publish_cli()
         self.assertFalse(self.writes)
 
     def test_existing_draft_and_incomplete_upload_stop_publication(self):
         self.approve()
-        self.drafts.append(dict(tag_name=beta.TAG))
+        self.drafts.append(dict(tag_name=beta.TAG, draft=True, prerelease=False))
         with self.assertRaisesRegex(RuntimeError, 'already exists'):
-            self.cli('publish', '--verified-object', self.oid)
+            self.publish_cli()
         self.assertFalse(self.writes)
         self.drafts.clear()
 
@@ -206,21 +237,21 @@ class PublicationTests(BetaFixture):
 
         self.shell.side_effect = partial
         with self.assertRaisesRegex(RuntimeError, 'remote files'):
-            self.cli('publish', '--verified-object', self.oid)
+            self.publish_cli()
         self.assertEqual(self.writes, ['draft'])
 
-    def test_stop_if_tag_moves_during_upload(self):
+    def test_stop_if_tag_moves_during_final_draft_read(self):
         self.approve()
 
-        def move(*args):
-            result = self.gh(*args)
-            if self.drafts:
+        def move(path, **kwargs):
+            result = self.api(path, **kwargs)
+            if path == 'releases/42' and 'body' not in kwargs:
                 self.ref['sha'] = 'c' * 40
             return result
 
-        self.shell.side_effect = move
+        self.gh_api.side_effect = move
         with self.assertRaisesRegex(RuntimeError, 'moved before'):
-            self.cli('publish', '--verified-object', self.oid)
+            self.publish_cli()
         self.assertEqual(self.writes, ['draft'])
 
 
